@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 
-from . import prompts, records
+from . import prompts, records, trash
 from .adapters import make_adapter
 from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
@@ -44,7 +44,7 @@ class Studio:
     def __init__(self, workspace: Path, adapter_factory=make_adapter,
                  trash_root: Path | None = None, codex_thread_op=None):
         """trash_root：删除讨论室时各家聊天记录的回收站（默认 ~/.ai-studio/trash）。
-        codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / delete（测试里替换成假的）。"""
+        codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / unarchive / delete（测试里替换成假的）。"""
         self.paths = Paths(Path(workspace))
         self.trash_root = trash_root
         self.codex_thread_op = codex_thread_op or self._codex_thread_op
@@ -59,6 +59,7 @@ class Studio:
         self.tasks: set[asyncio.Task] = set()
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
+        self.trash_busy: set[str] = set()  # 正在恢复 / 彻底删除的回收项
         self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
 
     def room(self, room_id: int) -> RoomRuntime:
@@ -129,8 +130,11 @@ class Studio:
             return {"status": "exists", "detail": [str(p) for p in found]}
         return {"status": "missing", "detail": sid}
 
+    def _trash_base(self) -> Path:
+        return self.trash_root or records.default_trash_root()
+
     def _trash_dir(self, room_id: int) -> Path:
-        root = self.trash_root or records.default_trash_root()
+        root = self._trash_base()
         base = f"{time.strftime('%Y%m%d-%H%M%S')}-{self.paths.workspace.name}-{room_id}"
         d, n = root / base, 1
         while d.exists():
@@ -203,37 +207,43 @@ class Studio:
             finally:
                 self.rooms.pop(room_id, None)
 
-        trash = None if permanent else self._trash_dir(room_id)
+        trash_dir = None if permanent else self._trash_dir(room_id)
+        sessions = {a: sid for a in AGENTS
+                    if (sid := self._session_id(room_id, a, live)) and records.valid_session_id(sid)}
+        if trash_dir is not None:
+            # 先备份工作室自己的消息与会话状态（会话 ID 以实际用的为准）；写不进去就什么都不动
+            backup = self.store.export_room(room_id)
+            for a, sid in sessions.items():
+                backup["agent_state"].setdefault(a, self.store.agent_state(room_id, a))["session_id"] = sid
+            trash.write_backup(trash_dir, backup)
         moved: list[dict] = []
         agents: dict[str, dict] = {}
         for a in AGENTS:
-            agents[a] = await self._clean_agent(room_id, a, trash, permanent, moved, live)
+            agents[a] = await self._clean_agent(room_id, a, trash_dir, permanent, moved, live)
 
         mems, kept, ambiguous = self._room_memories(room_id, room)
         drop = self.memory.purge if permanent else self.memory.delete
         gone = [m for m in mems if drop(m["agent"], m["id"])]
         conclusions = self._room_conclusions(room_id)
         n = self.store.delete_room(room_id)
-        if trash is not None:
-            trash.mkdir(parents=True, exist_ok=True)
+        if trash_dir is not None:
             manifest = {
                 "room": {"id": room_id, "name": room["name"], "created": room["created"]},
                 "workspace": str(self.paths.workspace), "deleted_at": time.time(),
-                "messages": n, "agents": agents, "moved": moved,
+                "messages": n, "agents": agents, "sessions": sessions, "moved": moved,
                 "memories": [{"agent": m["agent"], "id": m["id"],
                               "trash": str(self.memory.trash / f"{m['agent']}__{m['id']}.md")}
                              for m in gone],
                 "kept_memories": kept, "ambiguous_memories": ambiguous,
                 "conclusions": conclusions,
-                "howto": "把 moved 里每项的 to 移回 from 即可恢复；Codex 会话在 Codex 里取消归档；"
-                         "记忆在工作室的记忆回收区恢复（30 天内）。",
+                "howto": "在工作室的「回收站」里恢复（文件搬回、Codex 取消归档、消息写回、记忆从记忆回收区恢复）；"
+                         "手动恢复：把 moved 里每项的 to 移回 from，Codex 会话在 Codex 里取消归档。",
             }
-            (trash / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            trash.write_manifest(trash_dir, manifest)
         self.hub.publish(room_id, {"type": "room_deleted", "room_id": room_id})
         return {"deleted": True, "permanent": permanent, "messages": n, "memories": len(gone),
                 "kept_memories": kept, "ambiguous_memories": ambiguous,
-                "trash": None if trash is None else str(trash),
+                "trash": None if trash_dir is None else str(trash_dir),
                 "conclusions": conclusions, "agents": agents}
 
     async def _clean_agent(self, room_id: int, agent: str, trash: Path | None,
@@ -272,6 +282,117 @@ class Studio:
         if errors:
             return {"status": "error", "detail": {"done": done, "errors": errors}}
         return {"status": "deleted" if permanent else "moved", "detail": done}
+
+    # 回收站（讨论室回收项）
+    def list_trash(self) -> list[dict]:
+        return trash.list_rooms(self._trash_base(), self.paths.workspace)
+
+    def _claim_trash(self, trash_id: str) -> tuple[Path, dict]:
+        """校验并占用回收项：不存在 / 不属于本工作区 KeyError，清单损坏 TrashError，正在处理 TrashBusy。"""
+        if trash_id in self.trash_busy:
+            raise trash.TrashBusy(trash_id)
+        d, m = trash.load(self._trash_base(), trash_id, self.paths.workspace)
+        self.trash_busy.add(trash_id)
+        return d, m
+
+    async def restore_room(self, trash_id: str) -> dict:
+        """恢复讨论室回收项：记录文件搬回原处（原位置已有则不覆盖、报冲突）、Codex 取消归档、
+        消息与会话状态写回数据库（新讨论室 id，会话 ID 不变；与现有讨论室重名时加「（恢复）」）、
+        还在记忆回收区的记忆一并恢复。全部成功才删掉回收项；否则保留并在清单里记下已完成的步骤，
+        重试时不会重复建讨论室、重复取消归档。"""
+        d, m = self._claim_trash(trash_id)
+        try:
+            return await self._restore_room(d, m)
+        finally:
+            self.trash_busy.discard(trash_id)
+
+    async def _restore_room(self, d: Path, m: dict) -> dict:
+        backup = trash.read_backup(d)  # 损坏就在任何改动之前报错
+        backed_up = backup is not None
+        state = m.setdefault("restored", {})
+        sids = trash.sessions(m)
+        notes: list[str] = []
+
+        files = trash.restore_files(d, m)
+        trash.write_manifest(d, m)
+
+        sid = sids.get("codex")
+        if state.get("codex"):
+            codex = {"status": "unarchived", "detail": "此前已取消归档"}
+        elif sid and trash.agent_status(m, "codex") == "archived":
+            try:
+                await self.codex_thread_op("unarchive", sid)
+                state["codex"] = True
+                codex = {"status": "unarchived", "detail": sid}
+            except Exception as e:
+                codex = {"status": "error", "detail": str(e) or type(e).__name__}
+            trash.write_manifest(d, m)
+        else:
+            codex = {"status": "none", "detail": None}
+
+        room = self.store.get_room(state["room_id"]) if state.get("room_id") else None
+        if room is None and not state.get("room_id"):
+            orig = m["room"]
+            name = str(orig.get("name") or "").strip() or "恢复的讨论室"
+            if any(r["name"] == name for r in self.store.list_rooms()):
+                name += trash.RENAMED_ROOM
+            if backup is None:
+                backup = {"room": orig, "messages": [],
+                          "agent_state": {a: {"session_id": s} for a, s in sids.items()}}
+            try:
+                room = self.store.import_room(backup, name)
+            except (KeyError, TypeError, ValueError) as e:
+                raise trash.TrashError(f"工作室消息备份格式不对：{e}") from None
+            state["room_id"] = room["id"]
+            state["messages"] = len(backup["messages"])
+            trash.write_manifest(d, m)
+        elif room is None:
+            notes.append("上次恢复出的讨论室已被删除，不再重复恢复")
+        if not backed_up:
+            notes.append("工作室消息未备份（这是旧版本删除的讨论室），只恢复了各 AI 的记录，讨论室里没有历史消息")
+
+        restored = missing = 0
+        for mem in (m.get("memories") or []) if room else []:
+            if not isinstance(mem, dict):
+                continue
+            agent, mid = mem.get("agent"), mem.get("id")
+            if self.memory.get(agent, mid):
+                continue  # 已经恢复过
+            if self.memory.restore(agent, mid, room["id"], room["name"]):
+                restored += 1
+            else:
+                missing += 1
+        if missing:
+            notes.append(f"{missing} 条记忆已不在记忆回收区（超过 30 天被清理或已彻底删除）")
+
+        kept = bool(files["conflicts"] or files["errors"] or codex["status"] == "error")
+        if not kept:
+            trash.remove_item(d)
+        return {"room": room, "files": files, "codex": codex,
+                "messages": state.get("messages", 0), "messages_backed_up": backed_up,
+                "memories_restored": restored, "memories_missing": missing,
+                "trash_kept": kept, "notes": notes}
+
+    async def purge_room_trash(self, trash_id: str) -> dict:
+        """彻底删除回收项：删掉整个文件夹，并对 Codex 会话 thread/delete（已经恢复了的不删）。
+        Codex 失败不影响删文件，结果里 codex.status 为 error。"""
+        d, m = self._claim_trash(trash_id)
+        try:
+            sid = trash.sessions(m).get("codex")
+            restored = (m.get("restored") or {})
+            if sid and not restored.get("codex") and not restored.get("room_id") \
+                    and trash.agent_status(m, "codex") in ("archived", "error"):
+                try:
+                    await self.codex_thread_op("delete", sid)
+                    codex = {"status": "deleted", "detail": sid}
+                except Exception as e:
+                    codex = {"status": "error", "detail": str(e) or type(e).__name__}
+            else:
+                codex = {"status": "none", "detail": None}
+            trash.remove_item(d)
+            return {"purged": True, "codex": codex}
+        finally:
+            self.trash_busy.discard(trash_id)
 
     async def stop_all(self) -> None:
         """“全部停止”：中断所有回合，并经各适配器自己的 close 结束进程（下次发消息按会话 ID 重启）。"""

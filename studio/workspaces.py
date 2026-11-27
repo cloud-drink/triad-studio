@@ -18,6 +18,18 @@ def _path(path: Path | None) -> Path:
     return Path(path) if path is not None else RECENT_FILE
 
 
+def same_path(a, b: Path) -> bool:
+    """a（字符串，可能是前端传来的或清单里记的）与 b 是否指同一个文件夹。"""
+    if not isinstance(a, str):
+        return False
+    if a == str(b):
+        return True
+    try:
+        return Path(a).expanduser().resolve() == Path(b).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
 def load_recent(path: Path | None = None) -> list[str]:
     """读取最近工作区（最新在前）；文件不存在或损坏返回 []，已不存在的文件夹会被过滤掉。"""
     try:

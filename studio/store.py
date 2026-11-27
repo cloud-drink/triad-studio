@@ -5,7 +5,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .config import default_settings
+from .config import AGENTS, default_settings
 
 # AUTOINCREMENT：删掉的讨论室 / 消息 id 永不复用（否则前端拿旧 id 可能操作到新讨论室）
 ROOMS_COLS = "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created REAL NOT NULL"
@@ -91,6 +91,46 @@ class Store:
         self.db.execute("DELETE FROM rooms WHERE id=?", (room_id,))
         self.db.commit()
         return n
+
+    def export_room(self, room_id: int) -> dict:
+        """讨论室的全部数据（删除前备份到回收站用）：{room, messages, agent_state:{agent: 状态}}。"""
+        rows = self.db.execute("SELECT * FROM messages WHERE room_id=? ORDER BY id", (room_id,))
+        states = self.db.execute("SELECT * FROM agent_state WHERE room_id=?", (room_id,))
+        return {"room": self.get_room(room_id), "messages": [_msg(r) for r in rows],
+                "agent_state": {r["agent"]: {k: r[k] for k in STATE_FIELDS} for r in states}}
+
+    def import_room(self, data: dict, name: str) -> dict:
+        """按 export_room 的格式新建讨论室（新 id），在一个事务里插入消息与各 AI 会话状态；
+        last_seen 换算成新消息 id（指向同一条消息）。返回新讨论室。"""
+        room = data.get("room") or {}
+        created = room.get("created")
+        created = float(created) if isinstance(created, (int, float)) else time.time()
+        with self.db:  # 中途出错整体回滚，不留半个讨论室
+            rid = self.db.execute("INSERT INTO rooms(name, created) VALUES(?, ?)",
+                                  (name, created)).lastrowid
+            id_map: list[tuple[int, int]] = []  # (旧 id, 新 id)，按旧 id 升序
+            msgs = sorted(data.get("messages") or [], key=lambda m: int(m.get("id") or 0))
+            for m in msgs:
+                status = m.get("status") or "done"
+                status = "done" if status == "streaming" else str(status)
+                cur = self.db.execute(
+                    "INSERT INTO messages(room_id, author, kind, content, created, status, meta)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (rid, str(m["author"]), str(m["kind"]), str(m["content"]),
+                     float(m.get("created") or created), status,
+                     json.dumps(m.get("meta") or {}, ensure_ascii=False)))
+                id_map.append((int(m.get("id") or 0), cur.lastrowid))
+            for agent, st in (data.get("agent_state") or {}).items():
+                if agent not in AGENTS or not isinstance(st, dict):
+                    continue
+                old_seen = int(st.get("last_seen") or 0)
+                seen = max((new for old, new in id_map if old <= old_seen), default=0)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO agent_state(room_id, agent, session_id, last_seen, model, effort, mem_seen)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (rid, agent, st.get("session_id"), seen, st.get("model"), st.get("effort"),
+                     float(st.get("mem_seen") or 0)))
+        return self.get_room(rid)
 
     def count_messages(self, room_id: int) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM messages WHERE room_id=?",

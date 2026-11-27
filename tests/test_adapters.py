@@ -299,8 +299,8 @@ async def test_claude_interrupt_maps_to_text(pm, fake, tmp_path):
     await a.close()
 
 
-# 删除讨论室：临时 app-server 只做 thread/archive|delete，不开新会话、不发提示词，结束后进程关闭
-@pytest.mark.parametrize("op", ["archive", "delete"])
+# 删除 / 恢复讨论室：临时 app-server 只做 thread/archive|unarchive|delete，不开新会话、不发提示词，结束后进程关闭
+@pytest.mark.parametrize("op", ["archive", "unarchive", "delete"])
 async def test_codex_thread_op(pm, fake, tmp_path, codex_home, op):
     rec = fake("codex", FAKE_MCP="drawio")
     a = make_adapter("codex", pm, tmp_path, web=True)

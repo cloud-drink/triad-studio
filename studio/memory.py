@@ -168,11 +168,23 @@ class MemoryStore:
         self._reindex(agent)
         return True
 
-    def restore(self, agent: str, mid: str) -> bool:
+    def restore(self, agent: str, mid: str, room_id: int | None = None,
+                room: str | None = None) -> bool:
+        """从回收区恢复；同 id 的记忆已存在则不覆盖（返回 False）。
+        给了 room_id 时改记到这个讨论室名下（恢复的讨论室是新 id）。"""
         t = self._trash_path(agent, mid)
-        if t is None or not t.exists():
+        p = self._path(agent, mid)
+        if t is None or not t.exists() or p.exists():
             return False
-        shutil.move(str(t), str(self._path(agent, mid)))
+        shutil.move(str(t), str(p))
+        if room_id is not None:
+            m = self._try_read(p)
+            if m:
+                body = m.pop("content")
+                m["room_id"] = room_id
+                if room is not None:
+                    m["room"] = room
+                self._write(p, m, body)
         self._reindex(agent)
         return True
 

@@ -5,6 +5,7 @@
 - Antigravity：~/.gemini/antigravity-cli/<conversations|brain|annotations|implicit>/<会话ID>[.扩展名]
 
 只处理文件名与会话 ID 完全一致的条目；会话 ID 先校验，路径解析后必须仍在对应根目录下。
+回收站里的恢复 / 彻底删除见 trash.py（同样只认解析后仍在预期根目录下的路径）。
 """
 from __future__ import annotations
 
@@ -44,7 +45,7 @@ def encode_claude_project(workspace: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(Path(workspace).resolve()))
 
 
-def _inside(p: Path, root: Path) -> bool:
+def inside(p: Path, root: Path) -> bool:
     try:
         return p.resolve().is_relative_to(root.resolve())
     except (OSError, RuntimeError):
@@ -63,7 +64,7 @@ def claude_records(workspace: Path, sid: str) -> list[Path]:
     if not found and root.is_dir():
         for jsonl in root.glob(f"*/{sid}.jsonl"):
             found += [p for p in (jsonl, jsonl.with_suffix("")) if p.exists()]
-    return [p for p in found if _inside(p, root)]
+    return [p for p in found if inside(p, root)]
 
 
 def agy_records(sid: str) -> list[Path]:
@@ -72,7 +73,7 @@ def agy_records(sid: str) -> list[Path]:
     for d in AGY_DIRS:
         base = root / d
         if base.is_dir():
-            out += sorted(p for p in base.iterdir() if _same_id(p.name, sid) and _inside(p, root))
+            out += sorted(p for p in base.iterdir() if _same_id(p.name, sid) and inside(p, root))
     return out
 
 
@@ -84,7 +85,7 @@ def codex_rollouts(sid: str) -> tuple[list[Path], list[Path]]:
         base = home / sub
         if not base.is_dir():
             return []
-        return [p for p in base.rglob(f"rollout-*-{sid}.jsonl") if _inside(p, base)]
+        return [p for p in base.rglob(f"rollout-*-{sid}.jsonl") if inside(p, base)]
     return find("sessions"), find("archived_sessions")
 
 

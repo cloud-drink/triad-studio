@@ -68,6 +68,18 @@ def read_conclusion(text: str) -> tuple[int | None, str]:
     return int(m.group(1)), text[m.end():]
 
 
+def conclusion_info(p: Path) -> dict | None:
+    """结论列表里的一项 {name, title, mtime, room_id}；读不了返回 None。"""
+    try:
+        room_id, text = read_conclusion(p.read_text(encoding="utf-8"))
+        mtime = p.stat().st_mtime
+    except (OSError, UnicodeDecodeError):
+        return None
+    first = text.splitlines()[0] if text.strip() else ""
+    return {"name": p.name, "title": first.lstrip("# ").strip() or p.stem,
+            "mtime": mtime, "room_id": room_id}
+
+
 async def run_discussion(room, question: str, rounds: int,
                          state: DiscussionState | None = None) -> Path | None:
     state = state or DiscussionState(question, rounds, start_id=room.s.store.last_message_id(room.id))

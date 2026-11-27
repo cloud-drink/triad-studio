@@ -11,9 +11,9 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import workspaces
+from . import trash, workspaces
 from .config import AGENTS, DISPLAY, default_settings
-from .discussion import read_conclusion
+from .discussion import conclusion_info, read_conclusion
 from .room import RoomMismatch, Studio
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -91,15 +91,6 @@ def _remember(ws: Path, recent_file: Path | None) -> list[str]:
         return workspaces.add_recent(ws, recent_file)
     except OSError:
         return workspaces.load_recent(recent_file)
-
-
-def _same_path(a: str, b: Path) -> bool:
-    if a == str(b):
-        return True
-    try:
-        return Path(a).expanduser().resolve() == Path(b).resolve()
-    except (OSError, RuntimeError):
-        return False
 
 
 def _check_settings(patch: dict) -> None:
@@ -204,11 +195,15 @@ def create_app(workspace: Path, studio: Studio | None = None,
         name = str(payload.get("name") or "").strip() or "新讨论室"
         return cur().store.create_room(name)
 
+    def check_workspace(s: Studio, workspace: str | None) -> None:
+        """改动类操作要带上前端以为的工作区；不对（已切换）直接 409。"""
+        if workspace is None or not workspaces.same_path(workspace, s.paths.workspace):
+            raise HTTPException(409, "工作区已切换，请刷新后再操作")
+
     def room_identity(s: Studio, name: str | None, created: float | None,
                       workspace: str | None) -> dict:
         """删除 / 预览要带上前端以为的讨论室（名字、创建时间）和工作区；工作区不对直接 409。"""
-        if workspace is None or not _same_path(workspace, s.paths.workspace):
-            raise HTTPException(409, "工作区已切换，请刷新后再删除")
+        check_workspace(s, workspace)
         return {"name": name, "created": created}
 
     @app.get("/api/rooms/{room_id}/delete-preview")
@@ -333,17 +328,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.get("/api/conclusions")
     def conclusions():
-        out = []
-        for p in cur().paths.conclusions.glob("*.md"):
-            try:
-                room_id, text = read_conclusion(p.read_text(encoding="utf-8"))
-                mtime = p.stat().st_mtime
-            except (OSError, UnicodeDecodeError):
-                continue
-            first = text.splitlines()[0] if text.strip() else ""
-            out.append({"name": p.name, "title": first.lstrip("# ").strip() or p.stem,
-                        "mtime": mtime, "room_id": room_id})
-        return sorted(out, key=lambda c: c["mtime"], reverse=True)
+        items = (conclusion_info(p) for p in cur().paths.conclusions.glob("*.md"))
+        return sorted((c for c in items if c), key=lambda c: c["mtime"], reverse=True)
 
     @app.get("/api/conclusions/{name}")
     def conclusion(name: str):
@@ -353,6 +339,61 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(404, "结论不存在")
         room_id, content = read_conclusion(p.read_text(encoding="utf-8"))
         return {"name": p.name, "content": content, "room_id": room_id}
+
+    @app.delete("/api/conclusions/{name}")
+    def conclusion_delete(name: str, permanent: bool = False, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        try:
+            return trash.delete_conclusion(s.paths.conclusions, name, permanent)
+        except KeyError:
+            raise HTTPException(404, "结论不存在") from None
+
+    # 回收站
+    @contextlib.contextmanager
+    def trash_errors():
+        try:
+            yield
+        except KeyError:
+            raise HTTPException(404, "回收站里没有这一项") from None
+        except trash.TrashBusy:
+            raise HTTPException(409, "这一项正在恢复或删除，请稍后再试") from None
+        except trash.TrashError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.get("/api/trash")
+    def trash_list():
+        s = cur()
+        return {"rooms": s.list_trash(), "conclusions": trash.list_conclusion_trash(s.paths.conclusions)}
+
+    @app.post("/api/trash/rooms/{trash_id}/restore")
+    async def trash_restore_room(trash_id: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        with trash_errors():
+            return await s.restore_room(trash_id)
+
+    @app.delete("/api/trash/rooms/{trash_id}")
+    async def trash_purge_room(trash_id: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        with trash_errors():
+            return await s.purge_room_trash(trash_id)
+
+    @app.post("/api/trash/conclusions/{name}/restore")
+    def trash_restore_conclusion(name: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        with trash_errors():
+            return trash.restore_conclusion(s.paths.conclusions, name)
+
+    @app.delete("/api/trash/conclusions/{name}")
+    def trash_purge_conclusion(name: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        with trash_errors():
+            trash.purge_conclusion(s.paths.conclusions, name)
+        return {"ok": True}
 
     @app.get("/api/workspaces")
     def get_workspaces():

@@ -168,9 +168,9 @@ class CodexAdapter(AgentAdapter):
         self._models = parse_models((lst or {}).get("data") or [])
 
     async def thread_op(self, op: str, thread_id: str) -> None:
-        """用一个临时的 app-server（同样关掉 MCP、关联网）对某个会话执行 thread/archive 或
-        thread/delete，不发任何提示词；结束后进程随即关闭。失败抛异常。"""
-        if op not in ("archive", "delete"):
+        """用一个临时的 app-server（同样关掉 MCP、关联网）对某个会话执行 thread/archive、
+        thread/unarchive 或 thread/delete，不发任何提示词；结束后进程随即关闭。失败抛异常。"""
+        if op not in ("archive", "unarchive", "delete"):
             raise ValueError(f"不支持的操作：{op}")
         self.web = False
         try:

@@ -2,7 +2,7 @@
 
 前端只通过以下接口与后端交互，替换 UI 时只需遵守本文档。
 后端地址默认 `http://127.0.0.1:8765`，静态前端（`web/`）挂在 `/`。
-出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论不存在为 404，删除讨论室时身份对不上为 409，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
+出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论 / 回收项不存在为 404，删除讨论室时身份对不上、改动类请求带的 `workspace` 与当前工作区不符、回收项正在处理为 409，回收项清单或消息备份损坏为 422，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
 
 ## 本机访问限制
 
@@ -34,6 +34,12 @@
 | POST | `/api/memory/{agent}/{id}/restore` | 从回收区恢复 |
 | GET | `/api/conclusions` | `[{name,title,mtime,room_id}]`，新的在前；`room_id` 为产生该结论的讨论室（旧文件为 null） |
 | GET | `/api/conclusions/{name}` | `{name, content, room_id}`（`content` 为 Markdown，已去掉首行的 `<!-- studio:room_id=N -->` 元信息） |
+| DELETE | `/api/conclusions/{name}?workspace=&permanent=false` | 删除结论，见下方「回收站」 |
+| GET | `/api/trash` | `{rooms:[...], conclusions:[...]}`：当前工作区的回收站，见下方「回收站」 |
+| POST | `/api/trash/rooms/{trash_id}/restore?workspace=` | 恢复讨论室回收项 |
+| DELETE | `/api/trash/rooms/{trash_id}?workspace=` | 彻底删除讨论室回收项 |
+| POST | `/api/trash/conclusions/{name}/restore?workspace=` | 恢复结论 |
+| DELETE | `/api/trash/conclusions/{name}?workspace=` | 彻底删除回收站里的结论，返回 `{ok:true}` |
 | GET | `/api/workspaces` | `{current, recent:[路径]}`：当前工作区与最近工作区（最新在前，最多 8 个，已不存在的文件夹不列出） |
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
 | POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换。同一时间只能开一个，已有对话框打开时为 409 |
@@ -55,7 +61,7 @@
 4. 删除该讨论室的消息、AI 会话状态和讨论室本身。结论文件（`.studio/conclusions/`）保留，只在结果里列出；
 5. 向该讨论室的 WebSocket 推送 `{type:"room_deleted", room_id}`。
 
-`permanent=false`（默认，可恢复）：Claude / Antigravity 的记录移到 `~/.ai-studio/trash/<YYYYmmdd-HHMMSS>-<工作区名>-<讨论室id>/<agent>/`（保留相对该 AI 记录根目录的子路径，Claude 为 `<项目目录>/<会话ID>.jsonl`），并写 `manifest.json`（每项的原路径 `from` 与现路径 `to`、Codex 状态、移入回收区的记忆）；恢复时把文件移回原处，Codex 会话在 Codex 里取消归档，记忆在记忆回收区恢复（30 天内）。
+`permanent=false`（默认，可恢复）：先把工作室自己的消息与各 AI 会话状态备份到 `~/.ai-studio/trash/<YYYYmmdd-HHMMSS>-<工作区名>-<讨论室id>/messages.json`（`{room, messages, agent_state}`，写不进去则整个删除不做），Claude / Antigravity 的记录移到同一文件夹的 `<agent>/` 下（保留相对该 AI 记录根目录的子路径，Claude 为 `<项目目录>/<会话ID>.jsonl`），并写 `manifest.json`（每项的原路径 `from` 与现路径 `to`、Codex 状态、各 AI 会话 ID `sessions`、移入回收区的记忆）。在「回收站」里恢复，见下方。
 `permanent=true`：记录直接删除，Codex 用 `thread/delete`，记忆不进回收区，不建回收站文件夹和清单；无法恢复。
 
 返回（预览同格式）：
@@ -64,6 +70,42 @@
  agents: {claude|codex|antigravity: {status, detail}}}
 ```
 `status`：`none`（该 AI 在此讨论室没有会话）、`moved`（已移入回收站，detail 为新路径）、`archived`（Codex 已归档）、`deleted`（已彻底删除）、`missing`（找不到记录）、`error`（ID 不合法或操作失败，detail 为原因；不影响其余步骤）；预览里另有 `exists`（找到了，detail 为路径列表）。
+
+## 回收站
+
+回收站只列当前工作区的项目，不自动清空（记忆回收区仍是 30 天）。所有改动类接口都要带 `workspace`（`/api/state` 返回的当前工作区路径），缺失或不符为 409，不做任何改动。
+
+`GET /api/trash` 返回：
+```
+{rooms: [{id, room_name, room_id, deleted_at, messages, messages_backed_up, agents: {claude|codex|antigravity: 删除时的 status},
+          memories, conclusions: [文件名], restored_room: 上次恢复了一半时已重建的讨论室 id 或 null}],
+ conclusions: [{name, title, mtime, room_id, deleted_at}]}
+```
+- 讨论室回收项的 `id` 就是 `~/.ai-studio/trash/` 下的文件夹名（`trash_id`），最近删除的在前；清单损坏或属于别的工作区的不列出。`messages` 是删除时的消息条数；`messages_backed_up:false` 表示旧版本删除的、没有工作室消息备份。
+- 结论回收项在 `.studio/conclusions/.trash/`，`deleted_at` 为移入时间。
+
+`POST /api/trash/rooms/{trash_id}/restore` 依次：
+1. 把清单 `moved` 里每项从 `to` 搬回 `from`：只认 `to` 在该回收项文件夹内、`from` 在对应 AI（Claude / Antigravity）记录根目录内的条目，其余记为错误不处理；原位置已有同名文件（如又用 CLI 开了同 ID 会话）不覆盖，记为冲突，其余照常；
+2. Codex 删除时已归档的会话调用 `thread/unarchive`；
+3. 按 `messages.json` 重建讨论室（新 id；消息、会话 ID、模型设置原样写回，可接着聊）；与现有讨论室重名时名字后加「（恢复）」。旧回收项没有 `messages.json`：建一个同名的空讨论室，会话 ID 从记录文件名推出，结果 `notes` 里写明「工作室消息未备份」；
+4. 该讨论室当时移入记忆回收区的记忆若还在则一并恢复（改记到新讨论室名下）。
+
+全部成功才删除回收项文件夹；有冲突、错误或 Codex 失败时保留回收项（清单里记下已完成的步骤），可再次恢复重试，不会重复建讨论室、重复插入消息。
+返回：
+```
+{room: 讨论室对象或 null, files: {restored: [原路径], conflicts: [{agent, path, detail}], errors: [{agent, path, detail}]},
+ codex: {status: unarchived|none|error, detail}, messages: 写回的消息数, messages_backed_up,
+ memories_restored, memories_missing, trash_kept: 回收项是否保留, notes: [中文提示]}
+```
+回收项不存在、名字不合法或不属于当前工作区为 404，清单 / 消息备份损坏为 422，同一回收项正在恢复或删除为 409。
+
+`DELETE /api/trash/rooms/{trash_id}`：彻底删除，删掉整个回收项文件夹，Codex 会话调用 `thread/delete`（已恢复过的讨论室的 Codex 会话不删）；Codex 失败不影响删文件。返回 `{purged:true, codex:{status: deleted|none|error, detail}}`。记忆回收区里的记忆不受影响（30 天后自动清理）。
+
+结论：
+- `DELETE /api/conclusions/{name}?workspace=&permanent=false`：默认移入 `.studio/conclusions/.trash/`（回收站里已有同名时存为 `<名>-2.md` 等），`permanent=true` 直接删除。返回 `{name, permanent}`。
+- `POST /api/trash/conclusions/{name}/restore`：搬回结论文件夹，同名已存在时改名 `<名>-恢复.md`（不覆盖），返回 `{name: 恢复后的文件名, renamed}`。
+- `DELETE /api/trash/conclusions/{name}`：彻底删除，返回 `{ok:true}`。
+- 名字只认结论文件夹（或其 `.trash/`）下直接的 `.md` 文件，不存在或不合法为 404。
 
 设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
 设置改动对已在运行的 AI 也生效：联网开关、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。

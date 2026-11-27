@@ -7,20 +7,21 @@ from pathlib import Path
 
 from .config import default_settings
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS rooms(
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL, author TEXT NOT NULL,
+# AUTOINCREMENT：删掉的讨论室 / 消息 id 永不复用（否则前端拿旧 id 可能操作到新讨论室）
+ROOMS_COLS = "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created REAL NOT NULL"
+MESSAGES_COLS = """id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL, author TEXT NOT NULL,
   kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL,
-  status TEXT NOT NULL DEFAULT 'done', meta TEXT NOT NULL DEFAULT '{}');
+  status TEXT NOT NULL DEFAULT 'done', meta TEXT NOT NULL DEFAULT '{}'"""
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS rooms(ROOMS_COLS);
+CREATE TABLE IF NOT EXISTS messages(MESSAGES_COLS);
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
 CREATE TABLE IF NOT EXISTS agent_state(
   room_id INTEGER NOT NULL, agent TEXT NOT NULL, session_id TEXT,
   last_seen INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT,
   mem_seen REAL NOT NULL DEFAULT 0, PRIMARY KEY(room_id, agent));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"""
+""".replace("ROOMS_COLS", ROOMS_COLS).replace("MESSAGES_COLS", MESSAGES_COLS)
 
 STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen")
 MESSAGE_COLUMNS = {"status": "TEXT NOT NULL DEFAULT 'done'", "meta": "TEXT NOT NULL DEFAULT '{}'"}
@@ -44,11 +45,29 @@ class Store:
         self.db.commit()
 
     def _migrate(self) -> None:
-        """旧库的 messages 表没有 status/meta 列：补上（旧数据视为 done）。"""
+        """旧库：messages 表没有 status/meta 列就补上（旧数据视为 done）；
+        rooms / messages 不是 AUTOINCREMENT 就重建表（数据原样保留）。"""
         have = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)")}
         for col, decl in MESSAGE_COLUMNS.items():
             if col not in have:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+        self.db.commit()
+        for table, cols in (("rooms", ROOMS_COLS), ("messages", MESSAGES_COLS)):
+            sql = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                  (table,)).fetchone()[0]
+            if "AUTOINCREMENT" in sql.upper():
+                continue
+            names = ", ".join(r["name"] for r in self.db.execute(f"PRAGMA table_info({table})"))
+            index = ("CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);"
+                     if table == "messages" else "")
+            self.db.executescript(f"""
+                BEGIN;
+                CREATE TABLE {table}__new({cols});
+                INSERT INTO {table}__new({names}) SELECT {names} FROM {table};
+                DROP TABLE {table};
+                ALTER TABLE {table}__new RENAME TO {table};
+                {index}
+                COMMIT;""")
 
     # 讨论室
     def create_room(self, name: str) -> dict:

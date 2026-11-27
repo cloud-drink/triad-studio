@@ -12,6 +12,7 @@ from pathlib import Path
 from .config import AGENTS, DISPLAY
 
 TYPES = ("user", "feedback", "project", "reference")
+CROSS_ROOM_TYPES = ("user", "feedback")  # 跨讨论室的偏好：删除讨论室时默认保留
 TAG_RE = re.compile(r"<memory\b([^>]*)>(.*?)</memory>", re.S)
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 ID_RE = re.compile(r"^\d{8}-[0-9a-f]{6}$")
@@ -200,10 +201,21 @@ class MemoryStore:
         out = [m for a in AGENTS for m in self.list(a) if m["updated"] > ts]
         return sorted(out, key=lambda m: m["updated"])
 
-    def for_room(self, room_id: int, room_name: str) -> list[dict]:
-        """属于某讨论室的记忆：有 room_id 的按 id 认；旧记忆没有 room_id，只能按讨论室名认。"""
-        return [m for a in AGENTS for m in self.list(a)
-                if m.get("room_id") == room_id or ("room_id" not in m and m.get("room") == room_name)]
+    def for_room(self, room_id: int, room_name: str, name_unique: bool = True) -> tuple[list[dict], int]:
+        """属于某讨论室的记忆：有 room_id 的按 id 认；旧记忆没有 room_id，只能按讨论室名认——
+        只在该名字只有这一个讨论室在用（name_unique）时才认，否则不认、只计数。
+        返回 (属于它的记忆, 认不清归属的旧记忆条数)。"""
+        mine, ambiguous = [], 0
+        for a in AGENTS:
+            for m in self.list(a):
+                if m.get("room_id") == room_id:
+                    mine.append(m)
+                elif "room_id" not in m and m.get("room") == room_name:
+                    if name_unique:
+                        mine.append(m)
+                    else:
+                        ambiguous += 1
+        return mine, ambiguous
 
     def apply(self, agent: str, ops: list[MemoryOp], room: str,
               room_id: int | None = None) -> list[dict]:

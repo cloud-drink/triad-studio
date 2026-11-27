@@ -115,11 +115,13 @@ def test_preview_reports_counts_without_changes(env):
     st = make(ws, home)
     rid = setup_room(st)
     other = st.store.create_room("别的")["id"]
-    st.memory.add("claude", "user", "属于本室", "架构", room_id=rid)
-    st.memory.add("codex", "user", "旧记忆只记了名字", "架构")
-    st.memory.add("codex", "user", "别的讨论室", "别的", room_id=other)
+    st.memory.add("claude", "project", "属于本室", "架构", room_id=rid)
+    st.memory.add("codex", "reference", "旧记忆只记了名字", "架构")
+    st.memory.add("codex", "project", "别的讨论室", "别的", room_id=other)
+    st.memory.add("claude", "user", "用户偏好", "架构", room_id=rid)
     p = st.delete_preview(rid)
     assert p["deleted"] is False and p["messages"] == 2 and p["memories"] == 2
+    assert p["kept_memories"] == 1 and p["ambiguous_memories"] == 0
     assert p["agents"]["claude"]["status"] == "exists"
     assert p["agents"]["codex"]["status"] == "exists"
     assert p["agents"]["antigravity"]["status"] == "exists"
@@ -147,14 +149,16 @@ def test_delete_moves_records_and_cleans_up(env):
     keep = setup_room(st, "保留")
     asyncio.run(st.room(rid).handle_user("@claude hi"))  # 起一个适配器
     st.store.update_agent_state(rid, "claude", session_id=CLAUDE_SID)
-    mine = st.memory.add("claude", "user", "本室的", "架构", room_id=rid)
-    legacy = st.memory.add("codex", "user", "旧记忆", "架构")
-    other = st.memory.add("codex", "user", "保留室的", "保留", room_id=keep)
+    mine = st.memory.add("claude", "project", "本室的", "架构", room_id=rid)
+    legacy = st.memory.add("codex", "reference", "旧记忆", "架构")
+    other = st.memory.add("codex", "project", "保留室的", "保留", room_id=keep)
+    pref = st.memory.add("codex", "feedback", "跨讨论室的偏好", "架构", room_id=rid)
     n_msgs = len(st.store.messages(rid))
 
     res = asyncio.run(st.delete_room(rid))
 
     assert res["deleted"] is True and res["messages"] == n_msgs and res["memories"] == 2
+    assert res["kept_memories"] == 1 and st.memory.get("codex", pref["id"]) is not None
     trash = Path(res["trash"])
     assert trash.parent == home / "trash" and trash.name.endswith(f"-{ws.name}-{rid}")
     assert res["agents"]["claude"]["status"] == "moved"
@@ -205,11 +209,13 @@ def test_permanent_delete_removes_everything(env):
     arch = Archiver()
     st = make(ws, home, archiver=arch)
     rid = setup_room(st)
-    mine = st.memory.add("claude", "user", "本室的", "架构", room_id=rid)
-    keep = st.memory.add("claude", "user", "别的", "别处", room_id=rid + 1)
+    mine = st.memory.add("claude", "project", "本室的", "架构", room_id=rid)
+    keep = st.memory.add("claude", "project", "别的", "别处", room_id=rid + 1)
+    pref = st.memory.add("claude", "user", "用户偏好", "架构", room_id=rid)
     res = asyncio.run(st.delete_room(rid, permanent=True))
     assert res["deleted"] is True and res["permanent"] is True and res["trash"] is None
-    assert res["memories"] == 1
+    assert res["memories"] == 1 and res["kept_memories"] == 1
+    assert st.memory.get("claude", pref["id"]) is not None
     assert res["agents"]["claude"]["status"] == "deleted"
     assert res["agents"]["antigravity"]["status"] == "deleted"
     assert res["agents"]["codex"]["status"] == "deleted"
@@ -282,22 +288,82 @@ async def test_delete_cancels_running_turn(env):
     assert st.store.agent_state(rid, "claude")["session_id"] is None
 
 
+def ident(st, rid):
+    room = st.store.get_room(rid)
+    return {"name": room["name"], "created": room["created"], "workspace": str(st.paths.workspace)}
+
+
 def test_api_delete_and_preview(env):
     home, ws = env
     seed_records(home, ws)
     st = make(ws, home)
     rid = setup_room(st)
+    q = ident(st, rid)
     client = TestClient(create_app(ws, st, allowed_hosts=TEST_HOSTS), headers=HDR)
     with client:
-        p = client.get(f"/api/rooms/{rid}/delete-preview").json()
+        p = client.get(f"/api/rooms/{rid}/delete-preview", params=q).json()
         assert p["messages"] == 2 and p["deleted"] is False
-        assert client.delete(f"/api/rooms/{rid}", headers={"X-Studio": ""}).status_code == 403
-        r = client.delete(f"/api/rooms/{rid}").json()
+        assert client.delete(f"/api/rooms/{rid}", params=q, headers={"X-Studio": ""}).status_code == 403
+        r = client.delete(f"/api/rooms/{rid}", params=q).json()
         assert r["deleted"] is True and r["messages"] == 2 and r["permanent"] is False
         rid2 = setup_room(st, "另一个")
-        r2 = client.delete(f"/api/rooms/{rid2}?permanent=true").json()
+        r2 = client.delete(f"/api/rooms/{rid2}", params={**ident(st, rid2), "permanent": "true"}).json()
         assert r2["permanent"] is True and r2["trash"] is None
-        assert client.delete(f"/api/rooms/{rid}").status_code == 404
-        assert client.get(f"/api/rooms/{rid}/delete-preview").status_code == 404
+        assert client.delete(f"/api/rooms/{rid}", params=q).status_code == 404
+        assert client.get(f"/api/rooms/{rid}/delete-preview", params=q).status_code == 404
         assert client.get(f"/api/rooms/{rid}/messages").status_code == 404
         assert rid not in [x["id"] for x in client.get("/api/rooms").json()]
+
+
+def test_legacy_memories_with_duplicate_room_name_are_ambiguous(env):
+    home, ws = env
+    st = make(ws, home)
+    rid = st.store.create_room("同名")["id"]
+    twin = st.store.create_room("同名")["id"]
+    legacy = st.memory.add("claude", "project", "旧记忆，不知道属于哪个", "同名")
+    mine = st.memory.add("claude", "project", "明确属于本室", "同名", room_id=rid)
+    p = st.delete_preview(rid)
+    assert p["memories"] == 1 and p["ambiguous_memories"] == 1
+    res = asyncio.run(st.delete_room(rid))
+    assert res["memories"] == 1 and res["ambiguous_memories"] == 1
+    assert st.memory.get("claude", legacy["id"]) is not None
+    assert st.memory.get("claude", mine["id"]) is None
+    # 只剩一个同名讨论室后，旧记忆就能按名字认了
+    assert st.delete_preview(twin)["memories"] == 1
+
+
+def test_delete_checks_room_identity(env):
+    from studio.room import RoomMismatch
+    home, ws = env
+    st = make(ws, home)
+    room = st.store.create_room("r")
+    rid = room["id"]
+    good = {"name": "r", "created": room["created"]}
+    for bad in ({"name": "别的", "created": room["created"]}, {"name": "r", "created": room["created"] + 1}):
+        with pytest.raises(RoomMismatch):
+            st.delete_preview(rid, expect=bad)
+        with pytest.raises(RoomMismatch):
+            asyncio.run(st.delete_room(rid, expect=bad))
+    assert st.store.get_room(rid)
+    assert st.delete_preview(rid, expect=good)["deleted"] is False
+    assert asyncio.run(st.delete_room(rid, expect=good))["deleted"] is True
+
+
+def test_api_delete_requires_matching_identity(env):
+    home, ws = env
+    st = make(ws, home)
+    room = st.store.create_room("r")
+    rid = room["id"]
+    q = {"name": "r", "created": room["created"], "workspace": str(st.paths.workspace)}
+    client = TestClient(create_app(ws, st, allowed_hosts=TEST_HOSTS), headers=HDR)
+    with client:
+        for bad in ({}, {**q, "name": "x"}, {**q, "created": room["created"] + 1},
+                    {**q, "workspace": str(home)}):
+            for call in (lambda: client.get(f"/api/rooms/{rid}/delete-preview", params=bad),
+                         lambda: client.delete(f"/api/rooms/{rid}", params=bad)):
+                r = call()
+                assert r.status_code == 409 and r.json()["detail"]
+        assert st.store.get_room(rid)
+        assert client.get(f"/api/rooms/{rid}/delete-preview", params=q).status_code == 200
+        assert client.delete(f"/api/rooms/{rid}", params=q).json()["deleted"] is True
+        assert client.delete(f"/api/rooms/{rid}", params=q).status_code == 404

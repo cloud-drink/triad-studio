@@ -164,22 +164,32 @@ function closeRoom() {
   updateHint();
 }
 
-const AGENT_STATUS = { moved: "已移入回收区", archived: "已归档", missing: "没有找到" };
+const AGENT_STATUS = { exists: "找到了", moved: "已移入回收区", archived: "已归档", deleted: "已删除", missing: "没有找到", none: "没有会话" };
 async function deleteRoom(r) {
+  // 带上讨论室名、创建时间和当前工作区：服务端对不上就拒绝（409），不会删错讨论室
+  const ident = `name=${encodeURIComponent(r.name)}&created=${encodeURIComponent(r.created)}`
+    + `&workspace=${encodeURIComponent(workspace || "")}`;
   let p;
-  try { p = await api(`/api/rooms/${r.id}/delete-preview`); }
+  try { p = await api(`/api/rooms/${r.id}/delete-preview?${ident}`); }
   catch (err) { alert("无法删除讨论室：" + err.message); return; }
   const agents = Object.entries(p.agents || {});
+  const withRecords = agents.filter(([, st]) => st.status !== "none").map(([a]) => NAMES[a] || a);
+  const memoryNotes = () => [
+    ...(p.kept_memories ? [`保留 ${p.kept_memories} 条跨讨论室的偏好记忆（user / feedback 类），不会删除`] : []),
+    ...(p.ambiguous_memories ? [`另有 ${p.ambiguous_memories} 条旧记忆只记了讨论室名、而这个名字有多个讨论室在用，无法确定归属，不会删除`] : []),
+  ];
   const recoverable = () => [
     `消息：${p.messages} 条`,
     `本讨论室产生的记忆：${p.memories} 条`,
+    ...memoryNotes(),
     ...agents.map(([a, st]) =>
-      `${NAMES[a] || a} 自己的对话记录：${AGENT_STATUS[st.status] || st.status}${st.detail ? "（" + st.detail + "）" : ""}`),
-    `以上内容都会移入可恢复的回收区：${p.trash}`,
+      `${NAMES[a] || a} 自己的对话记录文件：${AGENT_STATUS[st.status] || st.status}${st.detail ? "（" + st.detail + "）" : ""}`),
+    `以上内容都会移入可恢复的回收区，大致位置：${p.trash}（实际文件夹名按删除时的时间生成）`,
   ];
   const permanentLines = () => [
-    `将永久删除：消息 ${p.messages} 条、本讨论室产生的记忆 ${p.memories} 条，`
-      + `以及 ${agents.map(([a]) => NAMES[a] || a).join("、") || "各 AI"} 自己的对话记录。`,
+    `将永久删除：消息 ${p.messages} 条、本讨论室产生的记忆 ${p.memories} 条`
+      + (withRecords.length ? `，以及 ${withRecords.join("、")} 自己的对话记录文件。` : "。"),
+    ...memoryNotes(),
     "永久删除后无法恢复。",
   ];
   let permanent = false;
@@ -209,7 +219,7 @@ async function deleteRoom(r) {
   if (!ok) return;
   let res;
   try {
-    res = await api(`/api/rooms/${r.id}${permanent ? "?permanent=true" : ""}`, { method: "DELETE" });
+    res = await api(`/api/rooms/${r.id}?${ident}${permanent ? "&permanent=true" : ""}`, { method: "DELETE" });
     if (!res.deleted) { alert("删除未完成"); return; }
   } catch (err) { alert("删除失败：" + err.message); return; }
   if (r.id === currentRoom) closeRoom();

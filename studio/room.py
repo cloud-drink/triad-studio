@@ -12,7 +12,7 @@ from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
 from .config import AGENTS, DISPLAY, Paths
 from .hub import Hub
-from .memory import MemoryStore, parse_tags
+from .memory import CROSS_ROOM_TYPES, MemoryStore, parse_tags
 from .procman import ProcessManager
 from .router import HopCounter, ai_mentions, plan_recipients
 from .store import Store
@@ -23,6 +23,10 @@ DELTA_MAX_ROWS = 300
 
 class _Stopped(Exception):
     """回合还没发出输入就被停止。"""
+
+
+class RoomMismatch(Exception):
+    """要删除的讨论室与调用方以为的不是同一个（名字或创建时间对不上）。"""
 
 
 FENCE_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.S | re.M)
@@ -118,25 +122,49 @@ class Studio:
             d = root / f"{base}-{n}"
         return d
 
-    def delete_preview(self, room_id: int, permanent: bool = False) -> dict:
-        """删除前的确认信息：不做任何改动。"""
+    def _room_memories(self, room_id: int, room: dict) -> tuple[list[dict], int, int]:
+        """(要删的记忆, 保留的跨讨论室偏好条数, 认不清归属的旧记忆条数)。
+        user / feedback 类记忆是跨讨论室的偏好，删除讨论室时保留；只删 project / reference。"""
+        same = sum(1 for r in self.store.list_rooms() if r["name"] == room["name"])
+        mems, ambiguous = self.memory.for_room(room_id, room["name"], name_unique=same == 1)
+        drop = [m for m in mems if m.get("type") not in CROSS_ROOM_TYPES]
+        return drop, len(mems) - len(drop), ambiguous
+
+    def _check_room(self, room_id: int, expect: dict | None) -> dict:
+        """讨论室存在且没在删除中；给了 expect（name / created）时还要对得上，否则 RoomMismatch。"""
         room = self.store.get_room(room_id)
         if not room or room_id in self.deleting:
             raise KeyError(room_id)
+        if expect is not None:
+            try:
+                same = (expect.get("name") == room["name"]
+                        and abs(float(expect.get("created")) - room["created"]) < 1e-6)
+            except (TypeError, ValueError):
+                same = False
+            if not same:
+                raise RoomMismatch(room_id)
+        return room
+
+    def delete_preview(self, room_id: int, permanent: bool = False,
+                       expect: dict | None = None) -> dict:
+        """删除前的确认信息：不做任何改动。"""
+        room = self._check_room(room_id, expect)
+        drop, kept, ambiguous = self._room_memories(room_id, room)
         return {"deleted": False, "permanent": permanent,
                 "messages": self.store.count_messages(room_id),
-                "memories": len(self.memory.for_room(room_id, room["name"])),
+                "memories": len(drop), "kept_memories": kept, "ambiguous_memories": ambiguous,
                 "trash": None if permanent else str(self._trash_dir(room_id)),
                 "conclusions": self._room_conclusions(room_id),
                 "agents": {a: self._agent_preview(room_id, a) for a in AGENTS}}
 
-    async def delete_room(self, room_id: int, permanent: bool = False) -> dict:
+    async def delete_room(self, room_id: int, permanent: bool = False,
+                          expect: dict | None = None) -> dict:
         """删除讨论室：停掉回复、结束进程，再清理三家的聊天记录和记忆、删数据库行。
         permanent=False：聊天记录移入回收站（Codex 归档）、记忆进记忆回收区，可恢复；
-        permanent=True：全部彻底删除（Codex 用 thread/delete）。结论文件保留。"""
-        room = self.store.get_room(room_id)
-        if not room or room_id in self.deleting:
-            raise KeyError(room_id)
+        permanent=True：全部彻底删除（Codex 用 thread/delete）。结论文件保留。
+        user / feedback 类记忆（跨讨论室的偏好）两种方式都保留。
+        expect：调用方以为的讨论室（name / created），对不上抛 RoomMismatch。"""
+        room = self._check_room(room_id, expect)
         self.deleting.add(room_id)
         try:
             return await self._delete_room(room_id, room, permanent)
@@ -161,7 +189,7 @@ class Studio:
         for a in AGENTS:
             agents[a] = await self._clean_agent(room_id, a, trash, permanent, moved)
 
-        mems = self.memory.for_room(room_id, room["name"])
+        mems, kept, ambiguous = self._room_memories(room_id, room)
         drop = self.memory.purge if permanent else self.memory.delete
         gone = [m for m in mems if drop(m["agent"], m["id"])]
         conclusions = self._room_conclusions(room_id)
@@ -175,6 +203,7 @@ class Studio:
                 "memories": [{"agent": m["agent"], "id": m["id"],
                               "trash": str(self.memory.trash / f"{m['agent']}__{m['id']}.md")}
                              for m in gone],
+                "kept_memories": kept, "ambiguous_memories": ambiguous,
                 "conclusions": conclusions,
                 "howto": "把 moved 里每项的 to 移回 from 即可恢复；Codex 会话在 Codex 里取消归档；"
                          "记忆在工作室的记忆回收区恢复（30 天内）。",
@@ -183,6 +212,7 @@ class Studio:
                 json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         self.hub.publish(room_id, {"type": "room_deleted", "room_id": room_id})
         return {"deleted": True, "permanent": permanent, "messages": n, "memories": len(gone),
+                "kept_memories": kept, "ambiguous_memories": ambiguous,
                 "trash": None if trash is None else str(trash),
                 "conclusions": conclusions, "agents": agents}
 

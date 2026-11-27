@@ -2,7 +2,7 @@
 
 前端只通过以下接口与后端交互，替换 UI 时只需遵守本文档。
 后端地址默认 `http://127.0.0.1:8765`，静态前端（`web/`）挂在 `/`。
-出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论不存在为 404，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
+出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论不存在为 404，删除讨论室时身份对不上为 409，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
 
 ## 本机访问限制
 
@@ -16,9 +16,9 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/state` | `{workspace, processes:[{pid,label,started}], settings, agents:[{id,name}]}` |
-| GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}` |
-| GET | `/api/rooms/{id}/delete-preview?permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为将要使用的回收站路径） |
-| DELETE | `/api/rooms/{id}?permanent=false` | 删除讨论室，见下方「删除讨论室」 |
+| GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}`。讨论室与消息的 id 永不复用（删掉的 id 不会再分配） |
+| GET | `/api/rooms/{id}/delete-preview?name=&created=&workspace=&permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为回收站的大致路径，实际文件夹名按删除时的时间生成） |
+| DELETE | `/api/rooms/{id}?name=&created=&workspace=&permanent=false` | 删除讨论室，见下方「删除讨论室」 |
 | GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的） |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
@@ -40,13 +40,16 @@
 
 ## 删除讨论室
 
-`DELETE /api/rooms/{id}`（同样要带 `X-Studio: 1`；讨论室不存在或正在被删除为 404）依次：
+`DELETE /api/rooms/{id}`（同样要带 `X-Studio: 1`；讨论室不存在或正在被删除为 404）。
+预览和删除都必须带上前端以为的讨论室身份：`name`（讨论室名）、`created`（讨论室对象里的创建时间）、`workspace`（`/api/state` 返回的当前工作区路径）；缺任何一个或与服务端不一致（如工作区已切换、讨论室已不是原来那个）一律 409 `{detail}`，不做任何改动。
+
+依次：
 1. 停止该讨论室的回复与讨论（排队和进行中的都取消），关闭它的三个 AI 进程；
 2. 清理三家 AI 自己保存的、该讨论室会话的聊天记录（只认数据库里记下的会话 ID，ID 不合法则不处理并报 `error`；只动文件名与会话 ID 完全一致的条目）：
    - Claude：`<CLAUDE_CONFIG_DIR 或 ~/.claude>/projects/<工作区绝对路径，非 ASCII 字母数字都换成 ->/<会话ID>.jsonl` 及同名文件夹；
    - Codex：用一个临时的 `codex app-server`（关 MCP、关联网，不发提示词）调用 `thread/archive`（彻底删除时 `thread/delete`）；
    - Antigravity：`~/.gemini/antigravity-cli/{conversations,brain,annotations,implicit}/` 下的 `<会话ID>`、`<会话ID>.*`；
-3. 该讨论室的记忆（记忆带 `room_id` 的按它认；旧记忆没有 `room_id`，按讨论室名认）：默认移入记忆回收区；
+3. 该讨论室的记忆（记忆带 `room_id` 的按它认；旧记忆没有 `room_id`，只在这个名字只有一个讨论室在用时才按名字认，否则不动并计入 `ambiguous_memories`）：只删 `project` / `reference` 类，默认移入记忆回收区；`user` / `feedback` 类是跨讨论室的偏好，两种删除方式都保留（计入 `kept_memories`）；
 4. 删除该讨论室的消息、AI 会话状态和讨论室本身。结论文件（`.studio/conclusions/`）保留，只在结果里列出；
 5. 向该讨论室的 WebSocket 推送 `{type:"room_deleted", room_id}`。
 
@@ -55,7 +58,7 @@
 
 返回（预览同格式）：
 ```
-{deleted, permanent, messages, memories, trash: 路径或 null, conclusions: [文件名],
+{deleted, permanent, messages, memories, kept_memories, ambiguous_memories, trash: 路径或 null, conclusions: [文件名],
  agents: {claude|codex|antigravity: {status, detail}}}
 ```
 `status`：`none`（该 AI 在此讨论室没有会话）、`moved`（已移入回收站，detail 为新路径）、`archived`（Codex 已归档）、`deleted`（已彻底删除）、`missing`（找不到记录）、`error`（ID 不合法或操作失败，detail 为原因；不影响其余步骤）；预览里另有 `exists`（找到了，detail 为路径列表）。

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from . import workspaces
 from .config import AGENTS, DISPLAY, default_settings
 from .discussion import read_conclusion
-from .room import Studio
+from .room import RoomMismatch, Studio
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 MODELS_TIMEOUT = 120
@@ -91,6 +91,15 @@ def _remember(ws: Path, recent_file: Path | None) -> list[str]:
         return workspaces.add_recent(ws, recent_file)
     except OSError:
         return workspaces.load_recent(recent_file)
+
+
+def _same_path(a: str, b: Path) -> bool:
+    if a == str(b):
+        return True
+    try:
+        return Path(a).expanduser().resolve() == Path(b).resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def _check_settings(patch: dict) -> None:
@@ -194,19 +203,34 @@ def create_app(workspace: Path, studio: Studio | None = None,
         name = str(payload.get("name") or "").strip() or "新讨论室"
         return cur().store.create_room(name)
 
+    def room_identity(s: Studio, name: str | None, created: float | None,
+                      workspace: str | None) -> dict:
+        """删除 / 预览要带上前端以为的讨论室（名字、创建时间）和工作区；工作区不对直接 409。"""
+        if workspace is None or not _same_path(workspace, s.paths.workspace):
+            raise HTTPException(409, "工作区已切换，请刷新后再删除")
+        return {"name": name, "created": created}
+
     @app.get("/api/rooms/{room_id}/delete-preview")
-    def delete_preview(room_id: int, permanent: bool = False):
+    def delete_preview(room_id: int, permanent: bool = False, name: str | None = None,
+                       created: float | None = None, workspace: str | None = None):
+        s = cur()
         try:
-            return cur().delete_preview(room_id, permanent)
+            return s.delete_preview(room_id, permanent, room_identity(s, name, created, workspace))
         except KeyError:
             raise HTTPException(404, "讨论室不存在") from None
+        except RoomMismatch:
+            raise HTTPException(409, "讨论室已变化（名字或创建时间对不上），请刷新后再删除") from None
 
     @app.delete("/api/rooms/{room_id}")
-    async def delete_room(room_id: int, permanent: bool = False):
+    async def delete_room(room_id: int, permanent: bool = False, name: str | None = None,
+                          created: float | None = None, workspace: str | None = None):
+        s = cur()
         try:
-            return await cur().delete_room(room_id, permanent)
+            return await s.delete_room(room_id, permanent, room_identity(s, name, created, workspace))
         except KeyError:
             raise HTTPException(404, "讨论室不存在") from None
+        except RoomMismatch:
+            raise HTTPException(409, "讨论室已变化（名字或创建时间对不上），请刷新后再删除") from None
 
     @app.get("/api/rooms/{room_id}/messages")
     def messages(room_id: int, after: int = 0):

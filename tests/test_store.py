@@ -92,3 +92,43 @@ def test_finish_stale_streaming(tmp_path):
     assert rows[b["id"]]["kind"] == "chat" and rows[b["id"]]["content"] == "半截"
     assert all(m["status"] == "done" for m in rows.values())
     assert s.finish_stale_streaming() == 0
+
+
+def test_ids_not_reused_after_delete(tmp_path):
+    s = Store(tmp_path / "db.sqlite")
+    s.create_room("a")
+    b = s.create_room("b")
+    m = s.add_message(b["id"], "user", "chat", "x")
+    s.delete_room(b["id"])
+    c = s.create_room("c")
+    assert c["id"] > b["id"]
+    assert s.add_message(c["id"], "user", "chat", "y")["id"] > m["id"]
+
+
+def test_migrates_old_tables_to_autoincrement(tmp_path):
+    import sqlite3
+    path = tmp_path / "db.sqlite"
+    db = sqlite3.connect(str(path))
+    db.executescript("""
+    CREATE TABLE rooms(id INTEGER PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL);
+    CREATE TABLE messages(
+      id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL, author TEXT NOT NULL,
+      kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'done', meta TEXT NOT NULL DEFAULT '{}');
+    INSERT INTO rooms(id, name, created) VALUES(1, '一', 1.5), (3, '三', 2.5);
+    INSERT INTO messages(id, room_id, author, kind, content, created, status, meta)
+      VALUES(1, 1, 'user', 'chat', '甲', 0, 'done', '{"a":1}'), (7, 3, 'claude', 'chat', '乙', 0, 'done', '{}');
+    """)
+    db.commit()
+    db.close()
+    s = Store(path)
+    assert [(r["id"], r["name"], r["created"]) for r in s.list_rooms()] == [(1, "一", 1.5), (3, "三", 2.5)]
+    assert s.messages(1)[0]["meta"] == {"a": 1} and s.messages(3)[0]["content"] == "乙"
+    sql = " ".join(r[0] for r in s.db.execute("SELECT sql FROM sqlite_master WHERE name IN ('rooms','messages')"))
+    assert sql.count("AUTOINCREMENT") == 2
+    s.delete_room(3)
+    assert s.create_room("新")["id"] == 4
+    assert s.add_message(1, "user", "chat", "丙")["id"] == 8
+    assert s.db.execute("SELECT name FROM sqlite_master WHERE name='idx_messages_room'").fetchone()
+    Store(path)  # 再次打开不重复迁移
+    assert Store(path).get_room(1)["name"] == "一"

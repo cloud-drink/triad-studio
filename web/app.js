@@ -22,6 +22,7 @@ function confirmDialog(title, lines, okLabel = "确定", setup = null) {
   const dlg = $("#confirm-dialog");
   if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(confirm([title, ...lines].join("\n")));
   dlg.textContent = "";
+  dlg.classList.remove("permanent");
   dlg.appendChild(el("h4", "confirm-title", title));
   const body = el("div", "confirm-body");
   lines.forEach((l) => body.appendChild(el("p", "confirm-line", l)));
@@ -33,10 +34,12 @@ function confirmDialog(title, lines, okLabel = "确定", setup = null) {
   if (setup) setup(dlg, ok);
   dlg.appendChild(row);
   return new Promise((resolve) => {
-    const done = (v) => { dlg.onclose = null; if (dlg.open) dlg.close(); resolve(v); };
+    // Esc 走 cancel 事件而不是 close：close 事件是异步派发的，连续弹两个确认框时
+    // 上一个的 close 会落到下一个身上把它直接取消
+    const done = (v) => { dlg.oncancel = null; if (dlg.open) dlg.close(); resolve(v); };
     cancel.onclick = () => done(false);
     ok.onclick = () => done(true);
-    dlg.onclose = () => done(false);  // Esc
+    dlg.oncancel = (e) => { e.preventDefault(); done(false); };
     dlg.showModal();
     cancel.focus();
   });
@@ -127,8 +130,8 @@ function clearChat() {
   $("#agents-bar").textContent = "";
 }
 
-// 讨论室
-async function loadRooms() {
+// 讨论室；autoOpen=false 时不自动打开第一个讨论室（留在当前页面，如回收站）
+async function loadRooms(autoOpen = true) {
   roomList = await api("/api/rooms");
   const ul = $("#rooms"); ul.textContent = "";
   roomList.forEach((r) => {
@@ -145,7 +148,7 @@ async function loadRooms() {
   $("#input").disabled = !roomList.length;
   updateHint();
   if (currentRoom && !roomList.some((r) => r.id === currentRoom)) closeRoom();
-  if (!currentRoom && roomList.length) openRoom(roomList[0].id);
+  if (autoOpen && !currentRoom && roomList.length) openRoom(roomList[0].id);
 }
 $("#new-room").onclick = async () => {
   const name = prompt("讨论室名称", "新讨论室"); if (!name) return;
@@ -224,7 +227,8 @@ async function deleteRoom(r) {
   } catch (err) { alert("删除失败：" + err.message); return; }
   if (r.id === currentRoom) closeRoom();
   loadRooms().catch((err) => alert("刷新讨论室列表失败：" + err.message));
-  alert(res.permanent ? `讨论室「${r.name}」已永久删除` : `讨论室「${r.name}」已移入回收区：${res.trash}`);
+  alert(res.permanent ? `讨论室「${r.name}」已永久删除`
+    : `讨论室「${r.name}」已移入回收站，可在左侧「回收站」恢复。\n位置：${res.trash}`);
 }
 
 function connectWs(id, tok) {
@@ -489,8 +493,13 @@ function showView(name) {
   if (name === "memory") renderMemory().catch(fail);
   if (name === "conclusions") renderConclusions().catch(fail);
   if (name === "settings") renderSettings().catch(fail);
+  if (name === "trash") { trashNotice = null; renderTrash().catch(fail); }
 }
 document.querySelectorAll(".nav").forEach((b) => (b.onclick = () => showView(b.dataset.view)));
+
+// 改动类接口需带当前工作区，服务端对不上就拒绝（409）
+function wsQuery() { return "workspace=" + encodeURIComponent(workspace || ""); }
+function fmtTime(sec) { return sec ? new Date(sec * 1000).toLocaleString() : "时间未知"; }
 
 async function act(fn, what) { try { await fn(); } catch (err) { alert(what + "失败：" + err.message); } }
 
@@ -543,6 +552,7 @@ async function renderConclusions() {
   list.forEach((c) => {
     const b = el("div", "card", `${c.title}\n`); b.appendChild(el("span", "muted", `${c.name} · ${new Date(c.mtime * 1000).toLocaleString()} `));
     const link = roomLink(c.room_id); if (link) b.appendChild(link);
+    b.appendChild(conclusionDeleteButton(c.name, c.title, tok));
     b.style.cursor = "pointer";
     b.onclick = () => showConclusion(c.name).catch((err) => alert("打开失败：" + err.message));
     v.appendChild(b);
@@ -559,7 +569,185 @@ async function showConclusion(name) {
   back.onclick = (e) => { e.preventDefault(); renderConclusions().catch(() => {}); };
   nav.appendChild(back);
   const link = roomLink(d.room_id); if (link) nav.appendChild(link);
+  const heading = /^#\s+(.+)$/m.exec(d.content);
+  nav.appendChild(conclusionDeleteButton(d.name, heading ? heading[1].trim() : d.name, tok));
   v.append(nav, el("pre", "", d.content));
+}
+
+// 结论的「删除」按钮：默认移入回收站；勾「永久删除」需再确认一次。删除后回到结论列表
+function conclusionDeleteButton(name, title, tok) {
+  const del = el("button", "conclusion-del", "删除");
+  del.type = "button";
+  del.onclick = async (e) => {
+    e.stopPropagation();
+    const recoverable = [`结论文件：${name}`, "将移入「回收站」，可在那里恢复。"];
+    const permanentLines = [`结论文件：${name}`, "将直接永久删除，不进回收站，无法恢复。"];
+    let permanent = false;
+    const ok = await confirmDialog(`删除结论「${title}」？`, recoverable, "删除", (dlg, okBtn) => {
+      const body = dlg.querySelector(".confirm-body");
+      const box = el("label", "confirm-permanent");
+      const cb = el("input"); cb.type = "checkbox";
+      box.append(cb, document.createTextNode(" 永久删除（不可恢复）"));
+      cb.onchange = () => {
+        permanent = cb.checked;
+        body.textContent = "";
+        (permanent ? permanentLines : recoverable).forEach((l) => body.appendChild(el("p", "confirm-line", l)));
+        dlg.classList.toggle("permanent", permanent);
+        okBtn.textContent = permanent ? "永久删除" : "删除";
+      };
+      dlg.appendChild(box);
+    });
+    if (!ok) return;
+    if (permanent && !(await confirmDialog("再次确认永久删除", [`结论「${title}」（${name}）将被永久删除，无法恢复。`], "永久删除"))) return;
+    del.disabled = true;
+    try {
+      await api(`/api/conclusions/${encodeURIComponent(name)}?${wsQuery()}&permanent=${permanent}`, { method: "DELETE" });
+    } catch (err) { del.disabled = false; alert("删除结论失败：" + err.message); return; }
+    if (tok === viewTok) renderConclusions().catch((err) => alert("刷新结论列表失败：" + err.message));
+  };
+  return del;
+}
+
+// 回收站
+const TRASH_AGENT_STATUS = { moved: "已移入回收站", archived: "Codex 已归档", missing: "未找到", none: "无会话", error: "出错", deleted: "已删除" };
+const CODEX_RESTORE_STATUS = { unarchived: "已取消归档", none: "无会话", error: "出错" };
+const CODEX_PURGE_STATUS = { deleted: "已删除", none: "无会话", error: "出错" };
+let trashNotice = null;  // 最近一次操作的结果面板，重画列表时保留在顶部
+
+// 结果面板：lines 为字符串或元素；error=true 显示为错误样式
+function makeNotice(title, lines, error = false) {
+  const box = el("div", "trash-notice" + (error ? " error-notice" : ""));
+  const head = el("div", "trash-notice-head");
+  head.appendChild(el("strong", "", title));
+  const x = el("button", "trash-notice-close", "×"); x.type = "button"; x.title = "关闭";
+  x.onclick = () => { box.remove(); if (trashNotice === box) trashNotice = null; };
+  head.appendChild(x);
+  box.appendChild(head);
+  lines.forEach((l) => box.appendChild(typeof l === "string" ? el("div", "trash-notice-line", l) : l));
+  return box;
+}
+
+function restoreNotice(res, name) {
+  const lines = [];
+  if (res.room) {
+    const row = el("div", "trash-notice-line");
+    row.appendChild(document.createTextNode(`讨论室：「${res.room.name}」 `));
+    const a = el("a", "", "打开"); a.href = "#";
+    a.onclick = (e) => { e.preventDefault(); openRoom(res.room.id); };
+    row.appendChild(a);
+    lines.push(row);
+  }
+  const f = res.files || {};
+  lines.push(`对话记录文件：恢复 ${(f.restored || []).length} 个`);
+  (f.conflicts || []).forEach((c) => lines.push(el("div", "trash-notice-line error",
+    `冲突：${NAMES[c.agent] || c.agent} ${c.path}${c.detail ? " — " + c.detail : ""}`)));
+  (f.errors || []).forEach((c) => lines.push(el("div", "trash-notice-line error",
+    `错误：${NAMES[c.agent] || c.agent} ${c.path}${c.detail ? " — " + c.detail : ""}`)));
+  const cx = res.codex || {};
+  if (cx.status) lines.push(el("div", "trash-notice-line" + (cx.status === "error" ? " error" : ""),
+    `Codex 会话：${CODEX_RESTORE_STATUS[cx.status] || cx.status}${cx.detail ? "（" + cx.detail + "）" : ""}`));
+  lines.push(`工作室消息：写回 ${res.messages || 0} 条${res.messages_backed_up === false ? "（工作室消息未备份）" : ""}`);
+  if (res.memories_restored || res.memories_missing)
+    lines.push(`记忆：恢复 ${res.memories_restored || 0} 条` + (res.memories_missing ? `，${res.memories_missing} 条已不在记忆回收区` : ""));
+  (res.notes || []).forEach((n) => lines.push(n));
+  if (res.trash_kept) lines.push(el("div", "trash-notice-line error", "回收项已保留，可处理冲突后重试"));
+  const ok = res.room && !res.trash_kept;
+  return makeNotice(ok ? `已恢复讨论室「${name}」` : `讨论室「${name}」恢复未完成`, lines, !ok);
+}
+
+async function renderTrash() {
+  const tok = ++viewTok;
+  const data = await api("/api/trash");
+  if (tok !== viewTok) return;
+  const v = $("#view-trash"); v.textContent = "";
+  v.appendChild(el("h3", "", "回收站"));
+  v.appendChild(el("p", "muted", "只显示当前工作区；回收站不会自动清空。"));
+  if (trashNotice) v.appendChild(trashNotice);
+
+  // 执行一个回收站操作：期间禁用这一条的按钮；结束后（仍在本页时）显示结果并重画
+  const run = async (item, fn) => {
+    item.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    let notice;
+    try { notice = await fn(); } catch (err) { notice = makeNotice("操作失败", [err.message], true); }
+    if (tok !== viewTok) return;
+    trashNotice = notice;
+    renderTrash().catch((err) => v.appendChild(el("p", "muted", "刷新失败：" + err.message)));
+  };
+
+  v.appendChild(el("h4", "", "已删除的讨论室"));
+  if (!data.rooms.length) v.appendChild(el("p", "muted trash-empty", "没有已删除的讨论室。在左侧讨论室上点「删除」（不勾永久删除）后会出现在这里。"));
+  data.rooms.forEach((r) => {
+    const item = el("div", "trash-item");
+    item.dataset.id = r.id;
+    const head = el("div", "trash-title");
+    head.appendChild(el("span", "trash-name", "# " + r.room_name));
+    if (!r.messages_backed_up) head.appendChild(el("span", "trash-badge", "工作室消息未备份"));
+    if (r.restored_room != null) head.appendChild(el("span", "trash-badge", "上次恢复未完成"));
+    item.appendChild(head);
+    item.appendChild(el("div", "muted", `删除于 ${fmtTime(r.deleted_at)} · 消息 ${r.messages} 条 · 记忆 ${r.memories} 条`));
+    const agents = el("div", "trash-agents muted");
+    agents.textContent = AGENT_IDS.filter((a) => r.agents && r.agents[a])
+      .map((a) => {
+        const label = TRASH_AGENT_STATUS[r.agents[a]] || r.agents[a];
+        return label.startsWith(NAMES[a]) ? label : `${NAMES[a]}：${label}`;  // 「Codex 已归档」不再重复前缀
+      }).join(" · ");
+    item.appendChild(agents);
+    const acts = el("div", "trash-actions");
+    const restore = el("button", "trash-restore", "恢复"), purge = el("button", "danger trash-purge", "彻底删除");
+    restore.type = purge.type = "button";
+    restore.onclick = () => run(item, async () => {
+      const res = await api(`/api/trash/rooms/${encodeURIComponent(r.id)}/restore?${wsQuery()}`, { method: "POST" });
+      await loadRooms(false).catch(() => {});
+      return restoreNotice(res, r.room_name);
+    });
+    purge.onclick = async () => {
+      const ok = await confirmDialog(`彻底删除「${r.room_name}」？`, [
+        "将删除这个回收项里的工作室消息备份和各 AI 的对话记录文件，无法恢复。",
+        "Codex 已归档的对话也会一并删除。",
+      ], "彻底删除");
+      if (!ok) return;
+      run(item, async () => {
+        const res = await api(`/api/trash/rooms/${encodeURIComponent(r.id)}?${wsQuery()}`, { method: "DELETE" });
+        const cx = res.codex || {};
+        return makeNotice(`已彻底删除讨论室「${r.room_name}」`,
+          [`Codex 会话：${CODEX_PURGE_STATUS[cx.status] || cx.status || "无会话"}${cx.detail ? "（" + cx.detail + "）" : ""}`],
+          cx.status === "error");
+      });
+    };
+    acts.append(restore, purge);
+    item.appendChild(acts);
+    v.appendChild(item);
+  });
+
+  v.appendChild(el("h4", "", "已删除的结论"));
+  if (!data.conclusions.length) v.appendChild(el("p", "muted trash-empty", "没有已删除的结论。在「讨论结论」里点「删除」（不勾永久删除）后会出现在这里。"));
+  data.conclusions.forEach((c) => {
+    const item = el("div", "trash-item");
+    item.dataset.name = c.name;
+    const head = el("div", "trash-title");
+    head.appendChild(el("span", "trash-name", c.title || c.name));
+    item.appendChild(head);
+    item.appendChild(el("div", "muted", `${c.name} · 删除于 ${fmtTime(c.deleted_at)}`));
+    const acts = el("div", "trash-actions");
+    const restore = el("button", "trash-restore", "恢复"), purge = el("button", "danger trash-purge", "彻底删除");
+    restore.type = purge.type = "button";
+    restore.onclick = () => run(item, async () => {
+      const res = await api(`/api/trash/conclusions/${encodeURIComponent(c.name)}/restore?${wsQuery()}`, { method: "POST" });
+      return makeNotice(`已恢复结论「${c.title || c.name}」`,
+        [res.renamed ? `已有同名结论，恢复为 ${res.name}` : `文件：${res.name}`]);
+    });
+    purge.onclick = async () => {
+      const ok = await confirmDialog(`彻底删除结论「${c.title || c.name}」？`, [`结论文件：${c.name}`, "彻底删除后无法恢复。"], "彻底删除");
+      if (!ok) return;
+      run(item, async () => {
+        await api(`/api/trash/conclusions/${encodeURIComponent(c.name)}?${wsQuery()}`, { method: "DELETE" });
+        return makeNotice(`已彻底删除结论「${c.title || c.name}」`, []);
+      });
+    };
+    acts.append(restore, purge);
+    item.appendChild(acts);
+    v.appendChild(item);
+  });
 }
 
 async function renderSettings() {

@@ -55,3 +55,14 @@ pre { white-space:pre-wrap; background:var(--panel); border:1px solid var(--line
 .confirm-name { width:100%; padding:6px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); }
 .confirm-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; } button.danger { color:#c0392b; border-color:#c0392b; }
 button:disabled { opacity:.5; cursor:default; }
+/* 回收站 / 结论删除 */
+.trash-item { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:8px; display:flex; flex-direction:column; gap:2px; }
+.trash-title { display:flex; align-items:center; gap:8px; flex-wrap:wrap; } .trash-name { font-weight:600; word-break:break-all; }
+.trash-badge { font-size:11px; border:1px solid #c0392b; color:#c0392b; border-radius:10px; padding:0 8px; }
+.trash-actions { display:flex; gap:8px; margin-top:6px; }
+.trash-notice { border:1px solid var(--line); border-left:3px solid var(--codex); border-radius:8px; background:var(--panel); padding:8px 10px; margin-bottom:12px; }
+.trash-notice.error-notice { border-left-color:#c0392b; }
+.trash-notice-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; }
+.trash-notice-close { border:none; padding:0 6px; color:var(--muted); } .trash-notice-line { word-break:break-all; }
+.trash-notice-line.error { color:#c0392b; font-size:14px; }
+.conclusion-del { margin-left:8px; font-size:12px; padding:1px 8px; }

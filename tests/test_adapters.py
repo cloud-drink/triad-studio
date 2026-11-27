@@ -296,3 +296,25 @@ async def test_claude_interrupt_maps_to_text(pm, fake, tmp_path):
     evs = await task
     assert evs[-1].kind == "error" and evs[-1].text == "已中断"
     await a.close()
+
+
+# 删除讨论室：临时 app-server 只做 thread/archive|delete，不开新会话、不发提示词，结束后进程关闭
+@pytest.mark.parametrize("op", ["archive", "delete"])
+async def test_codex_thread_op(pm, fake, tmp_path, codex_home, op):
+    rec = fake("codex", FAKE_MCP="drawio")
+    a = make_adapter("codex", pm, tmp_path, web=True)
+    await a.thread_op(op, "t-123")
+    methods = [r["method"] for r in rec() if "method" in r]
+    assert methods == ["initialize", "initialized", f"thread/{op}"]
+    assert next(r["params"] for r in rec() if r.get("method") == f"thread/{op}") == {"threadId": "t-123"}
+    argv = _app_argv(rec)
+    assert "mcp_servers.drawio.enabled=false" in argv and 'web_search="disabled"' in argv
+    assert not a.running and pm.running() == []
+
+
+async def test_codex_thread_op_error_closes_process(pm, fake, tmp_path, codex_home):
+    fake("codex")
+    a = make_adapter("codex", pm, tmp_path)
+    with pytest.raises(Exception, match="not found"):
+        await a.thread_op("archive", "gone")
+    assert not a.running and pm.running() == []

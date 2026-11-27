@@ -49,6 +49,7 @@
   - `adapters/`：三家 AI 长连接适配器（统一接口 `AgentAdapter`）
   - `procman.py` + `watchdog.py`：AI 进程管理，退出/崩溃必清理
   - `room.py`：讨论室运行时；`discussion.py`：结构化讨论；`memory.py`：记忆；`store.py`：SQLite
+  - `records.py`：按会话 ID 定位三家 AI 自己的聊天记录（删除讨论室时移入回收站或彻底删除）
   - `server.py`：FastAPI 接口与 WebSocket
 - `web/`：功能版前端（接口见 `docs/api.md`，后续由 GPT 重做 UI）
 - `tests/`：pytest（不调用真实 AI）；`scripts/smoke.py`：真实连通测试（耗少量额度）
@@ -69,3 +70,4 @@
 | 2026-11-26 | 调研 | GitHub 同类项目调研，见 docs/research.md | Claude |
 | 2026-11-26 | 设计 | 第一期讨论室设计文档定稿 | Claude |
 | 2026-11-27 | 第一期讨论室 | 适配器、群聊、/讨论、记忆、进程管理、功能版前端完成（待端到端验收） | Claude |
+| 2026-11-27 | 删除讨论室 | DELETE /api/rooms/{id}（可恢复 / permanent 彻底删除）与删除预览，清理记忆与三家聊天记录 | Claude |

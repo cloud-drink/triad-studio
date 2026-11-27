@@ -65,6 +65,18 @@ class Store:
     def list_rooms(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
 
+    def delete_room(self, room_id: int) -> int:
+        """删掉讨论室及其消息、各 AI 会话状态，返回删掉的消息数。"""
+        n = self.db.execute("DELETE FROM messages WHERE room_id=?", (room_id,)).rowcount
+        self.db.execute("DELETE FROM agent_state WHERE room_id=?", (room_id,))
+        self.db.execute("DELETE FROM rooms WHERE id=?", (room_id,))
+        self.db.commit()
+        return n
+
+    def count_messages(self, room_id: int) -> int:
+        return int(self.db.execute("SELECT COUNT(*) FROM messages WHERE room_id=?",
+                                   (room_id,)).fetchone()[0])
+
     # 消息
     def add_message(self, room_id: int, author: str, kind: str, content: str,
                     status: str = "done", meta: dict | None = None) -> dict:

@@ -194,6 +194,20 @@ def create_app(workspace: Path, studio: Studio | None = None,
         name = str(payload.get("name") or "").strip() or "新讨论室"
         return cur().store.create_room(name)
 
+    @app.get("/api/rooms/{room_id}/delete-preview")
+    def delete_preview(room_id: int, permanent: bool = False):
+        try:
+            return cur().delete_preview(room_id, permanent)
+        except KeyError:
+            raise HTTPException(404, "讨论室不存在") from None
+
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room(room_id: int, permanent: bool = False):
+        try:
+            return await cur().delete_room(room_id, permanent)
+        except KeyError:
+            raise HTTPException(404, "讨论室不存在") from None
+
     @app.get("/api/rooms/{room_id}/messages")
     def messages(room_id: int, after: int = 0):
         room_or_404(room_id)
@@ -206,7 +220,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
         text = str(payload.get("text") or "")
         if len(text.strip()) > MAX_TEXT:
             raise HTTPException(413, f"消息太长（上限 {MAX_TEXT} 字）")
-        s.spawn(room.handle_user(text))
+        s.spawn(room.handle_user(text), room_id=room_id)
         return {"accepted": True}
 
     @app.post("/api/rooms/{room_id}/stop")

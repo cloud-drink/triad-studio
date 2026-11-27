@@ -140,7 +140,7 @@ async def run_discussion(room, question: str, rounds: int,
             return None
         path = save_conclusion(room.s.paths.conclusions, room.name, question, summary, room_id=room.id)
         m = room.s.memory.add(summarizer, "project", f"讨论结论：{question} → 见 .studio/conclusions/{path.name}",
-                              room.name)
+                              room.name, room.id)
         room.post(summarizer, "memory", json.dumps(
             {"action": "add", "agent": summarizer, "id": m["id"], "content": m["content"]}, ensure_ascii=False))
         room.post("system", "system", f"结论已保存：{path.name}")

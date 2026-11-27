@@ -167,6 +167,23 @@ class CodexAdapter(AgentAdapter):
         lst = await self.rpc.request("model/list", {})
         self._models = parse_models((lst or {}).get("data") or [])
 
+    async def thread_op(self, op: str, thread_id: str) -> None:
+        """用一个临时的 app-server（同样关掉 MCP、关联网）对某个会话执行 thread/archive 或
+        thread/delete，不发任何提示词；结束后进程随即关闭。失败抛异常。"""
+        if op not in ("archive", "delete"):
+            raise ValueError(f"不支持的操作：{op}")
+        self.web = False
+        try:
+            self._mcp_flags = await self._disable_mcp()
+            self.proc = await self.procman.spawn(self.build_cmd(), self.workspace, None,
+                                                 label="codex-thread")
+            self.rpc = JsonRpcConnection(self.proc, self._on_request)
+            await self.rpc.request("initialize", {"clientInfo": {"name": "ai-studio", "version": "0.1"}})
+            await self.rpc.notify("initialized")
+            await self.rpc.request(f"thread/{op}", {"threadId": thread_id})
+        finally:
+            await self.close()
+
     def set_model(self, model: str | None, effort: str | None) -> None:
         # Codex 每个回合都能指定模型与强度，不用重启
         self.model, self.effort = model, effort

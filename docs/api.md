@@ -17,6 +17,8 @@
 |---|---|---|
 | GET | `/api/state` | `{workspace, processes:[{pid,label,started}], settings, agents:[{id,name}]}` |
 | GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}` |
+| GET | `/api/rooms/{id}/delete-preview?permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为将要使用的回收站路径） |
+| DELETE | `/api/rooms/{id}?permanent=false` | 删除讨论室，见下方「删除讨论室」 |
 | GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的） |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
@@ -36,6 +38,28 @@
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
 | POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换 |
 
+## 删除讨论室
+
+`DELETE /api/rooms/{id}`（同样要带 `X-Studio: 1`；讨论室不存在或正在被删除为 404）依次：
+1. 停止该讨论室的回复与讨论（排队和进行中的都取消），关闭它的三个 AI 进程；
+2. 清理三家 AI 自己保存的、该讨论室会话的聊天记录（只认数据库里记下的会话 ID，ID 不合法则不处理并报 `error`；只动文件名与会话 ID 完全一致的条目）：
+   - Claude：`<CLAUDE_CONFIG_DIR 或 ~/.claude>/projects/<工作区绝对路径，非 ASCII 字母数字都换成 ->/<会话ID>.jsonl` 及同名文件夹；
+   - Codex：用一个临时的 `codex app-server`（关 MCP、关联网，不发提示词）调用 `thread/archive`（彻底删除时 `thread/delete`）；
+   - Antigravity：`~/.gemini/antigravity-cli/{conversations,brain,annotations,implicit}/` 下的 `<会话ID>`、`<会话ID>.*`；
+3. 该讨论室的记忆（记忆带 `room_id` 的按它认；旧记忆没有 `room_id`，按讨论室名认）：默认移入记忆回收区；
+4. 删除该讨论室的消息、AI 会话状态和讨论室本身。结论文件（`.studio/conclusions/`）保留，只在结果里列出；
+5. 向该讨论室的 WebSocket 推送 `{type:"room_deleted", room_id}`。
+
+`permanent=false`（默认，可恢复）：Claude / Antigravity 的记录移到 `~/.ai-studio/trash/<YYYYmmdd-HHMMSS>-<工作区名>-<讨论室id>/<agent>/`，并写 `manifest.json`（每项的原路径 `from` 与现路径 `to`、Codex 状态、移入回收区的记忆）；恢复时把文件移回原处，Codex 会话在 Codex 里取消归档，记忆在记忆回收区恢复（30 天内）。
+`permanent=true`：记录直接删除，Codex 用 `thread/delete`，记忆不进回收区，不建回收站文件夹和清单；无法恢复。
+
+返回（预览同格式）：
+```
+{deleted, permanent, messages, memories, trash: 路径或 null, conclusions: [文件名],
+ agents: {claude|codex|antigravity: {status, detail}}}
+```
+`status`：`none`（该 AI 在此讨论室没有会话）、`moved`（已移入回收站，detail 为新路径）、`archived`（Codex 已归档）、`deleted`（已彻底删除）、`missing`（找不到记录）、`error`（ID 不合法或操作失败，detail 为原因；不影响其余步骤）；预览里另有 `exists`（找到了，detail 为路径列表）。
+
 设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
 设置改动对已在运行的 AI 也生效：联网开关、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。
 
@@ -43,7 +67,7 @@
 - `author`：`user` / `claude` / `codex` / `antigravity` / `system`
 - `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`；`update` 另带 `old`（修改前的内容），用于撤销）
 
-记忆对象：`{id, agent, type, room, created, updated, content}`，`type` 为 `user`/`feedback`/`project`/`reference`，时间为 Unix 秒。
+记忆对象：`{id, agent, type, room, room_id?, created, updated, content}`（`room_id` 为产生它的讨论室，旧记忆没有），`type` 为 `user`/`feedback`/`project`/`reference`，时间为 Unix 秒。
 
 ## WebSocket `/ws/rooms/{id}`
 
@@ -54,6 +78,7 @@
 - `{type:"tool", agent, text}`：AI 正在使用的只读工具
 - `{type:"resync"}`：客户端处理太慢，服务端丢掉了积压的事件。客户端应清掉正在输出的气泡，用 `GET /api/rooms/{id}/messages?after=<已收到的最大消息 id>` 补拉消息（按 id 去重），并重新拉取 AI 状态（`/agents`、`/status`），之后照常接收新事件。
 
+- `{type:"room_deleted", room_id}`：该讨论室已被删除，前端应离开它并刷新讨论室列表。
 - `{type:"workspace_changed", workspace}`：工作区已切换，服务端随后以关闭码 1012 断开。
 
 断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。

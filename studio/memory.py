@@ -118,7 +118,8 @@ class MemoryStore:
         )
 
     # 增删改查
-    def add(self, agent: str, mtype: str, content: str, room: str) -> dict:
+    def add(self, agent: str, mtype: str, content: str, room: str,
+            room_id: int | None = None) -> dict:
         now = time.time()
         mid = time.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6]
         path = self._path(agent, mid)
@@ -126,6 +127,8 @@ class MemoryStore:
             raise ValueError(f"未知的 AI：{agent!r}")
         meta = {"id": mid, "agent": agent, "type": mtype, "room": room,
                 "created": now, "updated": now}
+        if room_id is not None:
+            meta["room_id"] = room_id
         self._write(path, meta, content)
         self._reindex(agent)
         return {**meta, "content": content.strip()}
@@ -152,6 +155,15 @@ class MemoryStore:
         dest = self._trash_path(agent, mid)
         shutil.move(str(p), str(dest))
         os.utime(dest, None)  # 30 天从进回收站起算
+        self._reindex(agent)
+        return True
+
+    def purge(self, agent: str, mid: str) -> bool:
+        """彻底删除（不进回收区）。"""
+        p = self._path(agent, mid)
+        if p is None or not p.exists():
+            return False
+        p.unlink()
         self._reindex(agent)
         return True
 
@@ -188,12 +200,18 @@ class MemoryStore:
         out = [m for a in AGENTS for m in self.list(a) if m["updated"] > ts]
         return sorted(out, key=lambda m: m["updated"])
 
-    def apply(self, agent: str, ops: list[MemoryOp], room: str) -> list[dict]:
+    def for_room(self, room_id: int, room_name: str) -> list[dict]:
+        """属于某讨论室的记忆：有 room_id 的按 id 认；旧记忆没有 room_id，只能按讨论室名认。"""
+        return [m for a in AGENTS for m in self.list(a)
+                if m.get("room_id") == room_id or ("room_id" not in m and m.get("room") == room_name)]
+
+    def apply(self, agent: str, ops: list[MemoryOp], room: str,
+              room_id: int | None = None) -> list[dict]:
         """执行 AI 的记忆操作，只能改自己的。返回成功的操作（用于聊天提示）。"""
         results = []
         for op in ops:
             if op.action == "add":
-                m = self.add(agent, op.type or "project", op.content, room)
+                m = self.add(agent, op.type or "project", op.content, room, room_id)
                 results.append({"action": "add", "agent": agent, "id": m["id"], "content": m["content"]})
             elif op.action == "update":
                 prev = self.get(agent, op.id)

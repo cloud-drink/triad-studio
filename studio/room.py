@@ -6,8 +6,9 @@ import re
 import time
 from pathlib import Path
 
-from . import prompts
+from . import prompts, records
 from .adapters import make_adapter
+from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
 from .config import AGENTS, DISPLAY, Paths
 from .hub import Hub
@@ -36,8 +37,13 @@ def mentionable(text: str) -> str:
 class Studio:
     """应用级服务：一个工作区一个实例。"""
 
-    def __init__(self, workspace: Path, adapter_factory=make_adapter):
+    def __init__(self, workspace: Path, adapter_factory=make_adapter,
+                 trash_root: Path | None = None, codex_thread_op=None):
+        """trash_root：删除讨论室时各家聊天记录的回收站（默认 ~/.ai-studio/trash）。
+        codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / delete（测试里替换成假的）。"""
         self.paths = Paths(Path(workspace))
+        self.trash_root = trash_root
+        self.codex_thread_op = codex_thread_op or self._codex_thread_op
         self.paths.ensure()
         self.store = Store(self.paths.db)
         self.store.finish_stale_streaming()  # 上次退出时还在回复的行（崩溃、被强杀）
@@ -48,19 +54,174 @@ class Studio:
         self.rooms: dict[int, RoomRuntime] = {}
         self.tasks: set[asyncio.Task] = set()
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
+        self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
 
     def room(self, room_id: int) -> RoomRuntime:
+        if room_id in self.deleting:
+            raise KeyError(room_id)
         if room_id not in self.rooms:
             if not self.store.get_room(room_id):
                 raise KeyError(room_id)
             self.rooms[room_id] = RoomRuntime(self, room_id)
         return self.rooms[room_id]
 
-    def spawn(self, coro) -> asyncio.Task:
+    def spawn(self, coro, room_id: int | None = None) -> asyncio.Task:
+        """room_id：归属的讨论室，删除讨论室时会取消它。"""
         task = asyncio.create_task(coro)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        if room_id is not None and room_id in self.rooms:
+            rt = self.rooms[room_id]
+            rt.tasks.add(task)
+            task.add_done_callback(rt.tasks.discard)
         return task
+
+    # 删除讨论室
+    async def _codex_thread_op(self, op: str, thread_id: str) -> None:
+        await CodexAdapter(self.procman, self.paths.workspace, web=False).thread_op(op, thread_id)
+
+    def _room_conclusions(self, room_id: int) -> list[str]:
+        from .discussion import read_conclusion
+        out = []
+        for p in sorted(self.paths.conclusions.glob("*.md")):
+            try:
+                if read_conclusion(p.read_text(encoding="utf-8"))[0] == room_id:
+                    out.append(p.name)
+            except (OSError, UnicodeDecodeError):
+                continue
+        return out
+
+    def _agent_preview(self, room_id: int, agent: str) -> dict:
+        sid = self.store.agent_state(room_id, agent)["session_id"]
+        if not sid:
+            return {"status": "none", "detail": None}
+        if not records.valid_session_id(sid):
+            return {"status": "error", "detail": "会话 ID 不合法，不处理"}
+        if agent == "codex":
+            live, archived = records.codex_rollouts(sid)
+            if live:
+                return {"status": "exists", "detail": [str(p) for p in live]}
+            if archived:
+                return {"status": "archived", "detail": [str(p) for p in archived]}
+            return {"status": "missing", "detail": sid}
+        found = records.locate(agent, self.paths.workspace, sid)
+        if found:
+            return {"status": "exists", "detail": [str(p) for p in found]}
+        return {"status": "missing", "detail": sid}
+
+    def _trash_dir(self, room_id: int) -> Path:
+        root = self.trash_root or records.default_trash_root()
+        base = f"{time.strftime('%Y%m%d-%H%M%S')}-{self.paths.workspace.name}-{room_id}"
+        d, n = root / base, 1
+        while d.exists():
+            n += 1
+            d = root / f"{base}-{n}"
+        return d
+
+    def delete_preview(self, room_id: int, permanent: bool = False) -> dict:
+        """删除前的确认信息：不做任何改动。"""
+        room = self.store.get_room(room_id)
+        if not room or room_id in self.deleting:
+            raise KeyError(room_id)
+        return {"deleted": False, "permanent": permanent,
+                "messages": self.store.count_messages(room_id),
+                "memories": len(self.memory.for_room(room_id, room["name"])),
+                "trash": None if permanent else str(self._trash_dir(room_id)),
+                "conclusions": self._room_conclusions(room_id),
+                "agents": {a: self._agent_preview(room_id, a) for a in AGENTS}}
+
+    async def delete_room(self, room_id: int, permanent: bool = False) -> dict:
+        """删除讨论室：停掉回复、结束进程，再清理三家的聊天记录和记忆、删数据库行。
+        permanent=False：聊天记录移入回收站（Codex 归档）、记忆进记忆回收区，可恢复；
+        permanent=True：全部彻底删除（Codex 用 thread/delete）。结论文件保留。"""
+        room = self.store.get_room(room_id)
+        if not room or room_id in self.deleting:
+            raise KeyError(room_id)
+        self.deleting.add(room_id)
+        try:
+            return await self._delete_room(room_id, room, permanent)
+        finally:
+            self.deleting.discard(room_id)
+
+    async def _delete_room(self, room_id: int, room: dict, permanent: bool) -> dict:
+        rt = self.rooms.get(room_id)
+        if rt is not None:
+            rt.deleted = True
+            await rt.stop()
+            tasks = list(rt.tasks)
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await rt.close()
+            self.rooms.pop(room_id, None)
+
+        trash = None if permanent else self._trash_dir(room_id)
+        moved: list[dict] = []
+        agents: dict[str, dict] = {}
+        for a in AGENTS:
+            agents[a] = await self._clean_agent(room_id, a, trash, permanent, moved)
+
+        mems = self.memory.for_room(room_id, room["name"])
+        drop = self.memory.purge if permanent else self.memory.delete
+        gone = [m for m in mems if drop(m["agent"], m["id"])]
+        conclusions = self._room_conclusions(room_id)
+        n = self.store.delete_room(room_id)
+        if trash is not None:
+            trash.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "room": {"id": room_id, "name": room["name"], "created": room["created"]},
+                "workspace": str(self.paths.workspace), "deleted_at": time.time(),
+                "messages": n, "agents": agents, "moved": moved,
+                "memories": [{"agent": m["agent"], "id": m["id"],
+                              "trash": str(self.memory.trash / f"{m['agent']}__{m['id']}.md")}
+                             for m in gone],
+                "conclusions": conclusions,
+                "howto": "把 moved 里每项的 to 移回 from 即可恢复；Codex 会话在 Codex 里取消归档；"
+                         "记忆在工作室的记忆回收区恢复（30 天内）。",
+            }
+            (trash / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.hub.publish(room_id, {"type": "room_deleted", "room_id": room_id})
+        return {"deleted": True, "permanent": permanent, "messages": n, "memories": len(gone),
+                "trash": None if trash is None else str(trash),
+                "conclusions": conclusions, "agents": agents}
+
+    async def _clean_agent(self, room_id: int, agent: str, trash: Path | None,
+                           permanent: bool, moved: list[dict]) -> dict:
+        sid = self.store.agent_state(room_id, agent)["session_id"]
+        if not sid:
+            return {"status": "none", "detail": None}
+        if not records.valid_session_id(sid):
+            return {"status": "error", "detail": "会话 ID 不合法，未处理"}
+        if agent == "codex":
+            live, archived = records.codex_rollouts(sid)
+            if archived and not live and not permanent:
+                return {"status": "archived", "detail": "此前已归档"}
+            op = "delete" if permanent else "archive"
+            try:
+                await self.codex_thread_op(op, sid)
+            except Exception as e:
+                status = "error" if live or archived else "missing"
+                return {"status": status, "detail": str(e) or type(e).__name__}
+            return {"status": "deleted" if permanent else "archived", "detail": sid}
+        found = records.locate(agent, self.paths.workspace, sid)
+        if not found:
+            return {"status": "missing", "detail": sid}
+        done, errors = [], []
+        for p in found:
+            try:
+                if permanent:
+                    records.remove(p)
+                    done.append(str(p))
+                else:
+                    dest = records.move_into(p, agent, trash / agent)
+                    moved.append({"agent": agent, "from": str(p), "to": str(dest)})
+                    done.append(str(dest))
+            except OSError as e:
+                errors.append(f"{p}: {e}")
+        if errors:
+            return {"status": "error", "detail": {"done": done, "errors": errors}}
+        return {"status": "deleted" if permanent else "moved", "detail": done}
 
     async def stop_all(self) -> None:
         """“全部停止”：中断所有回合，并经各适配器自己的 close 结束进程（下次发消息按会话 ID 重启）。"""
@@ -114,6 +275,8 @@ class RoomRuntime:
         self.stop_gen = 0  # 每次“停止”+1；排队等锁的消息发现它变了就不再触发回复
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
+        self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
+        self.deleted = False
 
     # 基础
     def settings(self) -> dict:
@@ -334,7 +497,7 @@ class RoomRuntime:
             self.s.store.update_agent_state(
                 self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
         clean, ops = parse_tags("".join(chunks))
-        memory = self.s.memory.apply(agent, ops, self.name)
+        memory = self.s.memory.apply(agent, ops, self.name, self.id)
         self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory)
         self.publish(type="turn_end", agent=agent)
         return clean or None
@@ -342,7 +505,7 @@ class RoomRuntime:
     # 群聊
     async def handle_user(self, text: str) -> None:
         text = text.strip()
-        if not text:
+        if not text or self.deleted:
             return
         gen = self._gen()
         if self.discussion is not None:

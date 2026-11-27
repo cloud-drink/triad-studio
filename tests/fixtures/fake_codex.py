@@ -56,6 +56,11 @@ for line in sys.stdin:
             out({"id": mid, "result": {"thread": {"id": p["threadId"]}}})
     elif method == "thread/start":
         out({"id": mid, "result": {"thread": {"id": "t-new"}}})
+    elif method in ("thread/archive", "thread/delete"):
+        if p.get("threadId") == "gone":
+            out({"id": mid, "error": {"code": -1, "message": "thread not found"}})
+        else:
+            out({"id": mid, "result": {}})
     elif method == "model/list":
         out({"id": mid, "result": {"data": [{"id": "m1", "displayName": "M1"}]}})
     elif method == "turn/start":

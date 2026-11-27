@@ -260,3 +260,54 @@ async def test_adapter_restarts_after_process_died(tmp_path):
     assert a.proc is not first and a.running
     assert list(pm.procs) == [a.proc.pid]
     await a.close()
+
+
+async def test_terminate_exited_process_sends_no_signal(tmp_path, monkeypatch):
+    """已退出的进程：组号可能已被无关进程复用，terminate 不能再发任何信号。"""
+    pm = ProcessManager(tmp_path / "pids.json", tmp_path / "logs")
+    proc = await pm.spawn(["true"], tmp_path, label="short")
+    await asyncio.wait_for(proc.wait(), 10)
+    await asyncio.sleep(0.2)  # 让回收任务跑完
+    sent = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    pm.procs[proc.pid] = (proc, "short", 0.0, "true")  # 即使记录还在
+    await pm.terminate(proc)
+    assert sent == [] and pm.procs == {}
+
+
+def test_ps_forces_utf8_locale(monkeypatch):
+    import studio.procman as procman_mod
+
+    seen = {}
+
+    def fake_run(args, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(procman_mod.subprocess, "run", fake_run)
+    ProcessManager._ps("-A")
+    assert seen["env"]["LC_ALL"] == "en_US.UTF-8"
+
+
+async def test_spawn_strips_claude_session_env(tmp_path, monkeypatch):
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ANTHROPIC_BASE_URL", "CODEX_API_KEY", "OPENAI_BASE_URL",
+              "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
+        monkeypatch.setenv(k, "x")
+    env = ProcessManager.clean_env()
+    assert not {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ANTHROPIC_BASE_URL", "CODEX_API_KEY",
+                "OPENAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"} & env.keys()
+
+
+def test_watchdog_refresh_validates_root_start(monkeypatch):
+    """根进程 PID 被复用（启动时间对不上）时，不能把新进程的子进程当成自己的后代。"""
+    import studio.watchdog as wd
+
+    monkeypatch.setattr(wd, "snapshot", lambda: {100: (1, "T0"), 200: (100, "T1")})
+    tracked: dict[int, str] = {}
+    wd.refresh(tracked, 100, "OTHER")
+    assert tracked == {}
+    wd.refresh(tracked, 100, "T0")
+    assert tracked == {200: "T1"}
+    tracked2: dict[int, str] = {}
+    wd.refresh(tracked2, 100, None)  # 不知道根的启动时间：不按根找后代
+    assert tracked2 == {}

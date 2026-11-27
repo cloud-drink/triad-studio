@@ -84,6 +84,7 @@ class MemoryStore:
         meta = json.loads(head)
         if not isinstance(meta, dict) or "id" not in meta:
             raise ValueError("bad header")
+        meta.setdefault("type", "project")
         meta["content"] = body.strip()
         meta["created"] = float(meta.get("created", 0))
         meta["updated"] = float(meta.get("updated", meta["created"]))
@@ -93,7 +94,7 @@ class MemoryStore:
     def _try_read(cls, path: Path) -> dict | None:
         try:
             return cls._read(path)
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, KeyError):
             return None
 
     def _path(self, agent: str, mid: str) -> Path | None:
@@ -120,9 +121,12 @@ class MemoryStore:
     def add(self, agent: str, mtype: str, content: str, room: str) -> dict:
         now = time.time()
         mid = time.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6]
+        path = self._path(agent, mid)
+        if path is None:
+            raise ValueError(f"未知的 AI：{agent!r}")
         meta = {"id": mid, "agent": agent, "type": mtype, "room": room,
                 "created": now, "updated": now}
-        self._write(self._path(agent, mid), meta, content)
+        self._write(path, meta, content)
         self._reindex(agent)
         return {**meta, "content": content.strip()}
 

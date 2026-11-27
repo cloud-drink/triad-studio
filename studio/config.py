@@ -24,6 +24,15 @@ STRIP_ENV = (
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "CODEX_API_KEY",
+    # 改走别的服务端/计费渠道的
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    # 工作室自己若在 Claude Code 里启动，别让子 Claude 以为自己是嵌套会话
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
 )
 
 

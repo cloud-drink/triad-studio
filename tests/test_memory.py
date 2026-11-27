@@ -126,3 +126,25 @@ def test_parse_tags_ignores_code_fences():
     clean, ops = parse_tags(text)
     assert [o.content for o in ops] == ["真的"]
     assert '<memory type="user">示例</memory>' in clean
+
+
+def test_bad_header_types_skipped(tmp_path):
+    ms = MemoryStore(tmp_path)
+    (tmp_path / "codex" / "20260101-abcdef.md").write_text('---\n{"id": "20260101-abcdef", "created": [1]}\n---\nx\n')
+    (tmp_path / "codex" / "20260101-abcde0.md").write_text('---\n["x"]\n---\nx\n')
+    assert ms.list("codex") == []
+
+
+def test_missing_type_defaults_to_project(tmp_path):
+    ms = MemoryStore(tmp_path)
+    (tmp_path / "codex" / "20260101-abcdef.md").write_text('---\n{"id": "20260101-abcdef", "created": 1}\n---\nx\n')
+    assert ms.list("codex")[0]["type"] == "project"
+    assert "(project)" in ms.index_text()
+
+
+def test_add_unknown_agent_raises(tmp_path):
+    import pytest
+
+    ms = MemoryStore(tmp_path)
+    with pytest.raises(ValueError):
+        ms.add("nobody", "user", "x", "r")

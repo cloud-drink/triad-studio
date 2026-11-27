@@ -54,10 +54,15 @@ class ProcessManager:
     async def _reap(self, proc: asyncio.subprocess.Process) -> None:
         """进程退出后移出记录，免得以后对着一个被复用的进程组号发信号。"""
         await proc.wait()
-        try:  # 看门脚本被强杀时组里可能还有残留（组号在组非空时不会被复用）
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        # 看门脚本被强杀时组里可能还有残留：组非空时组号不会被复用，可以放心 KILL。
+        # 组已空时组号可能被复用，所以先探测、探测到才发。残留窗口：从看门脚本被回收到
+        # 这里探测之间（事件循环一次调度），恰好有新进程拿到同一 PID 并 setsid 成为组长——
+        # 概率极低，且无法在 await wait() 的同时原子地完成。
+        if self._group_exists(proc.pid):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         entry = self.procs.get(proc.pid)
         if entry is not None and entry[0] is proc:
             del self.procs[proc.pid]
@@ -74,9 +79,10 @@ class ProcessManager:
             return True
 
     async def terminate(self, proc: asyncio.subprocess.Process) -> None:
-        """TERM 整组（看门脚本会先 TERM、3 秒后 KILL 全部后代），超时再 KILL。"""
+        """TERM 整组（看门脚本会先 TERM、3 秒后 KILL 全部后代），超时再 KILL。
+        进程已退出时不发任何信号：回收任务已经清过组，组号可能已被无关进程复用。"""
         pgid = proc.pid
-        if proc.returncode is None or self._group_exists(pgid):
+        if proc.returncode is None:
             try:
                 os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
@@ -120,7 +126,10 @@ class ProcessManager:
     @staticmethod
     def _ps(*args: str) -> str:
         try:
-            return subprocess.run(["ps", *args], capture_output=True, text=True, timeout=5).stdout
+            # 固定 UTF-8 区域设置，含中文的路径才能和 WATCHDOG 路径对上
+            env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+            return subprocess.run(["ps", *args], capture_output=True, text=True, timeout=5,
+                                  env=env, encoding="utf-8", errors="replace").stdout
         except Exception:
             return ""
 

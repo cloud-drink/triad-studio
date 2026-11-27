@@ -8,6 +8,7 @@ from pathlib import Path
 import uvicorn
 
 from .server import create_app
+from .workspaces import load_recent
 
 
 class _Server(uvicorn.Server):
@@ -25,11 +26,12 @@ class _Server(uvicorn.Server):
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="studio", description="AI 脑力工作室")
-    p.add_argument("--workspace", default=".", help="工作区文件夹（三个 AI 在这里工作）")
+    p.add_argument("--workspace", default=None,
+                   help="工作区文件夹（三个 AI 在这里工作）；不填则打开最近一个，没有就用当前目录")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
     args = p.parse_args(argv)
-    workspace = Path(args.workspace).expanduser().resolve()
+    workspace = Path(args.workspace or next(iter(load_recent()), ".")).expanduser().resolve()
     if not workspace.is_dir():
         p.error(f"工作区不存在：{workspace}")
     app = create_app(workspace)

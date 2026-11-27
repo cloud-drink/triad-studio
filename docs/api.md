@@ -32,6 +32,9 @@
 | POST | `/api/memory/{agent}/{id}/restore` | 从回收区恢复 |
 | GET | `/api/conclusions` | `[{name,title,mtime,room_id}]`，新的在前；`room_id` 为产生该结论的讨论室（旧文件为 null） |
 | GET | `/api/conclusions/{name}` | `{name, content, room_id}`（`content` 为 Markdown，已去掉首行的 `<!-- studio:room_id=N -->` 元信息） |
+| GET | `/api/workspaces` | `{current, recent:[路径]}`：当前工作区与最近工作区（最新在前，最多 8 个，已不存在的文件夹不列出） |
+| POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
+| POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换 |
 
 设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
 设置改动对已在运行的 AI 也生效：联网开关、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。
@@ -51,4 +54,7 @@
 - `{type:"tool", agent, text}`：AI 正在使用的只读工具
 - `{type:"resync"}`：客户端处理太慢，服务端丢掉了积压的事件。客户端应清掉正在输出的气泡，用 `GET /api/rooms/{id}/messages?after=<已收到的最大消息 id>` 补拉消息（按 id 去重），并重新拉取 AI 状态（`/agents`、`/status`），之后照常接收新事件。
 
+- `{type:"workspace_changed", workspace}`：工作区已切换，服务端随后以关闭码 1012 断开。
+
 断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。
+切换工作区后（`POST /api/workspace` 返回或收到 `workspace_changed`），讨论室、消息、记忆、结论、设置都属于新工作区：前端应整体重新加载（`/api/state`、`/api/rooms` 等），旧讨论室 id 不再有效，WebSocket 要重连到新工作区的讨论室。

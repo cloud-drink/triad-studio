@@ -11,6 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import workspaces
 from .config import AGENTS, DISPLAY, default_settings
 from .discussion import read_conclusion
 from .room import Studio
@@ -21,6 +22,7 @@ SETTING_CHOICES = {"summarizer": AGENTS, "random_mode": ("multi", "single")}
 DEFAULT_HOSTS = ("127.0.0.1", "localhost")
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_TEXT = 20000
+WS_SWITCHED = 1012  # 切换工作区后关闭旧连接用的 WebSocket 关闭码（Service Restart）
 
 
 def _hostname(host: str) -> str:
@@ -70,11 +72,25 @@ class LocalGuard:
         await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
 
 
-async def _reaper(studio: Studio) -> None:
+async def _reaper(cur) -> None:
     while True:
         await asyncio.sleep(60)
         with contextlib.suppress(Exception):
-            await studio.reap_idle()
+            await cur().reap_idle()  # 每次取当前工作区，切换后自动跟上
+
+
+def _prepare(studio: Studio) -> None:
+    """打开一个工作区时做的清理：上次崩溃残留的进程、过期的回收区记忆。"""
+    studio.procman.cleanup_stale()
+    studio.memory.purge_trash(30)
+
+
+def _remember(ws: Path, recent_file: Path | None) -> list[str]:
+    """写入最近工作区；写不进去（权限等）不影响使用。"""
+    try:
+        return workspaces.add_recent(ws, recent_file)
+    except OSError:
+        return workspaces.load_recent(recent_file)
 
 
 def _check_settings(patch: dict) -> None:
@@ -107,30 +123,54 @@ def _opt_str(payload: dict, key: str) -> str | None:
 
 
 def create_app(workspace: Path, studio: Studio | None = None,
-               allowed_hosts=DEFAULT_HOSTS) -> FastAPI:
-    """allowed_hosts：允许的 Host（不含端口）；测试里额外放行 testserver。"""
-    studio = studio or Studio(workspace)
+               allowed_hosts=DEFAULT_HOSTS, studio_factory=Studio,
+               recent_file: Path | None = None) -> FastAPI:
+    """allowed_hosts：允许的 Host（不含端口）；测试里额外放行 testserver。
+    studio_factory(workspace) 用于切换工作区时新建 Studio；recent_file 为 None 时用 workspaces.RECENT_FILE。
+
+    当前 Studio 可以被替换（切换工作区），所以所有路由都在请求时通过 cur() 取当前的那个。"""
+    holder = {"studio": studio or studio_factory(workspace)}
+    retiring: set[Studio] = set()  # 正在关闭的旧 Studio（服务退出时兜底再关一次）
+    sockets: dict[asyncio.Queue, Studio] = {}  # WebSocket 订阅队列 → 它所属的 Studio
+    switch_lock = asyncio.Lock()
+
+    def cur() -> Studio:
+        return holder["studio"]
+
+    def info() -> dict:
+        return {"current": str(cur().paths.workspace), "recent": workspaces.load_recent(recent_file)}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        studio.procman.cleanup_stale()
-        studio.memory.purge_trash(30)
-        reaper = asyncio.create_task(_reaper(studio))
+        _prepare(cur())
+        _remember(cur().paths.workspace, recent_file)
+        reaper = asyncio.create_task(_reaper(cur))
         try:
             yield
         finally:
             reaper.cancel()
-            await studio.shutdown()
+            await cur().shutdown()
+            for old in list(retiring):
+                await old.shutdown()
 
     app = FastAPI(title="AI 脑力工作室", lifespan=lifespan)
     app.add_middleware(LocalGuard, allowed_hosts=allowed_hosts)
-    app.state.studio = studio
+    app.state.studio = cur()
 
-    def room_or_404(room_id: int):
+    def room_or_404(room_id: int, s: Studio | None = None):
         try:
-            return studio.room(room_id)
+            return (s or cur()).room(room_id)
         except KeyError:
             raise HTTPException(404, "讨论室不存在") from None
+
+    def kick_sockets(old: Studio, new_ws: str) -> None:
+        """让连在旧工作区的 WebSocket 收到 workspace_changed 后关闭，前端据此重连。"""
+        for q, s in list(sockets.items()):
+            if s is not old:
+                continue
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait({"type": "workspace_changed", "workspace": new_ws})
 
     def agent_or_404(agent: str) -> str:
         if agent not in AGENTS:
@@ -139,32 +179,34 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.get("/api/state")
     def state():
-        return {"workspace": str(studio.paths.workspace),
-                "processes": studio.procman.running(),
-                "settings": studio.store.get_settings(),
+        s = cur()
+        return {"workspace": str(s.paths.workspace),
+                "processes": s.procman.running(),
+                "settings": s.store.get_settings(),
                 "agents": [{"id": a, "name": DISPLAY[a]} for a in AGENTS]}
 
     @app.get("/api/rooms")
     def rooms():
-        return studio.store.list_rooms()
+        return cur().store.list_rooms()
 
     @app.post("/api/rooms")
     def create_room(payload: dict = Body(...)):
         name = str(payload.get("name") or "").strip() or "新讨论室"
-        return studio.store.create_room(name)
+        return cur().store.create_room(name)
 
     @app.get("/api/rooms/{room_id}/messages")
     def messages(room_id: int, after: int = 0):
         room_or_404(room_id)
-        return studio.store.messages(room_id, after=after)
+        return cur().store.messages(room_id, after=after)
 
     @app.post("/api/rooms/{room_id}/messages", status_code=202)
     async def send(room_id: int, payload: dict = Body(...)):
-        room = room_or_404(room_id)
+        s = cur()
+        room = room_or_404(room_id, s)
         text = str(payload.get("text") or "")
         if len(text.strip()) > MAX_TEXT:
             raise HTTPException(413, f"消息太长（上限 {MAX_TEXT} 字）")
-        studio.spawn(room.handle_user(text))
+        s.spawn(room.handle_user(text))
         return {"accepted": True}
 
     @app.post("/api/rooms/{room_id}/stop")
@@ -189,7 +231,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.get("/api/rooms/{room_id}/models/{agent}")
     async def models(room_id: int, agent: str):
-        room = room_or_404(room_id)
+        studio = cur()
+        room = room_or_404(room_id, studio)
         agent_or_404(agent)
         try:
             found = await asyncio.wait_for(room.adapter(agent).list_models(), MODELS_TIMEOUT)
@@ -206,52 +249,53 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.get("/api/settings")
     def get_settings():
-        return studio.store.get_settings()
+        return cur().store.get_settings()
 
     @app.put("/api/settings")
     def put_settings(payload: dict = Body(...)):
         _check_settings(payload)
-        return studio.store.update_settings(payload)
+        return cur().store.update_settings(payload)
 
     @app.post("/api/stop-all")
     async def stop_all():
-        await studio.stop_all()
-        return {"ok": True, "processes": studio.procman.running()}
+        s = cur()
+        await s.stop_all()
+        return {"ok": True, "processes": s.procman.running()}
 
     @app.get("/api/memory")
     def memory():
-        return {a: studio.memory.list(a) for a in AGENTS}
+        return {a: cur().memory.list(a) for a in AGENTS}
 
     @app.get("/api/memory/trash")
     def memory_trash():
-        return studio.memory.trash_list()
+        return cur().memory.trash_list()
 
     @app.put("/api/memory/{agent}/{mid}")
     def memory_update(agent: str, mid: str, payload: dict = Body(...)):
         content = payload.get("content")
         if not isinstance(content, str) or not content.strip():
             raise HTTPException(422, "记忆内容不能为空")
-        m = studio.memory.update(agent_or_404(agent), mid, content)
+        m = cur().memory.update(agent_or_404(agent), mid, content)
         if not m:
             raise HTTPException(404, "记忆不存在")
         return m
 
     @app.delete("/api/memory/{agent}/{mid}")
     def memory_delete(agent: str, mid: str):
-        if not studio.memory.delete(agent_or_404(agent), mid):
+        if not cur().memory.delete(agent_or_404(agent), mid):
             raise HTTPException(404, "记忆不存在")
         return {"ok": True}
 
     @app.post("/api/memory/{agent}/{mid}/restore")
     def memory_restore(agent: str, mid: str):
-        if not studio.memory.restore(agent_or_404(agent), mid):
+        if not cur().memory.restore(agent_or_404(agent), mid):
             raise HTTPException(404, "回收区里没有这条记忆")
         return {"ok": True}
 
     @app.get("/api/conclusions")
     def conclusions():
         out = []
-        for p in studio.paths.conclusions.glob("*.md"):
+        for p in cur().paths.conclusions.glob("*.md"):
             try:
                 room_id, text = read_conclusion(p.read_text(encoding="utf-8"))
                 mtime = p.stat().st_mtime
@@ -264,22 +308,73 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.get("/api/conclusions/{name}")
     def conclusion(name: str):
-        base = studio.paths.conclusions.resolve()
+        base = cur().paths.conclusions.resolve()
         p = (base / name).resolve()
         if p.parent != base or p.suffix != ".md" or not p.is_file():
             raise HTTPException(404, "结论不存在")
         room_id, content = read_conclusion(p.read_text(encoding="utf-8"))
         return {"name": p.name, "content": content, "room_id": room_id}
 
+    @app.get("/api/workspaces")
+    def get_workspaces():
+        return info()
+
+    @app.post("/api/workspace")
+    async def switch_workspace(payload: dict = Body(...)):
+        raw = payload.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(422, "path 必须是文件夹路径")
+        target = Path(raw.strip()).expanduser()
+        try:
+            target = target.resolve()
+            ok = target.is_dir()
+        except (OSError, RuntimeError):
+            ok = False
+        if not ok:
+            raise HTTPException(422, f"工作区不存在或不是文件夹：{raw}")
+        async with switch_lock:  # 并发切换排队执行
+            old = cur()
+            if target == Path(old.paths.workspace).resolve():
+                return info()
+            # 先建好新的再关旧的：新工作区打不开时当前工作区原样保留
+            try:
+                new = studio_factory(target)
+                _prepare(new)
+            except Exception as e:
+                raise HTTPException(422, f"无法打开工作区：{e}") from None
+            holder["studio"] = app.state.studio = new  # 从这一刻起新请求都走新工作区
+            retiring.add(old)
+            try:
+                kick_sockets(old, str(target))
+                await old.shutdown()  # 取消旧任务、结束旧工作区的全部 AI 进程
+            finally:
+                retiring.discard(old)
+            _remember(target, recent_file)
+            return info()
+
+    @app.post("/api/workspace/pick")
+    async def pick_workspace():
+        try:
+            return {"path": await workspaces.pick_folder()}
+        except OSError as e:
+            raise HTTPException(500, f"无法打开文件夹选择框：{e}") from None
+
     @app.websocket("/ws/rooms/{room_id}")
     async def ws(websocket: WebSocket, room_id: int):
+        studio = cur()
         q = studio.hub.subscribe(room_id)  # 先订阅再握手，连上之后的事件一个不漏
+        sockets[q] = studio
         try:
             await websocket.accept()
             async with anyio.create_task_group() as tg:
                 async def pump():
                     while True:
-                        await websocket.send_json(await q.get())
+                        ev = await q.get()
+                        await websocket.send_json(ev)
+                        if ev.get("type") == "workspace_changed":
+                            await websocket.close(code=WS_SWITCHED)
+                            tg.cancel_scope.cancel()
+                            return
 
                 async def drain():  # 读客户端消息只为及时发现断开，断开后结束推送
                     with contextlib.suppress(WebSocketDisconnect):
@@ -292,6 +387,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
         except Exception:
             pass  # 发送失败 = 客户端已断开
         finally:
+            sockets.pop(q, None)
             studio.hub.unsubscribe(room_id, q)
 
     if WEB_DIR.exists():

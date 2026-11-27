@@ -1,1 +1,46 @@
-<!doctype html><meta charset="utf-8"><title>AI 脑力工作室</title><p>前端见 Task 14</p>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 脑力工作室</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar">
+    <span id="workspace"></span>
+    <span class="spacer"></span>
+    <span id="procs" class="pill">运行中 0</span>
+    <span class="pill">只读</span>
+    <label class="pill"><input type="checkbox" id="web-toggle"> 联网</label>
+    <button id="stop-all">全部停止</button>
+  </header>
+  <div id="layout">
+    <nav id="sidebar">
+      <div class="label">讨论室</div>
+      <ul id="rooms"></ul>
+      <button id="new-room">+ 新建讨论室</button>
+      <hr>
+      <button class="nav" data-view="memory">记忆面板</button>
+      <button class="nav" data-view="conclusions">讨论结论</button>
+      <button class="nav" data-view="settings">设置</button>
+    </nav>
+    <main>
+      <section id="view-chat" class="view">
+        <div id="agents-bar"></div>
+        <div id="messages"></div>
+        <form id="composer">
+          <input id="input" autocomplete="off" placeholder="@claude @codex @agy @全部，或直接发言随机分配；/讨论 问题 轮数=3">
+          <button type="submit">发送</button>
+          <button type="button" id="stop">停止</button>
+        </form>
+        <div id="hint" class="muted"></div>
+      </section>
+      <section id="view-memory" class="view hidden"></section>
+      <section id="view-conclusions" class="view hidden"></section>
+      <section id="view-settings" class="view hidden"></section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

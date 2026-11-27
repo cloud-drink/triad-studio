@@ -94,7 +94,7 @@ def test_codex_cmd_disables_memory():
     assert "features.memories=false" in cmd and 'web_search="live"' in cmd
     assert 'web_search="disabled"' in make_adapter("codex", None, Path("/w"), web=False).build_cmd()
     a = make_adapter("codex", None, Path("/w"))
-    a._mcp_off = ["drawio"]
+    a._mcp_flags = ["-c", "mcp_servers.drawio.enabled=false"]
     cmd = a.build_cmd()
     assert cmd[cmd.index("mcp_servers.drawio.enabled=false") - 1] == "-c"
 

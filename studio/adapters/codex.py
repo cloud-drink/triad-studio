@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import tomllib
+from pathlib import Path
 
 from ..config import CLI_PATHS
 from ..types import AgentEvent, ModelInfo
@@ -11,8 +14,41 @@ from .jsonrpc import JsonRpcConnection, JsonRpcError
 
 
 TOOL_ITEMS = ("commandExecution", "webSearch", "mcpToolCall", "fileChange")
-# codex -c 的点分路径不支持带引号的键，只能写裸名
-MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# codex -c 的点分路径不支持带引号的键，只能写裸名（插件键形如 name@market）
+MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_@-]+$")
+
+
+def load_codex_config() -> dict:
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        return tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"无法读取 Codex 配置 config.toml：{e}（只读模式拒绝启动）") from e
+
+
+def mcp_off_flags(enabled_names: list[str], config: dict) -> list[str]:
+    """为每个仍启用的 MCP 服务器生成关闭用的 -c 参数。
+    用户自己配的走 mcp_servers.<名>；其余视为插件带的，对每个插件键都写一遍
+    plugins.<插件>.mcp_servers.<名>（对不提供它的插件无害）。"""
+    user = set((config.get("mcp_servers") or {}).keys())
+    plugins = list((config.get("plugins") or {}).keys())
+    flags: list[str] = []
+    bad: list[str] = []
+    for name in enabled_names:
+        if not MCP_NAME_RE.match(name):
+            bad.append(name)
+        elif name in user:
+            flags += ["-c", f"mcp_servers.{name}.enabled=false"]
+        else:
+            if any(not MCP_NAME_RE.match(k) for k in plugins):
+                bad.append(name)
+                continue
+            flags += [a for k in plugins for a in ("-c", f"plugins.{k}.mcp_servers.{name}.enabled=false")]
+    if bad:
+        raise RuntimeError(f"Codex 的 MCP 服务器无法安全关闭：{bad}（名称或插件键含特殊字符，只读模式拒绝启动）")
+    return flags
 
 
 def parse_models(data: list[dict]) -> list[ModelInfo]:
@@ -63,7 +99,7 @@ class CodexAdapter(AgentAdapter):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._mcp_off: list[str] = []
+        self._mcp_flags: list[str] = []
         self._turn_id: str | None = None
         self._in_turn = False
         self._interrupt_pending = False
@@ -72,14 +108,12 @@ class CodexAdapter(AgentAdapter):
         cmd = [CLI_PATHS["codex"], "app-server",
                "-c", "features.memories=false",
                "-c", f'web_search="{"live" if self.web else "disabled"}"']
-        # 用户配置的 MCP 服务器不受只读沙箱约束，逐个关掉（-c mcp_servers={} 是合并而不是替换，无效）
-        for name in self._mcp_off:
-            cmd += ["-c", f"mcp_servers.{name}.enabled=false"]
-        return cmd
+        # MCP 服务器不受只读沙箱约束，逐个关掉（-c mcp_servers={} 是合并而不是替换，无效）
+        return cmd + self._mcp_flags
 
-    async def _list_mcp(self) -> list[str]:
-        """用 `codex mcp list --json` 列出生效的 MCP 服务器（含插件带的）。列不出来就拒绝启动。"""
-        proc = await self.procman.spawn([CLI_PATHS["codex"], "mcp", "list", "--json"],
+    async def _list_mcp(self, flags: list[str] = ()) -> list[dict]:
+        """用 `codex mcp list --json` 列出 MCP 服务器（含插件带的）。列不出来就拒绝启动。"""
+        proc = await self.procman.spawn([CLI_PATHS["codex"], "mcp", "list", "--json", *flags],
                                         self.workspace, None, label="codex-mcp")
         try:
             proc.stdin.close()
@@ -91,13 +125,19 @@ class CodexAdapter(AgentAdapter):
             data = json.loads(out)
             if not isinstance(data, list):
                 raise TypeError("不是列表")
-            names = [str(s["name"]) for s in data if isinstance(s, dict) and s.get("name")]
+            return [s for s in data if isinstance(s, dict) and s.get("name")]
         except (ValueError, TypeError) as e:
             raise RuntimeError(f"无法读取 Codex 的 MCP 配置：{e}") from e
-        bad = [n for n in names if not MCP_NAME_RE.match(n)]
-        if bad:
-            raise RuntimeError(f"Codex 的 MCP 服务器名称无法安全关闭：{bad}（只读模式拒绝启动）")
-        return names
+
+    async def _disable_mcp(self) -> list[str]:
+        """生成关闭全部已启用 MCP 服务器的 -c 参数，并用 mcp list 复核确实都关了。"""
+        enabled = [str(s["name"]) for s in await self._list_mcp() if s.get("enabled")]
+        flags = mcp_off_flags(enabled, load_codex_config())
+        if flags:
+            still = [str(s["name"]) for s in await self._list_mcp(flags) if s.get("enabled")]
+            if still:
+                raise RuntimeError(f"Codex 的 MCP 服务器未能关闭：{still}（只读模式拒绝启动）")
+        return flags
 
     async def _on_request(self, method: str, params: dict) -> dict | None:
         if "pproval" in method:  # 各类 *Approval 请求：只读模式一律拒绝
@@ -105,7 +145,7 @@ class CodexAdapter(AgentAdapter):
         return None
 
     async def start(self) -> None:
-        self._mcp_off = await self._list_mcp()
+        self._mcp_flags = await self._disable_mcp()
         self.proc = await self.procman.spawn(self.build_cmd(), self.workspace, None, label="codex")
         self.rpc = JsonRpcConnection(self.proc, self._on_request)
         self._turn_id = None

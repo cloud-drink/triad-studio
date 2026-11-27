@@ -192,18 +192,63 @@ async def test_codex_interrupt_before_turn_id(pm, fake, tmp_path):
     await a.close()
 
 
-# B5：Codex 关闭用户配置的全部 MCP 服务器
-async def test_codex_disables_user_mcp_servers(pm, fake, tmp_path):
+# B5：Codex 关闭全部 MCP 服务器（用户配置的与插件带的）
+@pytest.fixture
+def codex_home(tmp_path, monkeypatch):
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        '[mcp_servers.drawio]\ncommand = "x"\n[mcp_servers.zotero]\ncommand = "x"\n'
+        '[plugins."pa@market"]\nenabled = true\n[plugins."pb@market"]\nenabled = true\n')
+    monkeypatch.setenv("CODEX_HOME", str(home))
+
+
+def _app_argv(rec):
+    return next(r["argv"] for r in rec() if r.get("argv", [None])[0] == "app-server")
+
+
+async def test_codex_disables_user_mcp_servers(pm, fake, tmp_path, codex_home):
     rec = fake("codex", FAKE_MCP="drawio,zotero")
     a = make_adapter("codex", pm, tmp_path)
     await a.ensure_started()
-    argv = next(r["argv"] for r in rec() if r.get("argv", [None])[0] == "app-server")
+    argv = _app_argv(rec)
     assert "mcp_servers.drawio.enabled=false" in argv and "mcp_servers.zotero.enabled=false" in argv
+    assert not any(x.startswith("plugins.") for x in argv)
     assert len(pm.procs) == 1  # mcp list 进程已结束
     await a.close()
 
 
-async def test_codex_refuses_unsafe_mcp_name(pm, fake, tmp_path):
+async def test_codex_disables_plugin_mcp_servers(pm, fake, tmp_path, codex_home):
+    rec = fake("codex", FAKE_MCP="drawio", FAKE_MCP_PLUGIN="cua_repl")
+    a = make_adapter("codex", pm, tmp_path)
+    await a.ensure_started()
+    argv = _app_argv(rec)
+    assert "mcp_servers.drawio.enabled=false" in argv
+    assert "plugins.pa@market.mcp_servers.cua_repl.enabled=false" in argv
+    assert "plugins.pb@market.mcp_servers.cua_repl.enabled=false" in argv
+    assert "mcp_servers.cua_repl.enabled=false" not in argv
+    await a.close()
+
+
+async def test_codex_skips_already_disabled_servers(pm, fake, tmp_path, codex_home):
+    rec = fake("codex", FAKE_MCP="drawio", FAKE_MCP_OFF="codex_app")
+    a = make_adapter("codex", pm, tmp_path)
+    await a.ensure_started()
+    argv = _app_argv(rec)
+    assert not any("codex_app" in x for x in argv)
+    await a.close()
+
+
+async def test_codex_refuses_when_verification_fails(pm, fake, tmp_path, codex_home):
+    rec = fake("codex", FAKE_MCP="drawio,zotero", FAKE_MCP_STUBBORN="zotero")
+    a = make_adapter("codex", pm, tmp_path)
+    with pytest.raises(RuntimeError, match="zotero"):
+        await a.ensure_started()
+    assert not any(r.get("argv", [None])[0] == "app-server" for r in rec())
+    assert a.proc is None and pm.procs == {}
+
+
+async def test_codex_refuses_unsafe_mcp_name(pm, fake, tmp_path, codex_home):
     fake("codex", FAKE_MCP="a.b")
     a = make_adapter("codex", pm, tmp_path)
     with pytest.raises(RuntimeError, match="MCP"):

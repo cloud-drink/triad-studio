@@ -1,6 +1,6 @@
 """假的 codex：支持 `mcp list --json` 与 `app-server`（JSON-RPC）。
 
-环境变量：FAKE_LOG 记录命令行；FAKE_MCP 逗号分隔的 MCP 名称；
+环境变量：FAKE_LOG 记录命令行；FAKE_MCP* 逗号分隔的 MCP 名称（见下）；
 FAKE_MODE：resume_fail | late | slow_start
 """
 import json
@@ -24,8 +24,22 @@ def log(obj):
 log({"argv": sys.argv[1:]})
 
 if sys.argv[1:3] == ["mcp", "list"]:
-    names = [n for n in os.environ.get("FAKE_MCP", "").split(",") if n]
-    print(json.dumps([{"name": n, "enabled": True} for n in names]))
+    def env_list(k):
+        return [n for n in os.environ.get(k, "").split(",") if n]
+    # FAKE_MCP 启用；FAKE_MCP_OFF 本来就是关的；FAKE_MCP_STUBBORN 不听 -c；
+    # FAKE_MCP_PLUGIN 是插件带的（只认 plugins.*.mcp_servers.<名> 形式）
+    off = set()
+    for i, a in enumerate(sys.argv):
+        if a == "-c" and i + 1 < len(sys.argv) and sys.argv[i + 1].endswith(".enabled=false"):
+            off.add(sys.argv[i + 1][:-len(".enabled=false")])
+    rows = []
+    for n in env_list("FAKE_MCP") + env_list("FAKE_MCP_PLUGIN"):
+        plugin = n in env_list("FAKE_MCP_PLUGIN")
+        hit = any(k.startswith("plugins.") and k.endswith(f".mcp_servers.{n}") for k in off) if plugin \
+            else f"mcp_servers.{n}" in off
+        rows.append({"name": n, "enabled": n in env_list("FAKE_MCP_STUBBORN") or not hit})
+    rows += [{"name": n, "enabled": False} for n in env_list("FAKE_MCP_OFF")]
+    print(json.dumps(rows))
     sys.exit(0)
 
 turns = 0

@@ -14,7 +14,10 @@ main { flex:1; display:flex; min-width:0; } .view { flex:1; display:flex; flex-d
 .chip { border:1px solid var(--line); border-radius:6px; padding:3px 8px; cursor:pointer; font-size:12px; background:var(--panel); }
 .chip.busy { border-color:currentColor; }
 #messages { flex:1; overflow:auto; display:flex; flex-direction:column; gap:10px; padding-bottom:8px; }
-.msg { border-left:3px solid var(--line); padding-left:10px; white-space:pre-wrap; }
+.msg { border-left:3px solid var(--line); padding-left:10px; white-space:pre-wrap; max-width:80%; align-self:flex-start; }
+.msg.mine { align-self:flex-end; border-left:none; border-right:3px solid var(--muted); padding:0 10px 0 0; text-align:right; }
+.msg.mine .msg-body { text-align:left; display:inline-block; }
+.msg.streaming .who { opacity:.75; } .msg-meta { margin-top:4px; display:flex; flex-direction:column; gap:4px; white-space:normal; }
 .msg .who { font-weight:600; } .msg.claude { border-color:var(--claude); } .msg.codex { border-color:var(--codex); } .msg.antigravity { border-color:var(--antigravity); }
 .msg.claude .who { color:var(--claude); } .msg.codex .who { color:var(--codex); } .msg.antigravity .who { color:var(--antigravity); }
 .sys { text-align:center; color:var(--muted); font-size:12px; } .round { text-align:center; color:var(--muted); font-size:12px; font-weight:600; }
@@ -27,3 +30,28 @@ button { border:1px solid var(--line); background:var(--panel); color:var(--text
 .row { display:flex; gap:8px; align-items:center; margin:6px 0; } .row label { width:160px; }
 pre { white-space:pre-wrap; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
 .error { color:#c0392b; font-size:12px; }
+
+/* 顶栏工作区按钮 / 讨论室删除 */
+.ws-btn { border:none; background:none; padding:2px 4px; font-weight:600; }
+#sidebar li.room { display:flex; align-items:center; gap:4px; } .room-name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.room-del { visibility:hidden; padding:0 6px; font-size:11px; color:var(--muted); } #sidebar li.room:hover .room-del { visibility:visible; }
+/* 通用下拉（工作区菜单、模型下拉） */
+.dropdown { z-index:20; min-width:200px; max-width:min(520px, calc(100vw - 16px)); max-height:60vh; overflow:auto; background:var(--panel);
+  border:1px solid var(--line); border-radius:8px; padding:4px; box-shadow:0 4px 16px rgba(0,0,0,.15); display:flex; flex-direction:column; }
+.dropdown-item { border:none; text-align:left; padding:5px 8px; border-radius:5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dropdown-item:hover:not(:disabled) { background:var(--line); } .dropdown-item.selected { font-weight:600; } .dropdown-item:disabled { cursor:default; color:var(--muted); }
+.dropdown-label, .dropdown-note { color:var(--muted); font-size:12px; padding:4px 8px; }
+.effort-row { display:flex; flex-wrap:wrap; gap:4px; padding:2px 8px 6px; } .effort.selected { border-color:var(--text); font-weight:600; }
+/* @ 与 / 候选 */
+#composer { position:relative; }
+.ac-popup { position:absolute; left:0; bottom:100%; margin-bottom:4px; z-index:20; min-width:240px; background:var(--panel);
+  border:1px solid var(--line); border-radius:8px; padding:4px; box-shadow:0 4px 16px rgba(0,0,0,.15); }
+.ac-item { display:flex; gap:10px; padding:4px 8px; border-radius:5px; cursor:pointer; } .ac-item.active { background:var(--line); }
+.ac-name { font-weight:600; } .ac-hint, .ac-desc { color:var(--muted); font-size:12px; } .ac-desc { margin-left:auto; }
+/* 确认框 */
+.confirm-dialog { border:1px solid var(--line); border-radius:10px; background:var(--panel); color:var(--text); max-width:520px; }
+.confirm-dialog::backdrop { background:rgba(0,0,0,.3); } .confirm-line { margin:4px 0; word-break:break-all; }
+.confirm-permanent { display:block; margin:8px 0; } .confirm-dialog.permanent .confirm-line { color:#c0392b; }
+.confirm-name { width:100%; padding:6px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); }
+.confirm-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; } button.danger { color:#c0392b; border-color:#c0392b; }
+button:disabled { opacity:.5; cursor:default; }

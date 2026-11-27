@@ -24,6 +24,7 @@ class ProcessManager:
         # pid → (进程, 标签, 启动时间, 命令 cmd[0])
         self.procs: dict[int, tuple[asyncio.subprocess.Process, str, float, str]] = {}
         self._reapers: set[asyncio.Task] = set()
+        self.closed = False  # 工作室已关闭：不再启动任何进程（“全部停止”不会置它）
         logs_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -34,6 +35,8 @@ class ProcessManager:
 
     async def spawn(self, cmd: list[str], cwd: Path, env_extra: dict | None = None,
                     label: str = "agent") -> asyncio.subprocess.Process:
+        if self.closed:
+            raise RuntimeError("工作室已关闭，不再启动 AI 进程")
         log = open(self.logs_dir / f"{label}.log", "ab")
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -49,6 +52,9 @@ class ProcessManager:
         task = asyncio.create_task(self._reap(proc))
         self._reapers.add(task)
         task.add_done_callback(self._reapers.discard)
+        if self.closed:  # 启动期间工作室关闭了（shutdown_all 可能已经跑过）：立即结束它
+            await self.terminate(proc)
+            raise RuntimeError("工作室已关闭，不再启动 AI 进程")
         return proc
 
     async def _reap(self, proc: asyncio.subprocess.Process) -> None:

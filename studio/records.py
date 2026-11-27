@@ -102,10 +102,9 @@ def root_of(agent: str) -> Path:
 
 
 def move_into(src: Path, agent: str, dest_dir: Path) -> Path:
-    """把 src 移到 dest_dir 下，保留它相对该 AI 根目录的子路径（如 conversations/<id>.db）。"""
+    """把 src 移到 dest_dir 下，保留它相对该 AI 根目录的子路径（如 conversations/<id>.db、
+    Claude 的 <项目目录>/<id>.jsonl：不同项目目录下的同名记录不会互相覆盖）。"""
     rel = src.relative_to(root_of(agent))
-    if agent == "claude":
-        rel = Path(src.name)  # 项目目录名很长，清单里记着原路径即可
     dest = dest_dir / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))

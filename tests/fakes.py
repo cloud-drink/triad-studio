@@ -18,6 +18,7 @@ class FakeAdapter(AgentAdapter):
     - reset_during_send=True：下次 send 中途模拟会话被换掉（置 context_reset）。
     - hold（asyncio.Event）：send 等它放行；期间 interrupt 会让本次回复以空内容结束。
     - hold_start（asyncio.Event）：start 等它放行（模拟启动很慢）。
+    - hold_close（asyncio.Event）：close 等它放行（模拟关闭很慢）。
     """
 
     retry_fresh_session = True
@@ -35,6 +36,7 @@ class FakeAdapter(AgentAdapter):
         self.reset_during_send = False
         self.hold: asyncio.Event | None = None
         self.hold_start: asyncio.Event | None = None
+        self.hold_close: asyncio.Event | None = None
         self._interrupt_evt = asyncio.Event()
         self._models = [ModelInfo(f"{agent}-m1", f"{agent} 模型1", ["low", "high"])]
 
@@ -81,6 +83,8 @@ class FakeAdapter(AgentAdapter):
         self._interrupt_evt.set()
 
     async def close(self) -> None:
+        if self.hold_close is not None:
+            await self.hold_close.wait()
         self._up = False
         self.closed += 1
 

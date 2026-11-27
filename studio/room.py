@@ -59,9 +59,10 @@ class Studio:
         self.tasks: set[asyncio.Task] = set()
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
+        self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
 
     def room(self, room_id: int) -> RoomRuntime:
-        if room_id in self.deleting:
+        if self.closed or room_id in self.deleting:
             raise KeyError(room_id)
         if room_id not in self.rooms:
             if not self.store.get_room(room_id):
@@ -95,8 +96,23 @@ class Studio:
                 continue
         return out
 
-    def _agent_preview(self, room_id: int, agent: str) -> dict:
+    def _session_id(self, room_id: int, agent: str, live: dict[str, str] | None = None) -> str | None:
+        """数据库里记下的会话 ID；还没存（如第一轮还没结束）时用正在运行的适配器的。"""
         sid = self.store.agent_state(room_id, agent)["session_id"]
+        if sid:
+            return sid
+        if live is None:
+            live = self._live_sessions(room_id)
+        return live.get(agent)
+
+    def _live_sessions(self, room_id: int) -> dict[str, str]:
+        rt = self.rooms.get(room_id)
+        if rt is None:
+            return {}
+        return {a: ad.session_id for a, ad in rt.adapters.items() if ad.session_id}
+
+    def _agent_preview(self, room_id: int, agent: str) -> dict:
+        sid = self._session_id(room_id, agent)
         if not sid:
             return {"status": "none", "detail": None}
         if not records.valid_session_id(sid):
@@ -173,6 +189,7 @@ class Studio:
 
     async def _delete_room(self, room_id: int, room: dict, permanent: bool) -> dict:
         rt = self.rooms.get(room_id)
+        live: dict[str, str] = {}
         if rt is not None:
             rt.deleted = True
             await rt.stop()
@@ -180,14 +197,17 @@ class Studio:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await rt.close()
-            self.rooms.pop(room_id, None)
+            live = self._live_sessions(room_id)  # 关进程前记下：第一轮里会话 ID 可能还没存进库
+            try:
+                await rt.close()
+            finally:
+                self.rooms.pop(room_id, None)
 
         trash = None if permanent else self._trash_dir(room_id)
         moved: list[dict] = []
         agents: dict[str, dict] = {}
         for a in AGENTS:
-            agents[a] = await self._clean_agent(room_id, a, trash, permanent, moved)
+            agents[a] = await self._clean_agent(room_id, a, trash, permanent, moved, live)
 
         mems, kept, ambiguous = self._room_memories(room_id, room)
         drop = self.memory.purge if permanent else self.memory.delete
@@ -217,8 +237,8 @@ class Studio:
                 "conclusions": conclusions, "agents": agents}
 
     async def _clean_agent(self, room_id: int, agent: str, trash: Path | None,
-                           permanent: bool, moved: list[dict]) -> dict:
-        sid = self.store.agent_state(room_id, agent)["session_id"]
+                           permanent: bool, moved: list[dict], live: dict[str, str]) -> dict:
+        sid = self._session_id(room_id, agent, live)
         if not sid:
             return {"status": "none", "detail": None}
         if not records.valid_session_id(sid):
@@ -263,17 +283,23 @@ class Studio:
         await self.procman.shutdown_all()  # 兜底：不归任何适配器管的残留
 
     async def shutdown(self) -> None:
-        tasks = list(self.tasks)
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for r in self.rooms.values():
-            await r.close()
-        await self.procman.shutdown_all()
+        """关闭工作室：先标记已关闭（进行中的请求不能再起进程），再取消任务、关适配器；
+        无论中途出什么错，最后都兜底结束全部进程。"""
+        self.closed = True
+        self.procman.closed = True
+        try:
+            tasks = list(self.tasks)
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for r in list(self.rooms.values()):  # 期间可能有讨论室被删除：遍历快照
+                await r.close()
+        finally:
+            await self.procman.shutdown_all()
 
     async def reap_idle(self) -> None:
         minutes = self.store.get_settings()["idle_close_min"]
-        for r in self.rooms.values():
+        for r in list(self.rooms.values()):
             await r.reap_idle(minutes)
 
     # 模型列表缓存（读取失败时兜底）
@@ -347,6 +373,8 @@ class RoomRuntime:
                 bool(cfg["web_search"]))
 
     def adapter(self, agent: str) -> AgentAdapter:
+        if self.deleted or self.s.closed:
+            raise RuntimeError("讨论室已删除或工作室已关闭")
         if agent not in self.adapters:
             st = self.s.store.agent_state(self.id, agent)
             model, effort, web = self.desired(agent)
@@ -503,10 +531,14 @@ class RoomRuntime:
                     break
         except _Stopped:
             stopped = True
-        except asyncio.CancelledError:  # 工作室关闭/切换：预留行也要收尾，不能停在 streaming
+        except asyncio.CancelledError:  # 工作室关闭/切换、删除讨论室：预留行也要收尾，不能停在 streaming
             self.active.discard(agent)
-            self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True)
-            self.publish(type="turn_end", agent=agent)
+            try:
+                if adapter is not None and adapter.session_id:  # 第一轮被打断也要记下会话 ID（删除时要找记录）
+                    self.s.store.update_agent_state(self.id, agent, session_id=adapter.session_id)
+            finally:
+                self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True)
+                self.publish(type="turn_end", agent=agent)
             raise
         except Exception as e:  # 进程崩溃、断线等
             error = str(e) or type(e).__name__
@@ -520,16 +552,21 @@ class RoomRuntime:
                     pass
             self.active.discard(agent)
             self.last_used[agent] = time.time()
-        if sent_upto is not None:
-            # 回合中途换了新会话：新会话没见过开场说明，存 None 让下一轮重新带上
-            reset_mid = self._take_context_reset(agent, adapter)
-            seen = {"last_seen": sent_upto, "mem_seen": started_at} if finished or chunks else {}
-            self.s.store.update_agent_state(
-                self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
         clean, ops = parse_tags("".join(chunks))
-        memory = self.s.memory.apply(agent, ops, self.name, self.id)
-        self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory)
-        self.publish(type="turn_end", agent=agent)
+        memory = None
+        try:
+            if sent_upto is not None:
+                # 回合中途换了新会话：新会话没见过开场说明，存 None 让下一轮重新带上
+                reset_mid = self._take_context_reset(agent, adapter)
+                seen = {"last_seen": sent_upto, "mem_seen": started_at} if finished or chunks else {}
+                self.s.store.update_agent_state(
+                    self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
+            memory = self.s.memory.apply(agent, ops, self.name, self.id)
+        except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
+            error = error or f"保存失败：{str(e) or type(e).__name__}"
+        finally:  # 预留行无论如何都要收尾，不能停在 streaming
+            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory)
+            self.publish(type="turn_end", agent=agent)
         return clean or None
 
     # 群聊

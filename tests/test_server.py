@@ -410,3 +410,38 @@ def test_startup_cleans_and_records_recent(tmp_path, _isolated_recent):
     with TestClient(create_app(a, allowed_hosts=TEST_HOSTS, studio_factory=fac,
                                recent_file=_isolated_recent), headers=HDR):
         assert load_recent(_isolated_recent) == [str(a)]
+
+
+def test_workspace_pick_is_serialized(tmp_path, monkeypatch):
+    import threading
+
+    import anyio
+
+    from studio import workspaces
+    started = threading.Event()
+    release = threading.Event()
+
+    async def slow_pick():
+        started.set()
+        while not release.is_set():
+            await anyio.sleep(0.02)
+        return "/picked"
+    monkeypatch.setattr(workspaces, "pick_folder", slow_pick)
+    client, st = make_client(tmp_path)
+    with client:
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", client.post("/api/workspace/pick")))
+        t.start()
+        assert started.wait(5)
+        t2 = threading.Thread(target=lambda: out.setdefault("second", client.post("/api/workspace/pick")))
+        t2.start()
+        t2.join(3)
+        release.set()  # 没有 409 时第二个请求也会卡在选择框里：先放行，免得测试挂住
+        t2.join(5)
+        second = out["second"]
+        assert second.status_code == 409 and second.json()["detail"]
+        t.join(5)
+        assert out["r"].json() == {"path": "/picked"}
+        started.clear()
+        release.set()
+        assert client.post("/api/workspace/pick").json() == {"path": "/picked"}

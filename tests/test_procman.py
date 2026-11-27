@@ -311,3 +311,35 @@ def test_watchdog_refresh_validates_root_start(monkeypatch):
     tracked2: dict[int, str] = {}
     wd.refresh(tracked2, 100, None)  # 不知道根的启动时间：不按根找后代
     assert tracked2 == {}
+
+
+async def test_closed_manager_refuses_spawn(tmp_path):
+    pm = ProcessManager(tmp_path / "pids.json", tmp_path / "logs")
+    pm.closed = True
+    try:
+        await pm.spawn(["sleep", "60"], tmp_path, label="sleep")
+        raise AssertionError("应当拒绝")
+    except RuntimeError:
+        pass
+    assert pm.procs == {}
+
+
+async def test_spawn_kills_process_if_closed_meanwhile(tmp_path, monkeypatch):
+    import studio.procman as procman_mod
+    pm = ProcessManager(tmp_path / "pids.json", tmp_path / "logs")
+    real = procman_mod.asyncio.create_subprocess_exec
+    made = []
+
+    async def racing(*a, **k):
+        proc = await real(*a, **k)
+        made.append(proc)
+        pm.closed = True  # 启动期间工作室关闭了
+        return proc
+    monkeypatch.setattr(procman_mod.asyncio, "create_subprocess_exec", racing)
+    try:
+        await pm.spawn(["sleep", "60"], tmp_path, label="sleep")
+        raise AssertionError("应当拒绝")
+    except RuntimeError:
+        pass
+    assert made and made[0].returncode is not None
+    assert wait_dead(made[0].pid) and pm.procs == {}

@@ -36,7 +36,7 @@
 | GET | `/api/conclusions/{name}` | `{name, content, room_id}`（`content` 为 Markdown，已去掉首行的 `<!-- studio:room_id=N -->` 元信息） |
 | GET | `/api/workspaces` | `{current, recent:[路径]}`：当前工作区与最近工作区（最新在前，最多 8 个，已不存在的文件夹不列出） |
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
-| POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换 |
+| POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换。同一时间只能开一个，已有对话框打开时为 409 |
 
 ## 删除讨论室
 
@@ -45,15 +45,17 @@
 
 依次：
 1. 停止该讨论室的回复与讨论（排队和进行中的都取消），关闭它的三个 AI 进程；
-2. 清理三家 AI 自己保存的、该讨论室会话的聊天记录（只认数据库里记下的会话 ID，ID 不合法则不处理并报 `error`；只动文件名与会话 ID 完全一致的条目）：
+2. 清理三家 AI 自己保存的、该讨论室会话的聊天记录（只认数据库里记下的、或该讨论室正在运行的 AI 进程的会话 ID，ID 不合法则不处理并报 `error`；只动文件名与会话 ID 完全一致的条目）：
    - Claude：`<CLAUDE_CONFIG_DIR 或 ~/.claude>/projects/<工作区绝对路径，非 ASCII 字母数字都换成 ->/<会话ID>.jsonl` 及同名文件夹；
    - Codex：用一个临时的 `codex app-server`（关 MCP、关联网，不发提示词）调用 `thread/archive`（彻底删除时 `thread/delete`）；
    - Antigravity：`~/.gemini/antigravity-cli/{conversations,brain,annotations,implicit}/` 下的 `<会话ID>`、`<会话ID>.*`；
+   - 会话 ID 数据库里还没存（如 AI 第一轮回复还没结束就删除）时，用正在运行的进程的会话 ID；
+   - 只处理上面这些对话记录文件，各 CLI 自己的索引 / 输入历史（如 `~/.claude/history.jsonl`、`~/.codex/history.jsonl`）不修改；
 3. 该讨论室的记忆（记忆带 `room_id` 的按它认；旧记忆没有 `room_id`，只在这个名字只有一个讨论室在用时才按名字认，否则不动并计入 `ambiguous_memories`）：只删 `project` / `reference` 类，默认移入记忆回收区；`user` / `feedback` 类是跨讨论室的偏好，两种删除方式都保留（计入 `kept_memories`）；
 4. 删除该讨论室的消息、AI 会话状态和讨论室本身。结论文件（`.studio/conclusions/`）保留，只在结果里列出；
 5. 向该讨论室的 WebSocket 推送 `{type:"room_deleted", room_id}`。
 
-`permanent=false`（默认，可恢复）：Claude / Antigravity 的记录移到 `~/.ai-studio/trash/<YYYYmmdd-HHMMSS>-<工作区名>-<讨论室id>/<agent>/`，并写 `manifest.json`（每项的原路径 `from` 与现路径 `to`、Codex 状态、移入回收区的记忆）；恢复时把文件移回原处，Codex 会话在 Codex 里取消归档，记忆在记忆回收区恢复（30 天内）。
+`permanent=false`（默认，可恢复）：Claude / Antigravity 的记录移到 `~/.ai-studio/trash/<YYYYmmdd-HHMMSS>-<工作区名>-<讨论室id>/<agent>/`（保留相对该 AI 记录根目录的子路径，Claude 为 `<项目目录>/<会话ID>.jsonl`），并写 `manifest.json`（每项的原路径 `from` 与现路径 `to`、Codex 状态、移入回收区的记忆）；恢复时把文件移回原处，Codex 会话在 Codex 里取消归档，记忆在记忆回收区恢复（30 天内）。
 `permanent=true`：记录直接删除，Codex 用 `thread/delete`，记忆不进回收区，不建回收站文件夹和清单；无法恢复。
 
 返回（预览同格式）：

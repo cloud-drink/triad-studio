@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from studio.hub import Hub
 
 
@@ -513,3 +515,133 @@ async def test_studio_start_finishes_stale_streaming(make_studio):
     st2 = make_studio(lambda a, t: "好")
     m = st2.store.messages(rid)[0]
     assert m["status"] == "done" and m["kind"] == "system"
+
+
+# ── 关闭与竞态 ──
+
+async def test_shutdown_survives_concurrent_delete(make_studio):
+    reg = {}
+    gate = asyncio.Event()
+    st = make_studio(lambda a, t: "好", reg)
+    r1 = st.store.create_room("一")["id"]
+    r2 = st.store.create_room("二")["id"]
+    for rid in (r1, r2):
+        await st.room(rid).handle_user("@claude hi")
+    for ad in reg["claude"]:
+        ad.hold_close = gate
+    calls = []
+    real = st.procman.shutdown_all
+
+    async def spy():
+        calls.append(1)
+        await real()
+    st.procman.shutdown_all = spy
+    down = asyncio.create_task(st.shutdown())
+    await _settle()
+    gone = asyncio.create_task(st.delete_room(r2))
+    await _settle()
+    gate.set()
+    await asyncio.gather(down, gone)
+    assert calls and st.store.get_room(r2) is None
+
+
+async def test_shutdown_still_kills_processes_when_close_fails(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    rid = st.store.create_room("r")["id"]
+    await st.room(rid).handle_user("@claude hi")
+
+    async def boom():
+        raise RuntimeError("关闭失败")
+    reg["claude"][0].close = boom
+    calls = []
+
+    async def spy():
+        calls.append(1)
+    st.procman.shutdown_all = spy
+    with pytest.raises(RuntimeError):
+        await st.shutdown()
+    assert calls
+
+
+async def test_reap_idle_survives_concurrent_room_change(make_studio):
+    reg = {}
+    gate = asyncio.Event()
+    st = make_studio(lambda a, t: "好", reg)
+    r1 = st.store.create_room("一")["id"]
+    r2 = st.store.create_room("二")["id"]
+    for rid in (r1, r2):
+        await st.room(rid).handle_user("@claude hi")
+        st.rooms[rid].last_used["claude"] = 0
+    reg["claude"][0].hold_close = gate
+    reap = asyncio.create_task(st.reap_idle())
+    await _settle()
+    st.room(st.store.create_room("三")["id"])  # 回收期间新开讨论室
+    gate.set()
+    await reap
+
+
+async def test_closed_studio_refuses_new_work(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    rid = st.store.create_room("r")["id"]
+    rt = st.room(rid)
+    await st.shutdown()
+    assert st.closed and st.procman.closed
+    with pytest.raises(KeyError):
+        st.room(rid)
+    with pytest.raises(RuntimeError):
+        rt.adapter("claude")
+    assert "claude" not in reg
+
+
+async def test_deleted_room_refuses_adapter(make_studio):
+    st = make_studio(lambda a, t: "好")
+    rt = st.room(st.store.create_room("r")["id"])
+    rt.deleted = True
+    with pytest.raises(RuntimeError):
+        rt.adapter("claude")
+
+
+async def test_stop_all_does_not_close_studio(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    room = st.room(st.store.create_room("r")["id"])
+    await st.stop_all()
+    assert not st.closed and not st.procman.closed
+    await room.handle_user("@claude hi")
+    assert reg["claude"][0].inputs
+
+
+# ── 预留行一定收尾 ──
+
+async def test_slot_finished_when_memory_apply_raises(make_studio):
+    st = make_studio(lambda a, t: "好")
+    room = st.room(st.store.create_room("r")["id"])
+
+    def boom(*a, **k):
+        raise OSError("磁盘满了")
+    st.memory.apply = boom
+    events = []
+    q = st.hub.subscribe(room.id)
+    await room.handle_user("@claude hi")
+    while not q.empty():
+        events.append(q.get_nowait()["type"])
+    rows = st.store.messages(room.id)
+    assert all(m["status"] == "done" for m in rows)
+    reply = next(m for m in rows if m["author"] == "claude")
+    assert reply["content"] == "好" and "磁盘满了" in reply["meta"]["error"]
+    assert "turn_end" in events
+
+
+async def test_turn_timeout_finishes_slot(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg, hold=asyncio.Event())
+    st.store.update_settings({"turn_timeout_sec": 1})
+    room = st.room(st.store.create_room("r")["id"])
+    await room.handle_user("@claude hi")
+    rows = st.store.messages(room.id)
+    assert all(m["status"] == "done" for m in rows)
+    row = next(m for m in rows if m["author"] == "claude")
+    assert row["kind"] == "system" and "超过 1 秒" in row["content"]
+    assert reg["claude"][0].closed >= 1

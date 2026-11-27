@@ -162,8 +162,8 @@ def test_delete_moves_records_and_cleans_up(env):
     trash = Path(res["trash"])
     assert trash.parent == home / "trash" and trash.name.endswith(f"-{ws.name}-{rid}")
     assert res["agents"]["claude"]["status"] == "moved"
-    assert (trash / "claude" / f"{CLAUDE_SID}.jsonl").read_text() == "claude 记录"
-    assert (trash / "claude" / CLAUDE_SID / "sub.txt").exists()
+    assert (trash / "claude" / proj.name / f"{CLAUDE_SID}.jsonl").read_text() == "claude 记录"
+    assert (trash / "claude" / proj.name / CLAUDE_SID / "sub.txt").exists()
     assert not (proj / f"{CLAUDE_SID}.jsonl").exists() and (proj / "other-session.jsonl").exists()
     assert res["agents"]["antigravity"]["status"] == "moved"
     assert (trash / "antigravity" / "conversations" / f"{AGY_SID}.db").exists()
@@ -367,3 +367,60 @@ def test_api_delete_requires_matching_identity(env):
         assert client.get(f"/api/rooms/{rid}/delete-preview", params=q).status_code == 200
         assert client.delete(f"/api/rooms/{rid}", params=q).json()["deleted"] is True
         assert client.delete(f"/api/rooms/{rid}", params=q).status_code == 404
+
+
+def test_claude_move_keeps_project_dir(env, tmp_path):
+    home, ws = env
+    root = records.claude_projects_root()
+    srcs = []
+    for proj in ("-a-proj", "-b-proj"):
+        (root / proj).mkdir(parents=True)
+        f = root / proj / "same.jsonl"
+        f.write_text(proj)
+        srcs.append(f)
+    dests = [records.move_into(f, "claude", tmp_path / "t" / "claude") for f in srcs]
+    assert dests[0] != dests[1]
+    assert dests[0] == tmp_path / "t" / "claude" / "-a-proj" / "same.jsonl"
+    assert [d.read_text() for d in dests] == ["-a-proj", "-b-proj"]
+
+
+async def _wait_input(reg, agent="claude"):
+    for _ in range(200):
+        if reg.get(agent) and reg[agent][0].inputs:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("回合没开始")
+
+
+async def test_delete_during_first_turn_finds_live_session(env):
+    home, ws = env
+    reg = {}
+    hold = asyncio.Event()
+    st = Studio(ws, adapter_factory=fake_factory(lambda a, t: "x", reg, hold=hold),
+                trash_root=home / "trash", codex_thread_op=Archiver())
+    rid = st.store.create_room("r")["id"]
+    proj = records.claude_projects_root() / records.encode_claude_project(ws)
+    proj.mkdir(parents=True)
+    (proj / "fake-claude-1.jsonl").write_text("第一轮的记录")
+    st.spawn(st.room(rid).handle_user("@claude 长任务"), room_id=rid)
+    await _wait_input(reg)
+    assert st.store.agent_state(rid, "claude")["session_id"] is None  # 第一轮还没存
+    assert st.delete_preview(rid)["agents"]["claude"]["status"] == "exists"
+    res = await st.delete_room(rid)
+    assert res["agents"]["claude"]["status"] == "moved"
+    assert not (proj / "fake-claude-1.jsonl").exists()
+
+
+async def test_cancelled_turn_saves_session_id(env):
+    home, ws = env
+    reg = {}
+    hold = asyncio.Event()
+    st = Studio(ws, adapter_factory=fake_factory(lambda a, t: "x", reg, hold=hold),
+                trash_root=home / "trash", codex_thread_op=Archiver())
+    rid = st.store.create_room("r")["id"]
+    t = asyncio.create_task(st.room(rid).handle_user("@claude 长任务"))
+    await _wait_input(reg)
+    t.cancel()
+    await asyncio.gather(t, return_exceptions=True)
+    assert st.store.agent_state(rid, "claude")["session_id"] == "fake-claude-1"
+    assert all(m["status"] == "done" for m in st.store.messages(rid))

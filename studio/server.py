@@ -142,6 +142,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
     retiring: set[Studio] = set()  # 正在关闭的旧 Studio（服务退出时兜底再关一次）
     sockets: dict[asyncio.Queue, Studio] = {}  # WebSocket 订阅队列 → 它所属的 Studio
     switch_lock = asyncio.Lock()
+    picking = {"busy": False}  # 系统选择框同时只开一个
 
     def cur() -> Studio:
         return holder["studio"]
@@ -392,10 +393,15 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.post("/api/workspace/pick")
     async def pick_workspace():
+        if picking["busy"]:
+            raise HTTPException(409, "已经打开了一个选择文件夹的窗口")
+        picking["busy"] = True
         try:
             return {"path": await workspaces.pick_folder()}
         except OSError as e:
             raise HTTPException(500, f"无法打开文件夹选择框：{e}") from None
+        finally:
+            picking["busy"] = False
 
     @app.websocket("/ws/rooms/{room_id}")
     async def ws(websocket: WebSocket, room_id: int):

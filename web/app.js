@@ -437,6 +437,10 @@ function onEvent(ev) {
     catchUp(roomTok).catch(() => {});
   } else if (ev.type === "workspace_changed") {
     resetWorkspace(ev.workspace);
+  } else if (ev.type === "room_deleted") {
+    // 讨论室被删除（可能是别的标签页删的）：离开它并刷新列表
+    if (ev.room_id === currentRoom) closeRoom();
+    loadRooms().catch(() => {});
   } else if (ev.type === "turn_start") {
     loadAgents().catch(() => {});
   } else if (ev.type === "delta") {

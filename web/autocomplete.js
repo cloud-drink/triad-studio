@@ -1,6 +1,7 @@
 // 输入框 @ 与 / 即时候选。
 // attachAutocomplete(input, { onSubmit, onChange }) 接管输入框的回车：
-// 候选打开时回车/Tab 只选中不发送；中文输入法组字期间不处理键盘与候选。
+// 候选打开时回车/Tab 只选中不发送（Shift+回车照常换行）；中文输入法组字期间不处理键盘与候选。
+// Esc 关掉候选后，光标移到另一个 @ / / 位置时会重新弹出。
 const MENTIONS = [
   { name: "@claude", desc: "Claude" },
   { name: "@codex", desc: "Codex" },
@@ -16,7 +17,7 @@ function attachAutocomplete(input, { onSubmit, onChange } = {}) {
   input.parentElement.appendChild(popup);
 
   let items = [], active = 0, range = null, kind = null;
-  let composing = false, dismissed = false;
+  let composing = false, dismissed = null;  // dismissed：按 Esc 时所在的候选位置 {kind, from}
 
   // 当前光标处的候选上下文：{kind, from, to, prefix} 或 null
   function context() {
@@ -62,9 +63,11 @@ function attachAutocomplete(input, { onSubmit, onChange } = {}) {
   }
 
   function refresh() {
-    if (composing || dismissed || document.activeElement !== input) { if (!composing) close(); return; }
+    if (composing || document.activeElement !== input) { if (!composing) close(); return; }
     const ctx = context();
-    if (!ctx) { close(); return; }
+    // 离开了按 Esc 的那个位置（换了位置或不在候选处）就不再压着
+    if (dismissed && (!ctx || ctx.kind !== dismissed.kind || ctx.from !== dismissed.from)) dismissed = null;
+    if (!ctx || dismissed) { close(); return; }
     const p = ctx.prefix.toLowerCase();
     const list = (ctx.kind === "command" ? COMMANDS : MENTIONS).filter((x) => x.name.toLowerCase().startsWith(p));
     if (!list.length) { close(); return; }
@@ -98,7 +101,7 @@ function attachAutocomplete(input, { onSubmit, onChange } = {}) {
 
   input.addEventListener("compositionstart", () => { composing = true; close(); });
   input.addEventListener("compositionend", () => { composing = false; refresh(); });
-  input.addEventListener("input", () => { dismissed = false; refresh(); });
+  input.addEventListener("input", refresh);
   input.addEventListener("click", refresh);
   input.addEventListener("blur", close);
   input.addEventListener("keyup", (e) => {
@@ -113,8 +116,8 @@ function attachAutocomplete(input, { onSubmit, onChange } = {}) {
         active = (active + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
         render(); return;
       }
-      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pick(active); return; }
-      if (e.key === "Escape") { e.preventDefault(); dismissed = true; close(); return; }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") { e.preventDefault(); pick(active); return; }
+      if (e.key === "Escape") { e.preventDefault(); dismissed = { kind: range.kind, from: range.from }; close(); return; }
     }
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (onSubmit) onSubmit(); }
   });

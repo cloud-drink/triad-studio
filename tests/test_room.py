@@ -109,6 +109,34 @@ async def test_reap_idle_closes(make_studio):
     assert reg["codex"][0].closed == 1
 
 
+async def test_reap_idle_closes_never_used(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    room = st.room(st.store.create_room("r")["id"])
+    await room.adapter("claude").ensure_started()  # 如为看模型列表而启动，没有记录使用时间
+    await room.reap_idle(15)
+    assert reg["claude"][0].closed == 1
+
+
+async def test_settings_reach_existing_adapter(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    room = st.room(st.store.create_room("r")["id"])
+    await room.handle_user("@claude hi")
+    ad = reg["claude"][0]
+    assert ad.web is True and ad.starts == 1
+    st.store.update_settings({"web_search": False, "default_models": {"claude": "m2"},
+                              "default_efforts": {"claude": "high"}})
+    await room.handle_user("@claude again")
+    assert ad.web is False and ad.model == "m2" and ad.effort == "high"
+    assert ad.starts == 2  # 按新设置重启
+    await room.handle_user("@claude third")
+    assert ad.starts == 2  # 设置没变：不再重启
+    room.set_model("claude", "m3", None)  # 讨论室自己的选择优先于默认
+    await room.handle_user("@claude fourth")
+    assert ad.model == "m3" and ad.effort == "high"
+
+
 async def test_context_reset_on_start_notifies_and_resends_preamble(make_studio):
     reg = {}
     st = make_studio(lambda a, t: "好", reg)

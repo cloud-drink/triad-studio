@@ -126,34 +126,48 @@ class RoomRuntime:
         self.publish(type="message", message=msg)
         return msg
 
+    def desired(self, agent: str) -> tuple[str | None, str | None, bool]:
+        """该 AI 应使用的 (模型, 强度, 联网)：讨论室自己的选择优先，其次是设置里的默认。"""
+        st = self.s.store.agent_state(self.id, agent)
+        cfg = self.settings()
+        return (st["model"] or cfg["default_models"].get(agent),
+                st["effort"] or cfg["default_efforts"].get(agent),
+                bool(cfg["web_search"]))
+
     def adapter(self, agent: str) -> AgentAdapter:
         if agent not in self.adapters:
             st = self.s.store.agent_state(self.id, agent)
-            cfg = self.settings()
+            model, effort, web = self.desired(agent)
             self.adapters[agent] = self.s.factory(
                 agent, self.s.procman, self.s.paths.workspace,
-                session_id=st["session_id"],
-                model=st["model"] or cfg["default_models"].get(agent),
-                effort=st["effort"] or cfg["default_efforts"].get(agent),
-                web=cfg["web_search"])
+                session_id=st["session_id"], model=model, effort=effort, web=web)
         return self.adapters[agent]
+
+    def _sync_settings(self, agent: str, adapter: AgentAdapter) -> None:
+        """设置改动（联网、默认模型/强度）对已存在的适配器也生效：不同才应用，避免无谓重启。"""
+        model, effort, web = self.desired(agent)
+        if adapter.web != web:
+            adapter.set_web(web)
+        if (adapter.model, adapter.effort) != (model, effort):
+            adapter.set_model(model, effort)
 
     def set_model(self, agent: str, model: str | None, effort: str | None) -> None:
         self.s.store.update_agent_state(self.id, agent, model=model, effort=effort)
         if agent in self.adapters:
-            self.adapters[agent].set_model(model, effort)
+            self.adapters[agent].set_model(*self.desired(agent)[:2])  # 清空时退回默认
 
     def agent_info(self) -> list[dict]:
-        cfg = self.settings()
         out = []
         for a in AGENTS:
-            st = self.s.store.agent_state(self.id, a)
-            out.append({"id": a, "name": DISPLAY[a],
-                        "model": st["model"] or cfg["default_models"].get(a),
-                        "effort": st["effort"] or cfg["default_efforts"].get(a),
+            model, effort, _ = self.desired(a)
+            out.append({"id": a, "name": DISPLAY[a], "model": model, "effort": effort,
                         "running": a in self.adapters and self.adapters[a].running,
                         "busy": a in self.active})
         return out
+
+    def status(self) -> dict:
+        return {"discussion": self.discussion is not None,
+                "busy": [a for a in AGENTS if a in self.active]}
 
     # 一次 AI 回复
     def _gen(self) -> tuple[int, int]:
@@ -221,6 +235,7 @@ class RoomRuntime:
         """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。
         upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。"""
         adapter = self.adapter(agent)
+        self._sync_settings(agent, adapter)
         started_at = time.time()
         timeout = self.settings()["turn_timeout_sec"]
         self.active.add(agent)
@@ -365,7 +380,7 @@ class RoomRuntime:
     async def reap_idle(self, minutes: float) -> None:
         now = time.time()
         for a, ad in list(self.adapters.items()):
-            if ad.running and a not in self.active and now - self.last_used.get(a, now) > minutes * 60:
+            if ad.running and a not in self.active and now - self.last_used.get(a, 0) > minutes * 60:
                 await ad.close()
 
     async def close(self) -> None:

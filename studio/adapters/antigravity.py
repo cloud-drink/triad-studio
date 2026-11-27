@@ -102,6 +102,9 @@ class AntigravityAdapter(AgentAdapter):
         self.model, self.effort = model, effort
         self._model_dirty = True
 
+    def set_web(self, web: bool) -> None:
+        self.web = web  # Antigravity 没有联网开关，记下即可，不必重启
+
     async def send(self, text: str):
         await self.ensure_started()
         if self._model_dirty and self.model:

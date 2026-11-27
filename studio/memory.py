@@ -195,8 +195,11 @@ class MemoryStore:
             if op.action == "add":
                 m = self.add(agent, op.type or "project", op.content, room)
                 results.append({"action": "add", "agent": agent, "id": m["id"], "content": m["content"]})
-            elif op.action == "update" and self.update(agent, op.id, op.content):
-                results.append({"action": "update", "agent": agent, "id": op.id, "content": op.content})
+            elif op.action == "update":
+                prev = self.get(agent, op.id)
+                if prev and self.update(agent, op.id, op.content):
+                    results.append({"action": "update", "agent": agent, "id": op.id,
+                                    "content": op.content, "old": prev["content"]})
             elif op.action == "delete":
                 old = self.get(agent, op.id)
                 if old and self.delete(agent, op.id):

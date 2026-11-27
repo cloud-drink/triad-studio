@@ -1,6 +1,8 @@
 import time
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from studio.room import Studio
 from studio.server import create_app
@@ -17,9 +19,13 @@ def wait_for(fn, timeout=5):
     raise AssertionError("timeout")
 
 
-def make_client(tmp_path):
-    st = Studio(tmp_path, adapter_factory=fake_factory(lambda a, t: f"{a} 回复"))
-    return TestClient(create_app(tmp_path, st)), st
+TEST_HOSTS = ["testserver", "127.0.0.1", "localhost"]
+HDR = {"X-Studio": "1"}
+
+
+def make_client(tmp_path, registry=None):
+    st = Studio(tmp_path, adapter_factory=fake_factory(lambda a, t: f"{a} 回复", registry))
+    return TestClient(create_app(tmp_path, st, allowed_hosts=TEST_HOSTS), headers=HDR), st
 
 
 def test_rooms_messages_flow(tmp_path):
@@ -78,7 +84,7 @@ def test_models_fall_back_to_cache(tmp_path):
 
     st = Studio(tmp_path, adapter_factory=broken)
     st.cache_models("claude", [{"id": "old", "name": "旧", "efforts": []}])
-    with TestClient(create_app(tmp_path, st)) as client:
+    with TestClient(create_app(tmp_path, st, allowed_hosts=TEST_HOSTS), headers=HDR) as client:
         room = client.post("/api/rooms", json={"name": "r"}).json()
         res = client.get(f"/api/rooms/{room['id']}/models/claude").json()
         assert res["cached"] is True and res["models"][0]["id"] == "old" and "启动失败" in res["error"]
@@ -110,3 +116,95 @@ def test_conclusions_and_unknown_room(tmp_path):
         assert client.get("/api/conclusions/..%2Fstudio.db").status_code == 404
         assert client.get("/api/rooms/999/messages").status_code == 404
         assert client.get("/").status_code == 200
+
+
+def test_bad_host_rejected(tmp_path):
+    client, st = make_client(tmp_path)
+    with client:
+        assert client.get("/api/rooms", headers={"Host": "evil.example"}).status_code == 400
+        assert client.get("/api/rooms", headers={"Host": "127.0.0.1:8765"}).status_code == 200
+        assert client.get("/api/rooms", headers={"Host": "localhost:9"}).status_code == 200
+        with pytest.raises(Exception):
+            with client.websocket_connect("/ws/rooms/1", headers={"Host": "evil.example"}) as ws:
+                ws.receive_json()
+
+
+def test_default_hosts_are_loopback_only(tmp_path):
+    st = Studio(tmp_path, adapter_factory=fake_factory(lambda a, t: ""))
+    with TestClient(create_app(tmp_path, st), headers=HDR) as client:
+        assert client.get("/api/rooms").status_code == 400  # testserver 不在默认名单里
+        assert client.get("/api/rooms", headers={"Host": "127.0.0.1:8765"}).status_code == 200
+
+
+def test_foreign_origin_rejected(tmp_path):
+    client, st = make_client(tmp_path)
+    with client:
+        room = client.post("/api/rooms", json={"name": "r"}).json()
+        bad = {"Origin": "http://evil.example"}
+        assert client.post("/api/rooms", json={"name": "x"}, headers=bad).status_code == 403
+        assert client.get("/api/rooms", headers=bad).status_code == 200  # GET 只读，放行
+        ok = {"Origin": "http://testserver"}
+        assert client.post("/api/rooms", json={"name": "y"}, headers=ok).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as e:
+            with client.websocket_connect(f"/ws/rooms/{room['id']}", headers=bad) as ws:
+                ws.receive_json()
+        assert e.value.code == 1008
+        with client.websocket_connect(f"/ws/rooms/{room['id']}", headers=ok):
+            pass
+
+
+def test_mutation_requires_studio_header(tmp_path):
+    client, st = make_client(tmp_path)
+    with client:
+        no = {"X-Studio": ""}
+        assert client.post("/api/rooms", json={"name": "x"}, headers=no).status_code == 403
+        assert client.put("/api/settings", json={}, headers=no).status_code == 403
+        assert client.delete("/api/memory/codex/x", headers=no).status_code == 403
+        assert client.get("/api/rooms", headers=no).status_code == 200
+
+
+def test_input_validation(tmp_path):
+    client, st = make_client(tmp_path)
+    with client:
+        room = client.post("/api/rooms", json={"name": "r"}).json()
+        rid = room["id"]
+        assert client.put(f"/api/rooms/{rid}/agents/codex", json={"model": 3}).status_code == 422
+        assert client.put(f"/api/rooms/{rid}/agents/codex", json={"effort": ["x"]}).status_code == 422
+        assert client.put(f"/api/rooms/{rid}/agents/codex", json={"model": None}).status_code == 200
+        m = st.memory.add("codex", "user", "A", "r")
+        assert client.put(f"/api/memory/codex/{m['id']}", json={"content": "  "}).status_code == 422
+        assert st.memory.get("codex", m["id"])["content"] == "A"
+        assert client.post(f"/api/rooms/{rid}/messages", json={"text": "x" * 20001}).status_code == 413
+        assert client.post(f"/api/rooms/{rid}/messages", json={"text": "x" * 100 + " "}).status_code == 202
+
+
+def test_models_endpoint_marks_last_used(tmp_path):
+    reg = {}
+    client, st = make_client(tmp_path, reg)
+    with client:
+        room = client.post("/api/rooms", json={"name": "r"}).json()
+        client.get(f"/api/rooms/{room['id']}/models/claude")
+        rt = st.room(room["id"])
+        assert rt.last_used["claude"] > time.time() - 5
+
+
+def test_room_status(tmp_path):
+    client, st = make_client(tmp_path)
+    with client:
+        room = client.post("/api/rooms", json={"name": "r"}).json()
+        assert client.get(f"/api/rooms/{room['id']}/status").json() == {"discussion": False, "busy": []}
+        assert client.get("/api/rooms/999/status").status_code == 404
+
+
+def test_conclusion_room_link(tmp_path):
+    from studio.discussion import save_conclusion
+    client, st = make_client(tmp_path)
+    with client:
+        room = client.post("/api/rooms", json={"name": "架构"}).json()
+        p = save_conclusion(st.paths.conclusions, "架构", "怎么拆", "两层", room_id=room["id"])
+        (st.paths.conclusions / "old.md").write_text("# 旧问题\n\n旧", encoding="utf-8")
+        items = {c["name"]: c for c in client.get("/api/conclusions").json()}
+        assert items[p.name]["room_id"] == room["id"] and items[p.name]["title"] == "怎么拆"
+        assert items["old.md"]["room_id"] is None and items["old.md"]["title"] == "旧问题"
+        d = client.get(f"/api/conclusions/{p.name}").json()
+        assert d["room_id"] == room["id"] and d["content"].startswith("# 怎么拆")

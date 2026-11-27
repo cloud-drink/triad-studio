@@ -2,19 +2,72 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import AGENTS, DISPLAY, default_settings
+from .discussion import read_conclusion
 from .room import Studio
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 MODELS_TIMEOUT = 120
 SETTING_CHOICES = {"summarizer": AGENTS, "random_mode": ("multi", "single")}
+DEFAULT_HOSTS = ("127.0.0.1", "localhost")
+MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_TEXT = 20000
+
+
+def _hostname(host: str) -> str:
+    """去掉端口：127.0.0.1:8765 → 127.0.0.1；[::1]:80 → [::1]。"""
+    if host.startswith("["):
+        return host.split("]", 1)[0] + "]"
+    name, _, port = host.rpartition(":")
+    return name if name and port.isdigit() else host
+
+
+class LocalGuard:
+    """只服务本机网页，挡住别的网站借浏览器打过来的请求（DNS 重绑定、跨站提交）：
+    1. Host 必须在名单里（默认 127.0.0.1 / localhost，端口不限），否则 HTTP 400 / WebSocket 1008；
+    2. 带 Origin 时必须与本页同源（http://<Host>），否则非 GET 请求 403、WebSocket 1008；
+    3. 改动类请求（POST/PUT/PATCH/DELETE）必须带 X-Studio: 1，否则 403（跨站表单带不了自定义头）。"""
+
+    def __init__(self, app, allowed_hosts):
+        self.app = app
+        self.allowed = set(allowed_hosts)
+
+    async def __call__(self, scope, receive, send):
+        kind = scope["type"]
+        if kind not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        host = headers.get("host", "")
+        origin = headers.get("origin")
+        if _hostname(host) not in self.allowed:
+            return await self._deny(kind, scope, receive, send, 400, "Host 不被允许")
+        foreign = origin is not None and origin != f"http://{host}"
+        if kind == "websocket":
+            if foreign:
+                return await self._deny(kind, scope, receive, send, 403, "来源不被允许")
+        elif scope["method"] in MUTATING:
+            if foreign:
+                return await self._deny(kind, scope, receive, send, 403, "来源不被允许")
+            if headers.get("x-studio") != "1":
+                return await self._deny(kind, scope, receive, send, 403, "缺少 X-Studio 请求头")
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _deny(kind, scope, receive, send, status, detail):
+        if kind == "websocket":
+            await receive()  # websocket.connect
+            await send({"type": "websocket.close", "code": 1008, "reason": ""})
+            return
+        await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
 
 
 async def _reaper(studio: Studio) -> None:
@@ -46,7 +99,16 @@ def _check_settings(patch: dict) -> None:
             raise HTTPException(422, f"设置 {k} 的值不合法：{v!r}")
 
 
-def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
+def _opt_str(payload: dict, key: str) -> str | None:
+    v = payload.get(key)
+    if v is not None and not isinstance(v, str):
+        raise HTTPException(422, f"{key} 必须是字符串或 null")
+    return v or None
+
+
+def create_app(workspace: Path, studio: Studio | None = None,
+               allowed_hosts=DEFAULT_HOSTS) -> FastAPI:
+    """allowed_hosts：允许的 Host（不含端口）；测试里额外放行 testserver。"""
     studio = studio or Studio(workspace)
 
     @asynccontextmanager
@@ -61,6 +123,7 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
             await studio.shutdown()
 
     app = FastAPI(title="AI 脑力工作室", lifespan=lifespan)
+    app.add_middleware(LocalGuard, allowed_hosts=allowed_hosts)
     app.state.studio = studio
 
     def room_or_404(room_id: int):
@@ -98,13 +161,20 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
     @app.post("/api/rooms/{room_id}/messages", status_code=202)
     async def send(room_id: int, payload: dict = Body(...)):
         room = room_or_404(room_id)
-        studio.spawn(room.handle_user(str(payload.get("text") or "")))
+        text = str(payload.get("text") or "")
+        if len(text.strip()) > MAX_TEXT:
+            raise HTTPException(413, f"消息太长（上限 {MAX_TEXT} 字）")
+        studio.spawn(room.handle_user(text))
         return {"accepted": True}
 
     @app.post("/api/rooms/{room_id}/stop")
     async def stop(room_id: int):
         await room_or_404(room_id).stop()
         return {"ok": True}
+
+    @app.get("/api/rooms/{room_id}/status")
+    def room_status(room_id: int):
+        return room_or_404(room_id).status()
 
     @app.get("/api/rooms/{room_id}/agents")
     def agents(room_id: int):
@@ -114,7 +184,7 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
     def set_agent(room_id: int, agent: str, payload: dict = Body(...)):
         room = room_or_404(room_id)
         agent_or_404(agent)
-        room.set_model(agent, payload.get("model") or None, payload.get("effort") or None)
+        room.set_model(agent, _opt_str(payload, "model"), _opt_str(payload, "effort"))
         return next(a for a in room.agent_info() if a["id"] == agent)
 
     @app.get("/api/rooms/{room_id}/models/{agent}")
@@ -125,8 +195,10 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
             found = await asyncio.wait_for(room.adapter(agent).list_models(), MODELS_TIMEOUT)
             ms = [m.to_dict() for m in found]
         except Exception as e:
+            room.last_used[agent] = time.time()
             return {"models": studio.cached_models(agent), "cached": True,
                     "error": str(e) or type(e).__name__}
+        room.last_used[agent] = time.time()  # 为看模型而启动的进程也按闲置时间回收
         if ms:
             studio.cache_models(agent, ms)
             return {"models": ms, "cached": False}
@@ -156,7 +228,10 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
 
     @app.put("/api/memory/{agent}/{mid}")
     def memory_update(agent: str, mid: str, payload: dict = Body(...)):
-        m = studio.memory.update(agent_or_404(agent), mid, str(payload.get("content") or ""))
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise HTTPException(422, "记忆内容不能为空")
+        m = studio.memory.update(agent_or_404(agent), mid, content)
         if not m:
             raise HTTPException(404, "记忆不存在")
         return m
@@ -178,12 +253,13 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
         out = []
         for p in studio.paths.conclusions.glob("*.md"):
             try:
-                text = p.read_text(encoding="utf-8")
+                room_id, text = read_conclusion(p.read_text(encoding="utf-8"))
                 mtime = p.stat().st_mtime
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             first = text.splitlines()[0] if text.strip() else ""
-            out.append({"name": p.name, "title": first.lstrip("# ").strip() or p.stem, "mtime": mtime})
+            out.append({"name": p.name, "title": first.lstrip("# ").strip() or p.stem,
+                        "mtime": mtime, "room_id": room_id})
         return sorted(out, key=lambda c: c["mtime"], reverse=True)
 
     @app.get("/api/conclusions/{name}")
@@ -192,7 +268,8 @@ def create_app(workspace: Path, studio: Studio | None = None) -> FastAPI:
         p = (base / name).resolve()
         if p.parent != base or p.suffix != ".md" or not p.is_file():
             raise HTTPException(404, "结论不存在")
-        return {"name": p.name, "content": p.read_text(encoding="utf-8")}
+        room_id, content = read_conclusion(p.read_text(encoding="utf-8"))
+        return {"name": p.name, "content": content, "room_id": room_id}
 
     @app.websocket("/ws/rooms/{room_id}")
     async def ws(websocket: WebSocket, room_id: int):

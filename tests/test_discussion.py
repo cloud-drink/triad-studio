@@ -34,6 +34,7 @@ async def test_full_discussion_converges(make_studio):
     assert "[Claude]\nclaude 初稿" in reg["codex"][0].inputs[1]
     files = list(st.paths.conclusions.glob("*.md"))
     assert len(files) == 1 and "用两层结构" in files[0].read_text()
+    assert files[0].read_text().startswith(f"<!-- studio:room_id={room.id} -->\n# 登录怎么拆")
     assert any("讨论结论" in m["content"] for m in st.memory.list("claude"))
     rounds = [m["content"] for m in st.store.messages(room.id) if m["kind"] == "round"]
     assert any("第 2 轮" in r for r in rounds) and not any("第 3 轮" in r for r in rounds)

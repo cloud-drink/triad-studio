@@ -47,11 +47,25 @@ def _safe(name: str) -> str:
     return re.sub(r"[^\w一-鿿-]+", "_", name).strip("_") or "room"
 
 
-def save_conclusion(folder: Path, room_name: str, question: str, summary: str) -> Path:
+CONCLUSION_META_RE = re.compile(r"^<!--\s*studio:room_id=(\d+)\s*-->\n?")
+
+
+def save_conclusion(folder: Path, room_name: str, question: str, summary: str,
+                    room_id: int | None = None) -> Path:
+    """首行可带 <!-- studio:room_id=N -->，结论页据此回到原讨论室。"""
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{_safe(room_name)}-{time.strftime('%Y%m%d-%H%M%S')}.md"
-    path.write_text(f"# {question}\n\n{summary.strip()}\n", encoding="utf-8")
+    head = f"<!-- studio:room_id={room_id} -->\n" if room_id is not None else ""
+    path.write_text(f"{head}# {question}\n\n{summary.strip()}\n", encoding="utf-8")
     return path
+
+
+def read_conclusion(text: str) -> tuple[int | None, str]:
+    """拆出 (room_id, 正文)；旧文件没有元信息时 room_id 为 None。"""
+    m = CONCLUSION_META_RE.match(text)
+    if not m:
+        return None, text
+    return int(m.group(1)), text[m.end():]
 
 
 async def run_discussion(room, question: str, rounds: int,
@@ -124,7 +138,7 @@ async def run_discussion(room, question: str, rounds: int,
         if not summary:
             room.post("system", "system", "整理结论失败，结论未保存")
             return None
-        path = save_conclusion(room.s.paths.conclusions, room.name, question, summary)
+        path = save_conclusion(room.s.paths.conclusions, room.name, question, summary, room_id=room.id)
         m = room.s.memory.add(summarizer, "project", f"讨论结论：{question} → 见 .studio/conclusions/{path.name}",
                               room.name)
         room.post(summarizer, "memory", json.dumps(

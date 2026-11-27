@@ -2,7 +2,14 @@
 
 前端只通过以下接口与后端交互，替换 UI 时只需遵守本文档。
 后端地址默认 `http://127.0.0.1:8765`，静态前端（`web/`）挂在 `/`。
-出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论不存在为 404，设置值不合法为 422。
+出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论不存在为 404，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
+
+## 本机访问限制
+
+服务只给本机网页用，以下请求一律拒绝：
+- `Host` 不是 `127.0.0.1` / `localhost`（端口不限）：HTTP 400，WebSocket 以 1008 关闭；
+- 带 `Origin` 且不等于 `http://<请求的 Host>`：非 GET 请求 403，WebSocket 以 1008 关闭；
+- POST / PUT / PATCH / DELETE 没有请求头 `X-Studio: 1`：403。前端所有请求都要带上这个头。
 
 ## REST
 
@@ -13,8 +20,9 @@
 | GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的） |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
+| GET | `/api/rooms/{id}/status` | `{discussion, busy:[agent]}`：是否正在结构化讨论（讨论中发送的消息作为插话并入下一轮）、正在回复的 AI |
 | GET | `/api/rooms/{id}/agents` | `[{id,name,model,effort,running,busy}]`（model/effort 为 null 表示默认） |
-| PUT | `/api/rooms/{id}/agents/{agent}` | body `{model, effort}` 切换模型（下一条消息起生效），返回该 AI 的新信息 |
+| PUT | `/api/rooms/{id}/agents/{agent}` | body `{model, effort}`（字符串或 null，null = 用设置里的默认）切换模型（下一条消息起生效），返回该 AI 的新信息 |
 | GET | `/api/rooms/{id}/models/{agent}` | `{models:[{id,name,efforts}], cached, error?}`；会按需启动该 AI（最长等 120 秒），失败时返回上次缓存且 `cached:true` |
 | GET / PUT | `/api/settings` | 读取 / 局部更新设置（只认已知键，返回完整设置） |
 | POST | `/api/stop-all` | 结束全部 AI 进程，返回 `{ok, processes}` |
@@ -22,14 +30,15 @@
 | GET | `/api/memory/trash` | 回收区（30 天后自动清理） |
 | PUT / DELETE | `/api/memory/{agent}/{id}` | 修改（body `{content}`）/ 移入回收区 |
 | POST | `/api/memory/{agent}/{id}/restore` | 从回收区恢复 |
-| GET | `/api/conclusions` | `[{name,title,mtime}]`，新的在前 |
-| GET | `/api/conclusions/{name}` | `{name, content}`（Markdown） |
+| GET | `/api/conclusions` | `[{name,title,mtime,room_id}]`，新的在前；`room_id` 为产生该结论的讨论室（旧文件为 null） |
+| GET | `/api/conclusions/{name}` | `{name, content, room_id}`（`content` 为 Markdown，已去掉首行的 `<!-- studio:room_id=N -->` 元信息） |
 
-设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`）。
+设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
+设置改动对已在运行的 AI 也生效：联网开关、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。
 
 消息对象：`{id, room_id, author, kind, content, created}`
 - `author`：`user` / `claude` / `codex` / `antigravity` / `system`
-- `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`）
+- `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`；`update` 另带 `old`（修改前的内容），用于撤销）
 
 记忆对象：`{id, agent, type, room, created, updated, content}`，`type` 为 `user`/`feedback`/`project`/`reference`，时间为 Unix 秒。
 
@@ -40,3 +49,6 @@
 - `{type:"turn_start", agent}` / `{type:"turn_end", agent}`
 - `{type:"delta", agent, text}`：流式文本片段（回合结束后以 `message` 事件给出完整、去掉记忆标记的内容）
 - `{type:"tool", agent, text}`：AI 正在使用的只读工具
+- `{type:"resync"}`：客户端处理太慢，服务端丢掉了积压的事件。客户端应清掉正在输出的气泡，用 `GET /api/rooms/{id}/messages?after=<已收到的最大消息 id>` 补拉消息（按 id 去重），并重新拉取 AI 状态（`/agents`、`/status`），之后照常接收新事件。
+
+断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。

@@ -104,6 +104,11 @@ class AgentAdapter(ABC):
         self.model, self.effort = model, effort
         self._restart = True
 
+    def set_web(self, web: bool) -> None:
+        """联网开关写在启动参数里：记下来，下一条消息前按会话 ID 重启进程。"""
+        self.web = web
+        self._restart = True
+
     async def list_models(self) -> list[ModelInfo]:
         """已有模型列表就直接返回；否则仅在进程没在跑时启动（不理会待重启标记，免得打断正在进行的回合）。"""
         if self._models:

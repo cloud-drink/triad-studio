@@ -50,6 +50,11 @@ def test_apply_ops(tmp_path):
     assert res[0]["action"] == "add" and res[0]["agent"] == "antigravity"
     _, ops = parse_tags(f'<memory id="{res[0]["id"]}" action="delete"></memory>')
     assert ms.apply("antigravity", ops, "r")[0]["action"] == "delete"
+    _, ops = parse_tags('<memory type="user">B</memory>')
+    mid = ms.apply("antigravity", ops, "r")[0]["id"]
+    _, ops = parse_tags(f'<memory id="{mid}">B2</memory>')
+    up = ms.apply("antigravity", ops, "r")[0]
+    assert up["action"] == "update" and up["content"] == "B2" and up["old"] == "B"
     _, ops = parse_tags('<memory id="nope">x</memory>')
     assert ms.apply("antigravity", ops, "r") == []
 

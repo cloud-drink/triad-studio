@@ -20,10 +20,13 @@ class DiscussionState:
     rounds: int
     notes: list[str] = field(default_factory=list)
     cancelled: bool = False
+    start_id: int = 0  # “/讨论”这条消息的 id；之后的发言靠正文/插话传达，不再进群聊增量
 
 
 def parse_verdict(text: str) -> tuple[str | None, str]:
-    found = list(VERDICT_RE.finditer(text or ""))
+    """只看最后 3 个非空行，避免正文里引用的 [AGREE] 被误判为表态。"""
+    tail = "\n".join([ln for ln in (text or "").splitlines() if ln.strip()][-3:])
+    found = list(VERDICT_RE.finditer(tail))
     if not found:
         return None, ""
     m = found[-1]
@@ -51,8 +54,9 @@ def save_conclusion(folder: Path, room_name: str, question: str, summary: str) -
     return path
 
 
-async def run_discussion(room, question: str, rounds: int) -> Path | None:
-    state = DiscussionState(question, rounds)
+async def run_discussion(room, question: str, rounds: int,
+                         state: DiscussionState | None = None) -> Path | None:
+    state = state or DiscussionState(question, rounds, start_id=room.s.store.last_message_id(room.id))
     room.discussion = state
     latest: dict[str, str] = {}
     verdicts: dict[str, tuple] = {}
@@ -60,8 +64,9 @@ async def run_discussion(room, question: str, rounds: int) -> Path | None:
     try:
         room.post("system", "round", f"结构化讨论开始：{question}（最多 {rounds} 轮）")
         room.post("system", "round", "── 第 1 轮 · 独立提案 ──")
+        upto = room.s.store.last_message_id(room.id)  # 同一轮共用快照，并行回复互不影响
         results = await asyncio.gather(
-            *(room.run_turn(a, prompts.discussion_first(question)) for a in AGENTS))
+            *(room.run_turn(a, prompts.discussion_first(question), upto) for a in AGENTS))
         for a, r in zip(AGENTS, results):
             if r:
                 latest[a] = r
@@ -74,9 +79,10 @@ async def run_discussion(room, question: str, rounds: int) -> Path | None:
                 break
             room.post("system", "round", f"── 第 {n} 轮 · 互评修改 ──")
             notes, state.notes = state.notes, []
+            upto = room.s.store.last_message_id(room.id)
             results = await asyncio.gather(*(
                 room.run_turn(a, prompts.discussion_round(
-                    n, question, {o: latest[o] for o in active if o != a}, notes))
+                    n, question, {o: latest[o] for o in active if o != a}, notes), upto)
                 for a in active))
             for a, r in zip(active, results):
                 if r:
@@ -100,10 +106,23 @@ async def run_discussion(room, question: str, rounds: int) -> Path | None:
         summarizer = room.settings()["summarizer"]
         if summarizer not in AGENTS:  # 设置里写了无效值时兜底
             summarizer = AGENTS[0]
-        room.post("system", "round", f"── 整理结论（{DISPLAY[summarizer]}）──")
-        summary = await room.run_turn(
-            summarizer, prompts.summary_prompt(question, latest, verdicts, sorted(absent)))
+        # 整理失败就换在场的其他 AI 接手
+        candidates = [summarizer] + [a for a in AGENTS if a != summarizer and a in latest and a not in absent]
+        notes, state.notes = state.notes, []  # 最后一轮或只有 1 轮时的插话
+        prompt = prompts.summary_prompt(question, latest, verdicts, sorted(absent), notes)
+        summary = None
+        for i, summarizer in enumerate(candidates):
+            if i:
+                room.post("system", "system", f"改由 {DISPLAY[summarizer]} 整理结论")
+            room.post("system", "round", f"── 整理结论（{DISPLAY[summarizer]}）──")
+            summary = await room.run_turn(summarizer, prompt)
+            if state.cancelled:
+                room.post("system", "system", "讨论已停止，结论未保存")
+                return None
+            if summary:
+                break
         if not summary:
+            room.post("system", "system", "整理结论失败，结论未保存")
             return None
         path = save_conclusion(room.s.paths.conclusions, room.name, question, summary)
         m = room.s.memory.add(summarizer, "project", f"讨论结论：{question} → 见 .studio/conclusions/{path.name}",

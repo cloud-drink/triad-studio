@@ -4,7 +4,11 @@ import asyncio
 
 
 class Hub:
-    """按讨论室分发实时事件给 WebSocket 订阅者。"""
+    """按讨论室分发实时事件给 WebSocket 订阅者。
+
+    订阅者的队列满了（客户端太慢）时，清空它积压的事件并放入一条 {"type": "resync"}：
+    客户端收到后应重新拉取消息列表（GET /api/rooms/{id}/messages）和 AI 状态，之后照常接收新事件。
+    """
 
     def __init__(self) -> None:
         self._subs: dict[int, set[asyncio.Queue]] = {}
@@ -22,4 +26,7 @@ class Hub:
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:
-                pass
+                while not q.empty():  # 积压的事件已无意义，客户端会整体重拉
+                    q.get_nowait()
+                q.put_nowait({"type": "resync"})
+                q.put_nowait(event)

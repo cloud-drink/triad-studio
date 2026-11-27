@@ -66,6 +66,16 @@ class Store:
         )
         return [dict(r) for r in rows]
 
+    def recent_chats(self, room_id: int, after: int, upto: int | None = None,
+                     exclude_author: str | None = None, limit: int = 200) -> tuple[list[dict], int]:
+        """after < id <= upto 的聊天消息（kind='chat'，可排除某作者）：返回 (最新 limit 条按 id 升序, 总条数)。"""
+        where = "room_id=? AND kind='chat' AND id>? AND id<=? AND author!=?"
+        args = (room_id, after, upto if upto is not None else 2**62, exclude_author or "")
+        rows = self.db.execute(
+            f"SELECT * FROM messages WHERE {where} ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+        total = self.db.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", args).fetchone()[0]
+        return [dict(r) for r in reversed(rows)], int(total)
+
     def last_message_id(self, room_id: int) -> int:
         row = self.db.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE room_id=?", (room_id,)

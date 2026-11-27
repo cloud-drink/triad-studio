@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -14,6 +15,22 @@ from .memory import MemoryStore, parse_tags
 from .procman import ProcessManager
 from .router import HopCounter, ai_mentions, plan_recipients
 from .store import Store
+
+DELTA_CHAR_BUDGET = 12000  # 一次增量里聊天消息的字数上限，超出时省略最早的
+DELTA_MAX_ROWS = 300
+
+
+class _Stopped(Exception):
+    """回合还没发出输入就被停止。"""
+
+
+FENCE_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.S | re.M)
+
+
+def mentionable(text: str) -> str:
+    """去掉代码块和「>」引用行：里面的 @ 不算点名。"""
+    text = FENCE_RE.sub("", text)
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith(">"))
 
 
 class Studio:
@@ -29,6 +46,7 @@ class Studio:
         self.hub = Hub()
         self.rooms: dict[int, RoomRuntime] = {}
         self.tasks: set[asyncio.Task] = set()
+        self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
 
     def room(self, room_id: int) -> RoomRuntime:
         if room_id not in self.rooms:
@@ -45,6 +63,7 @@ class Studio:
 
     async def stop_all(self) -> None:
         """“全部停止”：中断所有回合，并经各适配器自己的 close 结束进程（下次发消息按会话 ID 重启）。"""
+        self.stop_gen += 1
         rooms = list(self.rooms.values())
         for r in rooms:
             await r.stop()
@@ -52,8 +71,10 @@ class Studio:
         await self.procman.shutdown_all()  # 兜底：不归任何适配器管的残留
 
     async def shutdown(self) -> None:
-        for t in list(self.tasks):
+        tasks = list(self.tasks)
+        for t in tasks:
             t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         for r in self.rooms.values():
             await r.close()
         await self.procman.shutdown_all()
@@ -89,6 +110,7 @@ class RoomRuntime:
         self.active: set[str] = set()
         self.lock = asyncio.Lock()
         self.cancelled = False
+        self.stop_gen = 0  # 每次“停止”+1；排队等锁的消息发现它变了就不再触发回复
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
 
@@ -134,23 +156,55 @@ class RoomRuntime:
         return out
 
     # 一次 AI 回复
-    def build_input(self, agent: str, body: str | None, first: bool = False) -> str:
-        """first=True：当作新会话的第一轮（如原会话无法恢复），重新带上开场说明。"""
+    def _gen(self) -> tuple[int, int]:
+        return self.stop_gen, self.s.stop_gen
+
+    def chat_delta(self, agent: str, after: int, upto: int | None = None) -> list[str]:
+        """agent 没看过的聊天消息（after < id <= upto），按字数预算保留最新的。"""
+        rows, total = self.s.store.recent_chats(self.id, after, upto, exclude_author=agent,
+                                                limit=DELTA_MAX_ROWS)
+        lines: list[str] = []
+        used = 0
+        for m in reversed(rows):
+            label = "你" if m["author"] == "user" else DISPLAY.get(m["author"], m["author"])
+            line = prompts.chat_line(label, m["content"])
+            if lines and used + len(line) > DELTA_CHAR_BUDGET:
+                break
+            if len(line) > DELTA_CHAR_BUDGET:  # 单条就超预算：截断
+                line = line[:DELTA_CHAR_BUDGET] + "…（已截断）"
+            lines.append(line)
+            used += len(line)
+        lines.reverse()
+        if total > len(lines):
+            lines.insert(0, f"（更早的 {total - len(lines)} 条消息已省略）")
+        return lines
+
+    def memory_index(self) -> str:
+        return prompts.memory_index([m for a in AGENTS for m in self.s.memory.list(a)])
+
+    def build_input(self, agent: str, body: str | None, first: bool = False,
+                    upto: int | None = None) -> str:
+        """first=True：当作新会话的第一轮（如原会话无法恢复），重新带上开场说明。
+        upto：增量只取到这条消息为止（讨论里同一轮的 AI 共用一个快照）。"""
         st = self.s.store.agent_state(self.id, agent)
         parts = []
         if first or not st["session_id"]:
-            parts.append(prompts.preamble(agent, self.name, self.s.memory.index_text(),
+            parts.append(prompts.preamble(agent, self.name, self.memory_index(),
                                           self.settings()["web_search"]))
         else:
             fresh = [m for m in self.s.memory.changes_since(st["mem_seen"]) if m.get("agent") != agent]
             if fresh:
                 parts.append(prompts.new_memories(fresh))
         if body is None:
-            lines = [f"[{'你' if m['author'] == 'user' else DISPLAY.get(m['author'], m['author'])}] {m['content']}"
-                     for m in self.s.store.messages(self.id, after=st["last_seen"])
-                     if m["kind"] == "chat" and m["author"] != agent]
-            parts.append(prompts.wrap_delta(agent, lines))
+            parts.append(prompts.wrap_delta(agent, self.chat_delta(agent, st["last_seen"], upto)))
         else:
+            # 讨论回合：先补上讨论开始前它没看过的群聊；讨论中的发言已经写在正文/插话里
+            d, cap = self.discussion, upto
+            if d is not None and d.start_id:
+                cap = d.start_id if upto is None else min(upto, d.start_id)
+            pending = self.chat_delta(agent, st["last_seen"], cap)
+            if pending:
+                parts.append(prompts.pending_chats(pending))
             parts.append(body)
         return "\n\n".join(parts)
 
@@ -163,8 +217,9 @@ class RoomRuntime:
                   f"{DISPLAY[agent]} 的上一段会话无法恢复，已开启新会话（之前的上下文已丢失）")
         return True
 
-    async def run_turn(self, agent: str, body: str | None = None) -> str | None:
-        """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。"""
+    async def run_turn(self, agent: str, body: str | None = None, upto: int | None = None) -> str | None:
+        """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。
+        upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。"""
         adapter = self.adapter(agent)
         started_at = time.time()
         timeout = self.settings()["turn_timeout_sec"]
@@ -172,7 +227,8 @@ class RoomRuntime:
         self.publish(type="turn_start", agent=agent)
         chunks: list[str] = []
         error = None
-        upto = None  # 输入真正发出后才记下；没发出去就不推进 last_seen
+        sent_upto = None  # 输入真正发出后才记下；没发出去就不推进 last_seen
+        finished = False  # 收到 done 事件
         gen = None
         try:
             # 先启动再组织输入：启动时若原会话恢复失败（context_reset），这一轮就要带开场说明
@@ -181,8 +237,11 @@ class RoomRuntime:
             except asyncio.TimeoutError:
                 raise RuntimeError(f"启动超过 {timeout} 秒没有完成") from None
             first = self._take_context_reset(agent, adapter)
-            text = self.build_input(agent, body, first=first)
-            upto = self.s.store.last_message_id(self.id)
+            snap = upto if upto is not None else self.s.store.last_message_id(self.id)
+            text = self.build_input(agent, body, first=first, upto=snap)
+            if self.cancelled:  # 启动期间被停止：不发送，也不推进 last_seen
+                raise _Stopped
+            sent_upto = snap
             gen = adapter.send(text).__aiter__()
             while True:
                 try:
@@ -203,9 +262,12 @@ class RoomRuntime:
                     error = ev.text
                     break
                 elif ev.kind == "done":
+                    finished = True
                     if not chunks and ev.text:
                         chunks.append(ev.text)
                     break
+        except _Stopped:
+            pass
         except Exception as e:  # 进程崩溃、断线等
             error = str(e) or type(e).__name__
             await adapter.close()
@@ -217,12 +279,12 @@ class RoomRuntime:
                     pass
             self.active.discard(agent)
             self.last_used[agent] = time.time()
-        if upto is not None:
+        if sent_upto is not None:
             # 回合中途换了新会话：新会话没见过开场说明，存 None 让下一轮重新带上
             reset_mid = self._take_context_reset(agent, adapter)
+            seen = {"last_seen": sent_upto, "mem_seen": started_at} if finished or chunks else {}
             self.s.store.update_agent_state(
-                self.id, agent, session_id=None if reset_mid else adapter.session_id,
-                last_seen=upto, mem_seen=started_at)
+                self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
         clean, ops = parse_tags("".join(chunks))
         if clean:
             self.post(agent, "chat", clean)
@@ -238,47 +300,63 @@ class RoomRuntime:
         text = text.strip()
         if not text:
             return
+        gen = self._gen()
         if self.discussion is not None:
             self.post("user", "chat", text)
             self.discussion.notes.append(text)
             return
         if text.startswith("/讨论"):
-            from .discussion import parse_command, run_discussion
+            from .discussion import DiscussionState, parse_command, run_discussion
             question, rounds = parse_command(text, self.settings()["discussion_rounds"])
-            self.post("user", "chat", text)
+            msg = self.post("user", "chat", text)
             if not question:
                 self.post("system", "system", "用法：/讨论 你的问题 [轮数=3]")
                 return
-            async with self.lock:
-                self.cancelled = False
-                await run_discussion(self, question, rounds)
+            # 等锁期间就算“讨论中”：这时发来的消息作为插话
+            self.discussion = state = DiscussionState(question, rounds, start_id=msg["id"])
+            try:
+                async with self.lock:
+                    if self._gen() != gen:  # 排队时被停止
+                        return
+                    self.cancelled = False
+                    await run_discussion(self, question, rounds, state)
+            finally:
+                if self.discussion is state:
+                    self.discussion = None
             return
         self.post("user", "chat", text)
         async with self.lock:
+            if self._gen() != gen:  # 排队时被停止：消息已保存，下次增量会带上
+                return
             self.cancelled = False
             self.hops.reset()
             cfg = self.settings()
             queue, randomized = plan_recipients(text, cfg["random_mode"])
             if randomized:
                 self.post("system", "system", "随机选中：" + " → ".join(DISPLAY[a] for a in queue))
+            user_picked = list(queue)
+            paused = False
             while queue and not self.cancelled:
                 agent = queue.pop(0)
                 reply = await self.run_turn(agent)
-                if not reply or self.cancelled:
+                if not reply or self.cancelled or paused:
                     continue
-                for nxt in ai_mentions(agent, reply):
+                for nxt in ai_mentions(agent, mentionable(reply)):
                     if nxt in queue:
                         continue
                     if not self.hops.step(cfg["max_ai_hops"]):
                         self.post("system", "system",
                                   f"AI 之间已连续 @ {cfg['max_ai_hops']} 次，先暂停，等你发话")
-                        queue.clear()
+                        # 只撤掉 AI 点名加进来的，用户自己 @ 的照常回复
+                        queue[:] = [a for a in queue if a in user_picked]
+                        paused = True
                         break
                     queue.append(nxt)
 
     # 控制
     async def stop(self) -> None:
         self.cancelled = True
+        self.stop_gen += 1
         if self.discussion is not None:
             self.discussion.cancelled = True
         for a in list(self.active):

@@ -26,3 +26,4 @@ button { border:1px solid var(--line); background:var(--panel); color:var(--text
 .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:8px; white-space:pre-wrap; }
 .row { display:flex; gap:8px; align-items:center; margin:6px 0; } .row label { width:160px; }
 pre { white-space:pre-wrap; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+.error { color:#c0392b; font-size:12px; }

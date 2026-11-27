@@ -59,6 +59,7 @@
 - [ ] 第一期端到端验收（真实 AI）：按计划 Task 16（设计 `docs/superpowers/specs/2026-11-26-discussion-room-design.md`，计划 `docs/superpowers/plans/2026-11-26-discussion-room.md`）
 - [ ] 第二期协作写代码 / 第三期桌面打包 / 第四期增强功能
 - [ ] 第一版功能稳定后，由 GPT 重做 UI 设计
+- [ ] 输入框 @ 候选弹窗（随 GPT 重做 UI 一起做）
 
 ## 进度记录
 

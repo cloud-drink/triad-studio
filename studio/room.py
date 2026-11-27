@@ -40,6 +40,7 @@ class Studio:
         self.paths = Paths(Path(workspace))
         self.paths.ensure()
         self.store = Store(self.paths.db)
+        self.store.finish_stale_streaming()  # 上次退出时还在回复的行（崩溃、被强杀）
         self.memory = MemoryStore(self.paths.memory)
         self.procman = ProcessManager(self.paths.pids, self.paths.logs)
         self.factory = adapter_factory
@@ -121,10 +122,28 @@ class RoomRuntime:
     def publish(self, **event) -> None:
         self.s.hub.publish(self.id, event)
 
-    def post(self, author: str, kind: str, content: str) -> dict:
-        msg = self.s.store.add_message(self.id, author, kind, content)
+    def post(self, author: str, kind: str, content: str, status: str = "done",
+             meta: dict | None = None) -> dict:
+        msg = self.s.store.add_message(self.id, author, kind, content, status=status, meta=meta)
         self.publish(type="message", message=msg)
         return msg
+
+    def _finish_slot(self, slot_id: int, agent: str, clean: str, error: str | None,
+                     stopped: bool, memory: list[dict] | None = None) -> None:
+        """收尾预留行：有文本→正文（出错记 meta.error）；无文本→原位改为系统提示。"""
+        meta: dict = {}
+        if memory:
+            meta["memory"] = memory
+        if clean:
+            if error:
+                meta["error"] = error
+            fields = {"content": clean}
+        elif error or stopped:
+            fields = {"kind": "system", "content": f"{DISPLAY[agent]}：{error or '已停止'}"}
+        else:
+            fields = {"kind": "system", "content": f"{DISPLAY[agent]} 没有回复"}
+        msg = self.s.store.update_message(slot_id, status="done", meta=meta, **fields)
+        self.publish(type="message_update", message=msg)
 
     def desired(self, agent: str) -> tuple[str | None, str | None, bool]:
         """该 AI 应使用的 (模型, 强度, 联网)：讨论室自己的选择优先，其次是设置里的默认。"""
@@ -233,19 +252,23 @@ class RoomRuntime:
 
     async def run_turn(self, agent: str, body: str | None = None, upto: int | None = None) -> str | None:
         """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。
-        upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。"""
-        adapter = self.adapter(agent)
-        self._sync_settings(agent, adapter)
-        started_at = time.time()
-        timeout = self.settings()["turn_timeout_sec"]
+        upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。
+        第一次 await 之前就预留消息行，所以并行回合里各行顺序 = 调用顺序，与谁先完成无关。"""
+        slot = self.post(agent, "chat", "", status="streaming")["id"]
         self.active.add(agent)
-        self.publish(type="turn_start", agent=agent)
+        self.publish(type="turn_start", agent=agent, message_id=slot)
         chunks: list[str] = []
         error = None
+        stopped = False
         sent_upto = None  # 输入真正发出后才记下；没发出去就不推进 last_seen
         finished = False  # 收到 done 事件
         gen = None
+        adapter = None
+        started_at = time.time()
         try:
+            adapter = self.adapter(agent)
+            self._sync_settings(agent, adapter)
+            timeout = self.settings()["turn_timeout_sec"]
             # 先启动再组织输入：启动时若原会话恢复失败（context_reset），这一轮就要带开场说明
             try:
                 await asyncio.wait_for(adapter.ensure_started(), timeout)
@@ -253,6 +276,10 @@ class RoomRuntime:
                 raise RuntimeError(f"启动超过 {timeout} 秒没有完成") from None
             first = self._take_context_reset(agent, adapter)
             snap = upto if upto is not None else self.s.store.last_message_id(self.id)
+            # 别的 AI 还在回复的行不能被跳过：只看到它之前，等它完成后下一轮再送达
+            fs = self.s.store.first_streaming_id(self.id, exclude=slot)
+            if fs is not None:
+                snap = min(snap, fs - 1)
             text = self.build_input(agent, body, first=first, upto=snap)
             if self.cancelled:  # 启动期间被停止：不发送，也不推进 last_seen
                 raise _Stopped
@@ -270,9 +297,9 @@ class RoomRuntime:
                     break
                 if ev.kind == "delta":
                     chunks.append(ev.text)
-                    self.publish(type="delta", agent=agent, text=ev.text)
+                    self.publish(type="delta", agent=agent, text=ev.text, message_id=slot)
                 elif ev.kind == "tool":
-                    self.publish(type="tool", agent=agent, text=ev.text)
+                    self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)
                 elif ev.kind == "error":
                     error = ev.text
                     break
@@ -282,10 +309,16 @@ class RoomRuntime:
                         chunks.append(ev.text)
                     break
         except _Stopped:
-            pass
+            stopped = True
+        except asyncio.CancelledError:  # 工作室关闭/切换：预留行也要收尾，不能停在 streaming
+            self.active.discard(agent)
+            self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True)
+            self.publish(type="turn_end", agent=agent)
+            raise
         except Exception as e:  # 进程崩溃、断线等
             error = str(e) or type(e).__name__
-            await adapter.close()
+            if adapter is not None:
+                await adapter.close()
         finally:
             if gen is not None:  # 提前 break 时立即收尾生成器（让适配器的 finally 跑完）
                 try:
@@ -301,12 +334,8 @@ class RoomRuntime:
             self.s.store.update_agent_state(
                 self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
         clean, ops = parse_tags("".join(chunks))
-        if clean:
-            self.post(agent, "chat", clean)
-        for r in self.s.memory.apply(agent, ops, self.name):
-            self.post(agent, "memory", json.dumps(r, ensure_ascii=False))
-        if error:
-            self.post("system", "system", f"{DISPLAY[agent]}：{error}")
+        memory = self.s.memory.apply(agent, ops, self.name)
+        self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory)
         self.publish(type="turn_end", agent=agent)
         return clean or None
 

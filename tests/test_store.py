@@ -30,3 +30,65 @@ def test_settings_merge_defaults(tmp_path):
     got = s.get_settings()
     assert got["discussion_rounds"] == 5 and "unknown_key" not in got
     assert Store(tmp_path / "db.sqlite").get_settings()["discussion_rounds"] == 5
+
+
+def test_add_and_update_message_status_meta(tmp_path):
+    s = Store(tmp_path / "db.sqlite")
+    r = s.create_room("x")
+    m = s.add_message(r["id"], "user", "chat", "你好")
+    assert m["status"] == "done" and m["meta"] == {}
+    slot = s.add_message(r["id"], "codex", "chat", "", status="streaming")
+    assert slot["status"] == "streaming"
+    assert s.first_streaming_id(r["id"]) == slot["id"]
+    assert [x["id"] for x in s.recent_chats(r["id"], 0)[0]] == [m["id"]]  # 不含 streaming 行
+    got = s.update_message(slot["id"], content="答", status="done", meta={"error": "e"})
+    assert got["content"] == "答" and got["status"] == "done" and got["meta"] == {"error": "e"}
+    assert got["kind"] == "chat" and got["author"] == "codex"
+    assert s.update_message(slot["id"], kind="system")["content"] == "答"  # 没给的字段不变
+    assert s.first_streaming_id(r["id"]) is None
+    stored = s.messages(r["id"])[-1]
+    assert stored["meta"] == {"error": "e"} and stored["kind"] == "system"
+
+
+def test_first_streaming_id_can_exclude_own_row(tmp_path):
+    s = Store(tmp_path / "db.sqlite")
+    r = s.create_room("x")
+    a = s.add_message(r["id"], "claude", "chat", "", status="streaming")
+    b = s.add_message(r["id"], "codex", "chat", "", status="streaming")
+    assert s.first_streaming_id(r["id"]) == a["id"]
+    assert s.first_streaming_id(r["id"], exclude=a["id"]) == b["id"]
+
+
+def test_migrates_old_db_without_status(tmp_path):
+    import sqlite3
+    path = tmp_path / "db.sqlite"
+    db = sqlite3.connect(str(path))
+    db.executescript("""
+    CREATE TABLE rooms(id INTEGER PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL);
+    CREATE TABLE messages(
+      id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL, author TEXT NOT NULL,
+      kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL);
+    INSERT INTO rooms(name, created) VALUES('旧', 0);
+    INSERT INTO messages(room_id, author, kind, content, created) VALUES(1, 'user', 'chat', '旧消息', 0);
+    """)
+    db.commit()
+    db.close()
+    s = Store(path)
+    m = s.messages(1)[0]
+    assert m["content"] == "旧消息" and m["status"] == "done" and m["meta"] == {}
+    assert s.recent_chats(1, 0)[1] == 1
+    Store(path)  # 再次打开不重复迁移
+
+
+def test_finish_stale_streaming(tmp_path):
+    s = Store(tmp_path / "db.sqlite")
+    r = s.create_room("x")
+    a = s.add_message(r["id"], "claude", "chat", "", status="streaming")
+    b = s.add_message(r["id"], "codex", "chat", "半截", status="streaming")
+    s.add_message(r["id"], "user", "chat", "完成的")
+    assert s.finish_stale_streaming() == 2
+    rows = {m["id"]: m for m in s.messages(r["id"])}
+    assert rows[a["id"]]["kind"] == "system" and rows[a["id"]]["content"] == "（回复中断）"
+    assert rows[b["id"]]["kind"] == "chat" and rows[b["id"]]["content"] == "半截"
+    assert all(m["status"] == "done" for m in rows.values())
+    assert s.finish_stale_streaming() == 0

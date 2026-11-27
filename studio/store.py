@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS rooms(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL, author TEXT NOT NULL,
-  kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL);
+  kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'done', meta TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
 CREATE TABLE IF NOT EXISTS agent_state(
   room_id INTEGER NOT NULL, agent TEXT NOT NULL, session_id TEXT,
@@ -22,6 +23,14 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen")
+MESSAGE_COLUMNS = {"status": "TEXT NOT NULL DEFAULT 'done'", "meta": "TEXT NOT NULL DEFAULT '{}'"}
+INTERRUPTED = "（回复中断）"
+
+
+def _msg(row) -> dict:
+    m = dict(row)
+    m["meta"] = json.loads(m.get("meta") or "{}")
+    return m
 
 
 class Store:
@@ -31,7 +40,15 @@ class Store:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.db.commit()
+
+    def _migrate(self) -> None:
+        """旧库的 messages 表没有 status/meta 列：补上（旧数据视为 done）。"""
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)")}
+        for col, decl in MESSAGE_COLUMNS.items():
+            if col not in have:
+                self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
 
     # 讨论室
     def create_room(self, name: str) -> dict:
@@ -49,32 +66,70 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
 
     # 消息
-    def add_message(self, room_id: int, author: str, kind: str, content: str) -> dict:
+    def add_message(self, room_id: int, author: str, kind: str, content: str,
+                    status: str = "done", meta: dict | None = None) -> dict:
         now = time.time()
+        meta = meta or {}
         cur = self.db.execute(
-            "INSERT INTO messages(room_id, author, kind, content, created) VALUES(?,?,?,?,?)",
-            (room_id, author, kind, content, now),
+            "INSERT INTO messages(room_id, author, kind, content, created, status, meta)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (room_id, author, kind, content, now, status, json.dumps(meta, ensure_ascii=False)),
         )
         self.db.commit()
-        return {"id": cur.lastrowid, "room_id": room_id, "author": author,
-                "kind": kind, "content": content, "created": now}
+        return {"id": cur.lastrowid, "room_id": room_id, "author": author, "kind": kind,
+                "content": content, "created": now, "status": status, "meta": meta}
+
+    def get_message(self, message_id: int) -> dict | None:
+        row = self.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+        return _msg(row) if row else None
+
+    def update_message(self, message_id: int, *, content: str | None = None, kind: str | None = None,
+                       status: str | None = None, meta: dict | None = None) -> dict:
+        """原位更新（只改给出的字段），返回更新后的消息。"""
+        fields = {"content": content, "kind": kind, "status": status,
+                  "meta": None if meta is None else json.dumps(meta, ensure_ascii=False)}
+        sets = {k: v for k, v in fields.items() if v is not None}
+        if sets:
+            self.db.execute(
+                f"UPDATE messages SET {', '.join(f'{k}=?' for k in sets)} WHERE id=?",
+                (*sets.values(), message_id))
+            self.db.commit()
+        return self.get_message(message_id)
+
+    def first_streaming_id(self, room_id: int, exclude: int | None = None) -> int | None:
+        """该讨论室最早一条还在回复中的消息 id（可排除自己的预留行）。"""
+        row = self.db.execute(
+            "SELECT MIN(id) FROM messages WHERE room_id=? AND status='streaming' AND id!=?",
+            (room_id, exclude if exclude is not None else -1)).fetchone()
+        return row[0]
+
+    def finish_stale_streaming(self) -> int:
+        """启动时收尾上次遗留的 streaming 行：有内容→done；无内容→改为“回复中断”提示。"""
+        cur = self.db.execute(
+            "UPDATE messages SET kind='system', content=?, status='done'"
+            " WHERE status='streaming' AND content=''", (INTERRUPTED,))
+        n = cur.rowcount
+        n += self.db.execute("UPDATE messages SET status='done' WHERE status='streaming'").rowcount
+        self.db.commit()
+        return n
 
     def messages(self, room_id: int, after: int = 0, limit: int = 1000) -> list[dict]:
         rows = self.db.execute(
             "SELECT * FROM messages WHERE room_id=? AND id>? ORDER BY id LIMIT ?",
             (room_id, after, limit),
         )
-        return [dict(r) for r in rows]
+        return [_msg(r) for r in rows]
 
     def recent_chats(self, room_id: int, after: int, upto: int | None = None,
                      exclude_author: str | None = None, limit: int = 200) -> tuple[list[dict], int]:
-        """after < id <= upto 的聊天消息（kind='chat'，可排除某作者）：返回 (最新 limit 条按 id 升序, 总条数)。"""
-        where = "room_id=? AND kind='chat' AND id>? AND id<=? AND author!=?"
+        """after < id <= upto 的已完成聊天消息（kind='chat'、status='done'，可排除某作者）：
+        返回 (最新 limit 条按 id 升序, 总条数)。"""
+        where = "room_id=? AND kind='chat' AND status='done' AND id>? AND id<=? AND author!=?"
         args = (room_id, after, upto if upto is not None else 2**62, exclude_author or "")
         rows = self.db.execute(
             f"SELECT * FROM messages WHERE {where} ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
         total = self.db.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", args).fetchone()[0]
-        return [dict(r) for r in reversed(rows)], int(total)
+        return [_msg(r) for r in reversed(rows)], int(total)
 
     def last_message_id(self, room_id: int) -> int:
         row = self.db.execute(

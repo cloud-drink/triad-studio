@@ -65,7 +65,8 @@ async def test_memory_tag_is_stripped_and_saved(make_studio):
     await room.handle_user("@codex 记一下")
     assert chats(st, room.id)[-1] == ("codex", "好的")
     assert st.memory.list("codex")[0]["content"] == "用户喜欢简洁"
-    mem = [json.loads(m["content"]) for m in st.store.messages(room.id) if m["kind"] == "memory"]
+    row = [m for m in st.store.messages(room.id) if m["author"] == "codex"][-1]
+    mem = row["meta"]["memory"]
     assert mem[0]["action"] == "add" and mem[0]["agent"] == "codex"
 
 
@@ -346,3 +347,169 @@ def test_hub_overflow_sends_resync():
         items.append(q.get_nowait())
     assert {"type": "resync"} in items
     assert items[-1] == {"type": "delta", "n": q.maxsize + 2}
+
+
+# ── 预留消息行 ──
+
+def collect(st, room_id):
+    events = []
+    orig = st.hub.publish
+
+    def spy(rid, ev):
+        if rid == room_id:
+            events.append(ev)
+        orig(rid, ev)
+    st.hub.publish = spy
+    return events
+
+
+def rows_of(st, room_id, author):
+    return [m for m in st.store.messages(room_id) if m["author"] == author]
+
+
+async def test_reply_updates_reserved_row_in_place(make_studio):
+    st = make_studio(lambda a, t: "codex 收到")
+    room = st.room(st.store.create_room("r")["id"])
+    events = collect(st, room.id)
+    await room.handle_user("@codex hi")
+    rows = rows_of(st, room.id, "codex")
+    assert len(rows) == 1 and rows[0]["status"] == "done" and rows[0]["content"] == "codex 收到"
+    start = next(e for e in events if e["type"] == "turn_start")
+    assert start["message_id"] == rows[0]["id"]
+    reserved = next(e for e in events if e["type"] == "message" and e["message"]["author"] == "codex")
+    assert reserved["message"]["status"] == "streaming" and reserved["message"]["content"] == ""
+    assert all(e["message_id"] == rows[0]["id"] for e in events if e["type"] == "delta")
+    upd = [e for e in events if e["type"] == "message_update"]
+    assert len(upd) == 1 and upd[0]["message"]["id"] == rows[0]["id"]
+    assert upd[0]["message"]["status"] == "done" and upd[0]["message"]["content"] == "codex 收到"
+    types = [e["type"] for e in events]
+    assert types.index("message_update") < types.index("turn_end")
+
+
+async def test_parallel_slots_keep_agent_order(make_studio):
+    st = make_studio(lambda a, t: "## 结论" if "整理结论" in t else f"{a} 方案")
+    room = st.room(st.store.create_room("r")["id"])
+    holds = {a: asyncio.Event() for a in ("claude", "codex", "antigravity")}
+    for a, h in holds.items():
+        room.adapter(a).hold = h
+    task = asyncio.create_task(room.handle_user("/讨论 话题 轮数=1"))
+    await _settle()
+    for a in ("antigravity", "codex", "claude"):  # 先完成的反而是 Antigravity
+        holds[a].set()
+        await _settle()
+    await task
+    first = [m for m in st.store.messages(room.id)
+             if m["kind"] == "chat" and m["content"].endswith("方案")]
+    assert [m["author"] for m in sorted(first, key=lambda m: m["id"])] == ["claude", "codex", "antigravity"]
+
+
+async def test_error_without_text_becomes_system_in_place(make_studio):
+    st = make_studio(lambda a, t: RuntimeError("额度已用完"))
+    room = st.room(st.store.create_room("r")["id"])
+    events = collect(st, room.id)
+    await room.handle_user("@claude hi")
+    rows = rows_of(st, room.id, "claude")
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "system" and rows[0]["content"] == "Claude：额度已用完"
+    assert rows[0]["status"] == "done"
+    start = next(e for e in events if e["type"] == "turn_start")
+    assert start["message_id"] == rows[0]["id"]
+
+
+async def test_error_with_text_sets_meta_error(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    room = st.room(st.store.create_room("r")["id"])
+    ad = room.adapter("codex")
+
+    async def broken_send(text):
+        yield type("E", (), {"kind": "delta", "text": "说了一半"})()
+        yield type("E", (), {"kind": "error", "text": "断线"})()
+    ad.send = broken_send
+    await room.handle_user("@codex hi")
+    rows = rows_of(st, room.id, "codex")
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "chat" and rows[0]["content"] == "说了一半"
+    assert rows[0]["meta"]["error"] == "断线" and rows[0]["status"] == "done"
+
+
+async def test_no_text_no_error_says_no_reply(make_studio):
+    st = make_studio(lambda a, t: "")
+    room = st.room(st.store.create_room("r")["id"])
+    await room.handle_user("@codex hi")
+    rows = rows_of(st, room.id, "codex")
+    assert len(rows) == 1 and rows[0]["kind"] == "system" and rows[0]["content"] == "Codex 没有回复"
+
+
+async def test_memory_ops_go_to_meta(make_studio):
+    st = make_studio(lambda a, t: '好的<memory type="user">X</memory>')
+    room = st.room(st.store.create_room("r")["id"])
+    await room.handle_user("@codex 记一下")
+    rows = rows_of(st, room.id, "codex")
+    assert len(rows) == 1 and rows[0]["content"] == "好的"
+    assert rows[0]["meta"]["memory"][0]["action"] == "add"
+    assert not [m for m in st.store.messages(room.id) if m["kind"] == "memory"]
+
+
+async def test_streaming_row_not_skipped_by_other_agent(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: f"{a} 的回复", reg)
+    room = st.room(st.store.create_room("r")["id"])
+    hold = asyncio.Event()
+    room.adapter("claude").hold = hold
+    st.store.add_message(room.id, "user", "chat", "大家看看")
+    ta = asyncio.create_task(room.run_turn("claude"))
+    await _settle()
+    assert st.store.first_streaming_id(room.id) is not None
+    st.store.add_message(room.id, "user", "chat", "再补一句")
+    await room.run_turn("codex")   # A 还在回复时 B 跑一轮
+    hold.set()
+    await ta
+    await room.run_turn("codex")
+    assert "[Claude] claude 的回复" in reg["codex"][0].inputs[1]
+    # 预留行之后的消息也不丢：B 的进度停在 A 的预留行之前，下一轮一起送达
+    assert "再补一句" not in reg["codex"][0].inputs[0] and "再补一句" in reg["codex"][0].inputs[1]
+
+
+async def test_stop_finishes_reserved_row(make_studio):
+    hold = asyncio.Event()
+    st = make_studio(lambda a, t: "好", hold=hold)
+    room = st.room(st.store.create_room("r")["id"])
+    t = asyncio.create_task(room.handle_user("@claude hi"))
+    await _settle()
+    await room.stop()
+    await t
+    rows = rows_of(st, room.id, "claude")
+    assert len(rows) == 1 and rows[0]["status"] == "done"
+    assert rows[0]["kind"] == "system" and "Claude" in rows[0]["content"]
+
+
+async def test_stop_during_startup_finishes_reserved_row(make_studio):
+    gate = asyncio.Event()
+    st = make_studio(lambda a, t: "好", hold_start=gate)
+    room = st.room(st.store.create_room("r")["id"])
+    t = asyncio.create_task(room.handle_user("@claude hi"))
+    await _settle()
+    await room.stop()
+    gate.set()
+    await t
+    assert [m["status"] for m in rows_of(st, room.id, "claude")] == ["done"]
+
+
+async def test_shutdown_finishes_reserved_row(make_studio):
+    hold = asyncio.Event()
+    st = make_studio(lambda a, t: "好", hold=hold)
+    room = st.room(st.store.create_room("r")["id"])
+    st.spawn(room.handle_user("@claude hi"))
+    await _settle()
+    await st.shutdown()
+    assert [m["status"] for m in rows_of(st, room.id, "claude")] == ["done"]
+
+
+async def test_studio_start_finishes_stale_streaming(make_studio):
+    st = make_studio(lambda a, t: "好")
+    rid = st.store.create_room("r")["id"]
+    st.store.add_message(rid, "claude", "chat", "", status="streaming")
+    st2 = make_studio(lambda a, t: "好")
+    m = st2.store.messages(rid)[0]
+    assert m["status"] == "done" and m["kind"] == "system"

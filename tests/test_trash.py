@@ -378,6 +378,7 @@ def test_purge_removes_folder_and_deletes_codex(env):
     st = make(ws, home, archiver=arch)
     rid = setup_room(st)
     tid = trash_id(delete(st, rid))
+    archive_rollout(home)
     out = asyncio.run(st.purge_room_trash(tid))
     assert out["purged"] is True and out["codex"]["status"] == "deleted"
     assert arch.calls[-1] == ("delete", CODEX_SID)
@@ -391,6 +392,7 @@ def test_purge_codex_failure_still_removes_files(env):
     st = make(ws, home, archiver=arch)
     rid = setup_room(st)
     tid = trash_id(delete(st, rid))
+    archive_rollout(home)
     arch.fail = "codex 出错"
     out = asyncio.run(st.purge_room_trash(tid))
     assert out["purged"] is True and out["codex"] == {"status": "error", "detail": "codex 出错"}
@@ -566,3 +568,306 @@ def test_memory_restore_does_not_overwrite_and_reassigns(tmp_path):
     (tmp_path / "m" / "claude" / f"{m['id']}.md").write_text("---\n{\"id\": \"x\"}\n---\n新的\n")
     assert ms.restore("claude", m["id"]) is False
     assert (ms.trash / f"claude__{m['id']}.md").exists()
+
+
+# 审查修正：恢复路径严格校验
+def archive_rollout(home):
+    """模拟 Codex 真的归档了：rollout 从 sessions/ 挪到 archived_sessions/（假的 Archiver 不挪文件）。"""
+    src = next((home / ".codex" / "sessions").rglob(f"rollout-*-{CODEX_SID}.jsonl"))
+    dest = home / ".codex" / "archived_sessions" / src.name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dest)
+
+
+@pytest.mark.parametrize("case", ["item", "manifest", "messages", "agent_dir", "other_project",
+                                  "other_agent", "name", "agy_dir", "nested"])
+def test_restore_refuses_entries_breaking_mirror_invariant(env, case):
+    home, ws = env
+    proj, agy = seed_records(home, ws)
+    st = make(ws, home)
+    rid = setup_room(st)
+    d = Path(delete(st, rid)["trash"])
+    m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    i = next(k for k, e in enumerate(m["moved"]) if e["from"].endswith(f"{CLAUDE_SID}.jsonl"))
+    orig = m["moved"][i]
+    e = dict(orig)
+    croot = records.claude_projects_root()
+    if case == "item":
+        e["to"] = str(d)
+    elif case == "manifest":
+        e["to"] = str(d / "manifest.json")
+    elif case == "messages":
+        e["to"] = str(d / "messages.json")
+    elif case == "agent_dir":
+        e["to"] = str(d / "claude")
+    elif case == "other_project":  # to 不变，from 换到别的项目目录：不是 move_into 产生的镜像
+        e["from"] = str(croot / "-别的项目" / f"{CLAUDE_SID}.jsonl")
+    elif case == "other_agent":  # Claude 的条目指向 antigravity 子目录里的文件
+        e["to"] = next(x["to"] for x in m["moved"] if x["agent"] == "antigravity")
+    elif case == "name":  # 镜像关系成立，但文件名不是该 AI 的会话 ID
+        bait = d / "claude" / proj.name / "victim.jsonl"
+        bait.write_text("诱饵")
+        e["to"], e["from"] = str(bait), str(proj / "victim.jsonl")
+    elif case == "agy_dir":
+        bait = d / "antigravity" / "evil" / f"{AGY_SID}.db"
+        bait.parent.mkdir(parents=True)
+        bait.write_text("诱饵")
+        e = {"agent": "antigravity", "to": str(bait), "from": str(agy / "evil" / f"{AGY_SID}.db")}
+    elif case == "nested":
+        e["to"] = str(d / "claude" / proj.name / CLAUDE_SID / "sub.txt")
+        e["from"] = str(proj / CLAUDE_SID / "sub.txt")
+    m["moved"][i] = e
+    (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    before = {p: p.exists() for p in (Path(e["to"]),)}
+
+    out = asyncio.run(st.restore_room(d.name))
+
+    errs = out["files"]["errors"]
+    assert len(errs) == 1 and errs[0]["path"] == e["from"] and "未处理" in errs[0]["detail"]
+    assert not Path(e["from"]).exists() or Path(e["from"]) == proj / CLAUDE_SID / "sub.txt"
+    if case not in ("other_agent", "nested"):  # 这两种的 to 会被各自正常的条目搬走
+        for p, existed in before.items():
+            assert p.exists() == existed  # 篡改条目的 to 没被搬走
+    assert (d / "manifest.json").is_file() and out["trash_kept"] is True
+    assert not (proj / f"{CLAUDE_SID}.jsonl").exists()  # 原条目被替换，自然没恢复
+    assert (agy / "conversations" / f"{AGY_SID}.db").exists()  # 其余照常
+
+
+# 彻底删除不误删在用的 Codex 会话
+def test_purge_skips_codex_delete_when_rollout_live(env):
+    home, ws = env
+    seed_records(home, ws)
+    arch = Archiver()
+    st = make(ws, home, archiver=arch)
+    rid = setup_room(st)
+    tid = trash_id(delete(st, rid))  # 假归档没挪 rollout：sessions/ 里仍是未归档的（如用户已在 Codex 里取消归档）
+    out = asyncio.run(st.purge_room_trash(tid))
+    assert out["codex"]["status"] == "none" and "未归档" in out["codex"]["detail"]
+    assert ("delete", CODEX_SID) not in arch.calls and not (home / "trash" / tid).exists()
+
+
+def test_purge_skips_codex_delete_when_session_used_by_room(env):
+    home, ws = env
+    seed_records(home, ws)
+    arch = Archiver()
+    st = make(ws, home, archiver=arch)
+    rid = setup_room(st)
+    tid = trash_id(delete(st, rid))
+    archive_rollout(home)
+    other = st.store.create_room("接着用")["id"]
+    st.store.update_agent_state(other, "codex", session_id=CODEX_SID)
+    out = asyncio.run(st.purge_room_trash(tid))
+    assert out["codex"]["status"] == "none" and "讨论室" in out["codex"]["detail"]
+    assert ("delete", CODEX_SID) not in arch.calls
+
+
+def test_purge_error_status_deletes_only_when_not_live(env):
+    home, ws = env
+    seed_records(home, ws)
+    arch = Archiver(fail="归档失败")
+    st = make(ws, home, archiver=arch)
+    rid = setup_room(st)
+    tid = trash_id(delete(st, rid))
+    assert st.list_trash()[0]["agents"]["codex"] == "error"
+    arch.fail = None
+    out = asyncio.run(st.purge_room_trash(tid))  # 归档失败：rollout 仍未归档 → 不删
+    assert out["codex"]["status"] == "none" and ("delete", CODEX_SID) not in arch.calls
+
+    rid = setup_room(st, "再来")
+    arch.fail = "归档失败"
+    tid = trash_id(delete(st, rid))
+    archive_rollout(home)  # 之后用户在 Codex 里自己归档了
+    arch.fail = None
+    out = asyncio.run(st.purge_room_trash(tid))
+    assert out["codex"]["status"] == "deleted" and arch.calls[-1] == ("delete", CODEX_SID)
+
+
+# 跨实例 / 跨进程加锁
+async def test_lock_shared_between_studio_instances(env):
+    home, ws = env
+    gate = asyncio.Event()
+
+    class Slow(Archiver):
+        async def __call__(self, op, thread_id):
+            self.calls.append((op, thread_id))
+            if op == "unarchive":
+                await asyncio.wait_for(gate.wait(), 5)  # 锁失效时别让测试挂死
+
+    seed_records(home, ws)
+    st1 = make(ws, home, archiver=Slow())
+    st2 = make(ws, home, archiver=Slow())
+    rid = setup_room(st1)
+    tid = trash_id(await st1.delete_room(rid))
+    first = asyncio.create_task(st1.restore_room(tid))
+    await asyncio.sleep(0.05)
+    with pytest.raises(trash.TrashBusy):
+        await st2.restore_room(tid)
+    with pytest.raises(trash.TrashBusy):
+        await st2.purge_room_trash(tid)
+    gate.set()
+    out = await first
+    assert out["trash_kept"] is False and len(st1.store.list_rooms()) == 1
+    with pytest.raises(KeyError):  # 已恢复完：另一个实例拿到锁后重新读清单，发现回收项没了
+        await st2.restore_room(tid)
+    assert len(st2.store.list_rooms()) == 1
+
+
+def test_file_lock_blocks_other_process(env):
+    import fcntl
+    home, ws = env
+    st = make(ws, home)
+    rid = setup_room(st)
+    tid = trash_id(delete(st, rid))
+    lock = trash.lock_path(home / "trash", tid)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 另一个进程正拿着这把锁
+        with pytest.raises(trash.TrashBusy):
+            asyncio.run(st.restore_room(tid))
+        with pytest.raises(trash.TrashBusy):
+            asyncio.run(st.purge_room_trash(tid))
+    finally:
+        os.close(fd)
+    assert st.store.list_rooms() == [] and (home / "trash" / tid).is_dir()
+    assert asyncio.run(st.restore_room(tid))["trash_kept"] is False
+    assert [p.name for p in (home / "trash").iterdir()] == []  # 锁文件也收拾掉了
+
+
+def test_lock_released_after_failure(env):
+    home, ws = env
+    st = make(ws, home)
+    rid = setup_room(st)
+    d = Path(delete(st, rid)["trash"])
+    (d / "messages.json").write_text("坏的")
+    with pytest.raises(trash.TrashError):
+        asyncio.run(st.restore_room(d.name))
+    assert asyncio.run(st.purge_room_trash(d.name))["purged"] is True
+
+
+# 清单 / 备份字段类型不对
+@pytest.mark.parametrize("field,value", [("deleted_at", "昨天"), ("restored", "x"), ("memories", 5),
+                                         ("moved", {"a": 1}), ("restored", {"files": [{}]}),
+                                         ("restored", {"room_id": "1"}), ("agents", []),
+                                         ("conclusions", "a.md"), ("messages", "13"),
+                                         ("deleted_at", True)])
+def test_bad_manifest_field_types(env, field, value):
+    home, ws = env
+    st = make(ws, home)
+    good = trash_id(delete(st, setup_room(st, "好的")))
+    d = Path(delete(st, setup_room(st, "坏的"))["trash"])
+    m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    m[field] = value
+    (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    assert [i["id"] for i in st.list_trash()] == [good]
+    with pytest.raises(trash.TrashError):
+        asyncio.run(st.restore_room(d.name))
+    assert st.store.list_rooms() == []
+
+
+def test_list_skips_item_whose_summary_fails(env, monkeypatch):
+    home, ws = env
+    st = make(ws, home)
+    good = trash_id(delete(st, setup_room(st, "好的")))
+    bad = trash_id(delete(st, setup_room(st, "坏的")))
+    real = trash.summary
+
+    def flaky(d, m):
+        if d.name == bad:
+            raise TypeError("坏")
+        return real(d, m)
+    monkeypatch.setattr(trash, "summary", flaky)
+    assert [i["id"] for i in st.list_trash()] == [good]
+
+
+@pytest.mark.parametrize("state", [{"session_id": [1]}, {"last_seen": "x"}, {"model": 3},
+                                   {"mem_seen": "x"}, "不是对象"])
+def test_bad_backup_agent_state_refused(env, state):
+    home, ws = env
+    st = make(ws, home)
+    d = Path(delete(st, setup_room(st))["trash"])
+    data = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+    data["agent_state"]["claude"] = state
+    (d / "messages.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(trash.TrashError):
+        asyncio.run(st.restore_room(d.name))
+    assert st.store.list_rooms() == []
+
+
+def test_api_trash_os_error_is_500_with_chinese_detail(env, monkeypatch):
+    home, ws = env
+    st = make(ws, home)
+    tid = trash_id(delete(st, setup_room(st)))
+
+    def boom(d):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(trash, "read_backup", boom)
+    client = TestClient(create_app(ws, st, allowed_hosts=TEST_HOSTS), headers=HDR)
+    with client:
+        r = client.post(f"/api/trash/rooms/{tid}/restore", params={"workspace": str(ws)})
+        assert r.status_code == 500 and "文件操作失败" in r.json()["detail"]
+        # 锁已释放，可再试
+        monkeypatch.undo()
+        assert client.post(f"/api/trash/rooms/{tid}/restore",
+                           params={"workspace": str(ws)}).status_code == 200
+
+
+# 删除中途崩溃也留下可列出的回收项
+def test_delete_crash_mid_move_leaves_listable_item(env, monkeypatch):
+    home, ws = env
+    proj, agy = seed_records(home, ws)
+    st = make(ws, home)
+    rid = setup_room(st)
+    real = records.move_into
+    calls = []
+
+    def crash_on_second(src, agent, dest_dir):
+        calls.append(src)
+        if len(calls) == 2:
+            raise RuntimeError("进程被杀")
+        return real(src, agent, dest_dir)
+    monkeypatch.setattr(records, "move_into", crash_on_second)
+    with pytest.raises(RuntimeError):
+        delete(st, rid)
+    monkeypatch.setattr(records, "move_into", real)
+    items = st.list_trash()
+    assert len(items) == 1 and items[0]["room_name"] == "架构" and items[0]["incomplete"] is True
+    d = home / "trash" / items[0]["id"]
+    m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    assert len(m["moved"]) == 1 and Path(m["moved"][0]["to"]).exists()
+    assert m["sessions"]["claude"] == CLAUDE_SID
+    out = asyncio.run(st.restore_room(d.name))
+    assert out["files"]["restored"] == [m["moved"][0]["from"]] and Path(m["moved"][0]["from"]).exists()
+
+
+def test_completed_delete_is_not_incomplete(env):
+    home, ws = env
+    st = make(ws, home)
+    delete(st, setup_room(st))
+    assert st.list_trash()[0]["incomplete"] is False
+
+
+# 旧清单：Codex 的 detail 不是会话 ID
+def test_legacy_entry_without_codex_session_notes_new_conversation(env, tmp_path):
+    home, ws = env
+    d, proj, agy = write_legacy_entry(home, ws, tmp_path)
+    m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    m["agents"]["codex"] = {"status": "archived", "detail": "此前已归档"}
+    (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    arch = Archiver()
+    st = make(ws, home, archiver=arch)
+    out = asyncio.run(st.restore_room(d.name))
+    assert arch.calls == [] and out["codex"]["status"] == "none"
+    assert any("Codex" in n and "新的对话" in n for n in out["notes"])
+    assert st.store.agent_state(out["room"]["id"], "codex")["session_id"] is None
+
+
+# 导入时还在回复中的空行
+def test_import_room_finishes_empty_streaming_rows(tmp_path):
+    from studio.store import INTERRUPTED, Store
+    s = Store(tmp_path / "s.db")
+    room = s.import_room({"room": {"name": "x", "created": 1.0}, "messages": [
+        {"id": 1, "author": "claude", "kind": "chat", "content": "", "status": "streaming"},
+        {"id": 2, "author": "codex", "kind": "chat", "content": "半句", "status": "streaming"}]}, "x")
+    a, b = s.messages(room["id"])
+    assert (a["kind"], a["content"], a["status"]) == ("system", INTERRUPTED, "done")
+    assert (b["kind"], b["content"], b["status"]) == ("chat", "半句", "done")

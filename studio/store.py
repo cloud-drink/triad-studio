@@ -111,12 +111,16 @@ class Store:
             id_map: list[tuple[int, int]] = []  # (旧 id, 新 id)，按旧 id 升序
             msgs = sorted(data.get("messages") or [], key=lambda m: int(m.get("id") or 0))
             for m in msgs:
-                status = m.get("status") or "done"
-                status = "done" if status == "streaming" else str(status)
+                status = str(m.get("status") or "done")
+                kind, content = str(m["kind"]), str(m["content"])
+                if status == "streaming":  # 同 finish_stale_streaming：空的改成“回复中断”提示
+                    status = "done"
+                    if not content:
+                        kind, content = "system", INTERRUPTED
                 cur = self.db.execute(
                     "INSERT INTO messages(room_id, author, kind, content, created, status, meta)"
                     " VALUES(?,?,?,?,?,?,?)",
-                    (rid, str(m["author"]), str(m["kind"]), str(m["content"]),
+                    (rid, str(m["author"]), kind, content,
                      float(m.get("created") or created), status,
                      json.dumps(m.get("meta") or {}, ensure_ascii=False)))
                 id_map.append((int(m.get("id") or 0), cur.lastrowid))
@@ -131,6 +135,11 @@ class Store:
                     (rid, agent, st.get("session_id"), seen, st.get("model"), st.get("effort"),
                      float(st.get("mem_seen") or 0)))
         return self.get_room(rid)
+
+    def session_in_use(self, session_id: str) -> bool:
+        """有讨论室的某个 AI 正在用这个会话 ID。"""
+        return self.db.execute("SELECT 1 FROM agent_state WHERE session_id=? LIMIT 1",
+                               (session_id,)).fetchone() is not None
 
     def count_messages(self, room_id: int) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM messages WHERE room_id=?",

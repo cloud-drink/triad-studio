@@ -2,7 +2,7 @@
 
 前端只通过以下接口与后端交互，替换 UI 时只需遵守本文档。
 后端地址默认 `http://127.0.0.1:8765`，静态前端（`web/`）挂在 `/`。
-出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论 / 回收项不存在为 404，删除讨论室时身份对不上、改动类请求带的 `workspace` 与当前工作区不符、回收项正在处理为 409，回收项清单或消息备份损坏为 422，参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
+出错时返回 HTTP 错误码与 `{detail: "中文说明"}`：讨论室 / AI / 记忆 / 结论 / 回收项不存在为 404，删除讨论室时身份对不上、改动类请求带的 `workspace` 与当前工作区不符、回收项正在处理为 409，回收项清单或消息备份损坏为 422，回收站操作中读写文件失败为 500（detail 为「文件操作失败：…」），参数不合法为 422（设置值、`model`/`effort` 不是字符串或 null、记忆内容为空），消息超过 20000 字为 413。
 
 ## 本机访问限制
 
@@ -78,15 +78,16 @@
 `GET /api/trash` 返回：
 ```
 {rooms: [{id, room_name, room_id, deleted_at, messages, messages_backed_up, agents: {claude|codex|antigravity: 删除时的 status},
-          memories, conclusions: [文件名], restored_room: 上次恢复了一半时已重建的讨论室 id 或 null}],
+          memories, conclusions: [文件名], restored_room: 上次恢复了一半时已重建的讨论室 id 或 null,
+          incomplete: 删除中途中断（崩溃 / 被强杀）留下的回收项}],
  conclusions: [{name, title, mtime, room_id, deleted_at}]}
 ```
-- 讨论室回收项的 `id` 就是 `~/.ai-studio/trash/` 下的文件夹名（`trash_id`），最近删除的在前；清单损坏或属于别的工作区的不列出。`messages` 是删除时的消息条数；`messages_backed_up:false` 表示旧版本删除的、没有工作室消息备份。
+- 讨论室回收项的 `id` 就是 `~/.ai-studio/trash/` 下的文件夹名（`trash_id`），最近删除的在前；清单损坏（含字段类型不对）或属于别的工作区的不列出。删除讨论室时先写一份临时清单、每搬一个文件更新一次，中途中断也能在这里看到并恢复已搬走的部分（`incomplete:true`；此时原讨论室可能还在，恢复出的会按重名规则加「（恢复）」）。`messages` 是删除时的消息条数；`messages_backed_up:false` 表示旧版本删除的、没有工作室消息备份。
 - 结论回收项在 `.studio/conclusions/.trash/`，`deleted_at` 为移入时间。
 
 `POST /api/trash/rooms/{trash_id}/restore` 依次：
-1. 把清单 `moved` 里每项从 `to` 搬回 `from`：只认 `to` 在该回收项文件夹内、`from` 在对应 AI（Claude / Antigravity）记录根目录内的条目，其余记为错误不处理；原位置已有同名文件（如又用 CLI 开了同 ID 会话）不覆盖，记为冲突，其余照常；
-2. Codex 删除时已归档的会话调用 `thread/unarchive`；
+1. 把清单 `moved` 里每项从 `to` 搬回 `from`：只认删除时按原样产生的条目：`to` 严格在 `<回收项>/<agent>/` 下，且相对它的子路径与 `from` 相对该 AI（Claude / Antigravity）记录根目录的子路径相同（Claude 为 `<项目目录>/<名>`，Antigravity 为 `conversations|brain|annotations|implicit/<名>`），名字是该 AI 的会话 ID（或 `<会话ID>.<扩展名>`）；其余记为错误不处理；原位置已有同名文件（如又用 CLI 开了同 ID 会话）不覆盖，记为冲突，其余照常；
+2. Codex 删除时已归档的会话调用 `thread/unarchive`；旧清单里没有 Codex 会话 ID 的，`notes` 里提示恢复后 Codex 会开始新的对话；
 3. 按 `messages.json` 重建讨论室（新 id；消息、会话 ID、模型设置原样写回，可接着聊）；与现有讨论室重名时名字后加「（恢复）」。旧回收项没有 `messages.json`：建一个同名的空讨论室，会话 ID 从记录文件名推出，结果 `notes` 里写明「工作室消息未备份」；
 4. 该讨论室当时移入记忆回收区的记忆若还在则一并恢复（改记到新讨论室名下）。
 
@@ -97,9 +98,9 @@
  codex: {status: unarchived|none|error, detail}, messages: 写回的消息数, messages_backed_up,
  memories_restored, memories_missing, trash_kept: 回收项是否保留, notes: [中文提示]}
 ```
-回收项不存在、名字不合法或不属于当前工作区为 404，清单 / 消息备份损坏为 422，同一回收项正在恢复或删除为 409。
+回收项不存在、名字不合法或不属于当前工作区为 404，清单 / 消息备份损坏为 422，同一回收项正在恢复或删除为 409（同时开着的多个工作室之间也互斥：回收站根目录下有 `.<trash_id>.lock` 文件锁）。备份里还在回复中的空消息写回为系统提示「（回复中断）」。
 
-`DELETE /api/trash/rooms/{trash_id}`：彻底删除，删掉整个回收项文件夹，Codex 会话调用 `thread/delete`（已恢复过的讨论室的 Codex 会话不删）；Codex 失败不影响删文件。返回 `{purged:true, codex:{status: deleted|none|error, detail}}`。记忆回收区里的记忆不受影响（30 天后自动清理）。
+`DELETE /api/trash/rooms/{trash_id}`：彻底删除，删掉整个回收项文件夹，Codex 会话调用 `thread/delete`（已恢复过的讨论室的 Codex 会话不删；会话目前未归档——如已在 Codex 里取消归档或删除时归档失败——或本工作区还有讨论室在用这个会话 ID 时也不删，`codex.status` 为 `none`、`detail` 写明原因）；Codex 失败不影响删文件。返回 `{purged:true, codex:{status: deleted|none|error, detail}}`。记忆回收区里的记忆不受影响（30 天后自动清理）。
 
 结论：
 - `DELETE /api/conclusions/{name}?workspace=&permanent=false`：默认移入 `.studio/conclusions/.trash/`（回收站里已有同名时存为 `<名>-2.md` 等），`permanent=true` 直接删除。返回 `{name, permanent}`。

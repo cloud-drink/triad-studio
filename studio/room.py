@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 
@@ -59,7 +60,6 @@ class Studio:
         self.tasks: set[asyncio.Task] = set()
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
-        self.trash_busy: set[str] = set()  # 正在恢复 / 彻底删除的回收项
         self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
 
     def room(self, room_id: int) -> RoomRuntime:
@@ -210,16 +210,25 @@ class Studio:
         trash_dir = None if permanent else self._trash_dir(room_id)
         sessions = {a: sid for a in AGENTS
                     if (sid := self._session_id(room_id, a, live)) and records.valid_session_id(sid)}
+        moved: list[dict] = []
+        agents: dict[str, dict] = {}
+        base = {"room": {"id": room_id, "name": room["name"], "created": room["created"]},
+                "workspace": str(self.paths.workspace), "deleted_at": time.time(),
+                "sessions": sessions, "moved": moved, "agents": agents}
         if trash_dir is not None:
             # 先备份工作室自己的消息与会话状态（会话 ID 以实际用的为准）；写不进去就什么都不动
             backup = self.store.export_room(room_id)
             for a, sid in sessions.items():
                 backup["agent_state"].setdefault(a, self.store.agent_state(room_id, a))["session_id"] = sid
             trash.write_backup(trash_dir, backup)
-        moved: list[dict] = []
-        agents: dict[str, dict] = {}
+            # 临时清单：中途崩溃 / 被强杀也留下能在回收站里列出、恢复的回收项；每搬一个文件更新一次
+            base.update(messages=len(backup["messages"]), incomplete=True)
+            trash.write_manifest(trash_dir, base)
         for a in AGENTS:
-            agents[a] = await self._clean_agent(room_id, a, trash_dir, permanent, moved, live)
+            agents[a] = await self._clean_agent(room_id, a, trash_dir, permanent, moved, live,
+                                                on_move=lambda: trash.write_manifest(trash_dir, base))
+            if trash_dir is not None:
+                trash.write_manifest(trash_dir, base)
 
         mems, kept, ambiguous = self._room_memories(room_id, room)
         drop = self.memory.purge if permanent else self.memory.delete
@@ -227,10 +236,9 @@ class Studio:
         conclusions = self._room_conclusions(room_id)
         n = self.store.delete_room(room_id)
         if trash_dir is not None:
+            base.pop("incomplete", None)
             manifest = {
-                "room": {"id": room_id, "name": room["name"], "created": room["created"]},
-                "workspace": str(self.paths.workspace), "deleted_at": time.time(),
-                "messages": n, "agents": agents, "sessions": sessions, "moved": moved,
+                **base, "messages": n,
                 "memories": [{"agent": m["agent"], "id": m["id"],
                               "trash": str(self.memory.trash / f"{m['agent']}__{m['id']}.md")}
                              for m in gone],
@@ -247,7 +255,8 @@ class Studio:
                 "conclusions": conclusions, "agents": agents}
 
     async def _clean_agent(self, room_id: int, agent: str, trash: Path | None,
-                           permanent: bool, moved: list[dict], live: dict[str, str]) -> dict:
+                           permanent: bool, moved: list[dict], live: dict[str, str],
+                           on_move=None) -> dict:
         sid = self._session_id(room_id, agent, live)
         if not sid:
             return {"status": "none", "detail": None}
@@ -277,6 +286,8 @@ class Studio:
                     dest = records.move_into(p, agent, trash / agent)
                     moved.append({"agent": agent, "from": str(p), "to": str(dest)})
                     done.append(str(dest))
+                    if on_move:
+                        on_move()
             except OSError as e:
                 errors.append(f"{p}: {e}")
         if errors:
@@ -287,24 +298,18 @@ class Studio:
     def list_trash(self) -> list[dict]:
         return trash.list_rooms(self._trash_base(), self.paths.workspace)
 
-    def _claim_trash(self, trash_id: str) -> tuple[Path, dict]:
-        """校验并占用回收项：不存在 / 不属于本工作区 KeyError，清单损坏 TrashError，正在处理 TrashBusy。"""
-        if trash_id in self.trash_busy:
-            raise trash.TrashBusy(trash_id)
-        d, m = trash.load(self._trash_base(), trash_id, self.paths.workspace)
-        self.trash_busy.add(trash_id)
-        return d, m
+    def _claim_trash(self, trash_id: str):
+        """校验并占用回收项（跨 Studio 实例、跨进程）：不存在 / 不属于本工作区 KeyError，
+        清单损坏 TrashError，正在处理 TrashBusy。"""
+        return trash.claim(self._trash_base(), trash_id, self.paths.workspace)
 
     async def restore_room(self, trash_id: str) -> dict:
         """恢复讨论室回收项：记录文件搬回原处（原位置已有则不覆盖、报冲突）、Codex 取消归档、
         消息与会话状态写回数据库（新讨论室 id，会话 ID 不变；与现有讨论室重名时加「（恢复）」）、
         还在记忆回收区的记忆一并恢复。全部成功才删掉回收项；否则保留并在清单里记下已完成的步骤，
         重试时不会重复建讨论室、重复取消归档。"""
-        d, m = self._claim_trash(trash_id)
-        try:
+        with self._claim_trash(trash_id) as (d, m):
             return await self._restore_room(d, m)
-        finally:
-            self.trash_busy.discard(trash_id)
 
     async def _restore_room(self, d: Path, m: dict) -> dict:
         backup = trash.read_backup(d)  # 损坏就在任何改动之前报错
@@ -329,6 +334,8 @@ class Studio:
             trash.write_manifest(d, m)
         else:
             codex = {"status": "none", "detail": None}
+            if not sid and trash.agent_status(m, "codex") not in (None, "none"):
+                notes.append("清单里没有 Codex 的会话 ID（旧版本删除的讨论室），恢复后 Codex 会开始新的对话")
 
         room = self.store.get_room(state["room_id"]) if state.get("room_id") else None
         if room is None and not state.get("room_id"):
@@ -341,7 +348,7 @@ class Studio:
                           "agent_state": {a: {"session_id": s} for a, s in sids.items()}}
             try:
                 room = self.store.import_room(backup, name)
-            except (KeyError, TypeError, ValueError) as e:
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as e:
                 raise trash.TrashError(f"工作室消息备份格式不对：{e}") from None
             state["room_id"] = room["id"]
             state["messages"] = len(backup["messages"])
@@ -376,23 +383,26 @@ class Studio:
     async def purge_room_trash(self, trash_id: str) -> dict:
         """彻底删除回收项：删掉整个文件夹，并对 Codex 会话 thread/delete（已经恢复了的不删）。
         Codex 失败不影响删文件，结果里 codex.status 为 error。"""
-        d, m = self._claim_trash(trash_id)
-        try:
+        with self._claim_trash(trash_id) as (d, m):
             sid = trash.sessions(m).get("codex")
             restored = (m.get("restored") or {})
+            codex = {"status": "none", "detail": None}
             if sid and not restored.get("codex") and not restored.get("room_id") \
                     and trash.agent_status(m, "codex") in ("archived", "error"):
-                try:
-                    await self.codex_thread_op("delete", sid)
-                    codex = {"status": "deleted", "detail": sid}
-                except Exception as e:
-                    codex = {"status": "error", "detail": str(e) or type(e).__name__}
-            else:
-                codex = {"status": "none", "detail": None}
+                # 删除前确认这个会话没在用：用户可能已在 Codex 里取消归档，或另一个讨论室接着用它；
+                # 删除时归档失败（error）的会话也还是未归档状态，同样不删
+                if records.codex_rollouts(sid)[0]:
+                    codex["detail"] = "Codex 会话目前未归档（可能已在 Codex 里取消归档或归档失败），未删除"
+                elif self.store.session_in_use(sid):
+                    codex["detail"] = "本工作区还有讨论室在用这个 Codex 会话，未删除"
+                else:
+                    try:
+                        await self.codex_thread_op("delete", sid)
+                        codex = {"status": "deleted", "detail": sid}
+                    except Exception as e:
+                        codex = {"status": "error", "detail": str(e) or type(e).__name__}
             trash.remove_item(d)
             return {"purged": True, "codex": codex}
-        finally:
-            self.trash_busy.discard(trash_id)
 
     async def stop_all(self) -> None:
         """“全部停止”：中断所有回合，并经各适配器自己的 close 结束进程（下次发消息按会话 ID 重启）。"""

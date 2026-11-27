@@ -360,6 +360,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(409, "这一项正在恢复或删除，请稍后再试") from None
         except trash.TrashError as e:
             raise HTTPException(422, str(e)) from None
+        except OSError as e:
+            raise HTTPException(500, f"文件操作失败：{e}") from None
 
     @app.get("/api/trash")
     def trash_list():

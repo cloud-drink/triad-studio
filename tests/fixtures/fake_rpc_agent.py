@@ -22,5 +22,10 @@ for line in sys.stdin:
         out({"jsonrpc": "2.0", "method": "client_answered", "params": {"result": msg.get("result"), "error": msg.get("error")}})
     elif method == "fail":
         out({"jsonrpc": "2.0", "id": mid, "error": {"code": -1, "message": "boom"}})
+    elif method == "ignore":
+        pass
+    elif method == "bad_error":
+        out({"jsonrpc": "2.0", "id": [mid], "result": {}})  # 不可哈希的 id
+        out({"jsonrpc": "2.0", "id": mid, "error": "oops"})  # error 不是对象
     elif method == "exit":
         sys.exit(0)

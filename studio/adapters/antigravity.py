@@ -89,6 +89,7 @@ class AntigravityAdapter(AgentAdapter):
             "session/prompt",
             {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
             timeout=None))
+        get = None
         try:
             while True:
                 get = asyncio.create_task(self.rpc.notifications.get())
@@ -117,6 +118,8 @@ class AntigravityAdapter(AgentAdapter):
                         yield AgentEvent("done", "")
                     return
         finally:
+            if get is not None and not get.done():
+                get.cancel()
             if not req.done():
                 req.cancel()
 

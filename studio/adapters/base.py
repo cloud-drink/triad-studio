@@ -9,9 +9,12 @@ from ..types import AgentEvent, ModelInfo
 
 
 async def read_json_lines(stream) -> AsyncIterator[dict]:
-    """逐行读取 JSON；非 JSON 行忽略。流结束时迭代结束。"""
+    """逐行读取 JSON；非 JSON 行、超长行忽略。流结束时迭代结束。"""
     while True:
-        line = await stream.readline()
+        try:
+            line = await stream.readline()
+        except ValueError:  # 超过 limit 的行：StreamReader 已丢弃该行，继续读下一行
+            continue
         if not line:
             return
         line = line.strip()
@@ -52,6 +55,8 @@ class AgentAdapter(ABC):
         return self.proc is not None and self.proc.returncode is None
 
     async def ensure_started(self) -> None:
+        if self.proc is not None and not self.running:
+            await self.close()  # 进程已退出：先回收记录再重启
         if self._restart and self.running:
             await self.close()
         self._restart = False

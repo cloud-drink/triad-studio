@@ -12,6 +12,7 @@ from pathlib import Path
 from .config import STRIP_ENV
 
 WATCHDOG = Path(__file__).with_name("watchdog.py")
+WATCHDOG_GRACE = 3.0  # 与 watchdog.GRACE 一致
 
 
 class ProcessManager:
@@ -20,7 +21,9 @@ class ProcessManager:
     def __init__(self, pids_file: Path, logs_dir: Path):
         self.pids_file = pids_file
         self.logs_dir = logs_dir
-        self.procs: dict[int, tuple[asyncio.subprocess.Process, str, float]] = {}
+        # pid → (进程, 标签, 启动时间, 命令 cmd[0])
+        self.procs: dict[int, tuple[asyncio.subprocess.Process, str, float, str]] = {}
+        self._reapers: set[asyncio.Task] = set()
         logs_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -41,70 +44,151 @@ class ProcessManager:
             )
         finally:
             log.close()
-        self.procs[proc.pid] = (proc, label, time.time())
+        self.procs[proc.pid] = (proc, label, time.time(), cmd[0])
         self._save()
+        task = asyncio.create_task(self._reap(proc))
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
         return proc
 
-    async def terminate(self, proc: asyncio.subprocess.Process, grace: float = 3.0) -> None:
+    async def _reap(self, proc: asyncio.subprocess.Process) -> None:
+        """进程退出后移出记录，免得以后对着一个被复用的进程组号发信号。"""
+        await proc.wait()
+        try:  # 看门脚本被强杀时组里可能还有残留（组号在组非空时不会被复用）
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        entry = self.procs.get(proc.pid)
+        if entry is not None and entry[0] is proc:
+            del self.procs[proc.pid]
+            self._save()
+
+    @staticmethod
+    def _group_exists(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    async def terminate(self, proc: asyncio.subprocess.Process) -> None:
+        """TERM 整组（看门脚本会先 TERM、3 秒后 KILL 全部后代），超时再 KILL。"""
         pgid = proc.pid
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), grace + 1)
-        except asyncio.TimeoutError:
-            pass
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if proc.returncode is None:
-            await proc.wait()
-        self.procs.pop(pgid, None)
+        if proc.returncode is None or self._group_exists(pgid):
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), WATCHDOG_GRACE + 2)
+            except asyncio.TimeoutError:
+                pass
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.returncode is None:
+                await proc.wait()
+        entry = self.procs.get(pgid)
+        if entry is not None and entry[0] is proc:
+            del self.procs[pgid]
         self._save()
 
     async def shutdown_all(self) -> None:
-        await asyncio.gather(*(self.terminate(p) for p, _, _ in list(self.procs.values())))
+        await asyncio.gather(*(self.terminate(e[0]) for e in list(self.procs.values())))
 
     def running(self) -> list[dict]:
         return [
             {"pid": pid, "label": label, "started": started}
-            for pid, (proc, label, started) in self.procs.items()
+            for pid, (proc, label, started, _) in self.procs.items()
             if proc.returncode is None
         ]
 
     def _save(self) -> None:
-        data = {str(pid): {"label": label, "started": started}
-                for pid, (_, label, started) in self.procs.items()}
+        data = {str(pid): {"label": label, "started": started, "cmd": cmd0}
+                for pid, (_, label, started, cmd0) in self.procs.items()}
+        self._write(data)
+
+    def _write(self, data: dict) -> None:
         self.pids_file.parent.mkdir(parents=True, exist_ok=True)
-        self.pids_file.write_text(json.dumps(data, ensure_ascii=False))
+        tmp = self.pids_file.with_name(self.pids_file.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        os.replace(tmp, self.pids_file)
 
     @staticmethod
-    def _is_our_watchdog(pid: int) -> bool:
+    def _ps(*args: str) -> str:
         try:
-            out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
-                                 capture_output=True, text=True, timeout=5).stdout
+            return subprocess.run(["ps", *args], capture_output=True, text=True, timeout=5).stdout
         except Exception:
+            return ""
+
+    @classmethod
+    def _stale_watchdog(cls, pid: int) -> bool | None:
+        """None：不是本项目的看门脚本；True：它的工作室已不在；False：工作室还活着（别的实例）。"""
+        line = cls._ps("-p", str(pid), "-o", "ppid=,command=").strip()
+        if not line:
+            return None
+        ppid_s, _, command = line.partition(" ")
+        marker = f" {WATCHDOG} "
+        if marker not in command:
+            return None
+        try:
+            studio = int(command.split(marker, 1)[1].split(None, 1)[0])
+            ppid = int(ppid_s)
+        except (ValueError, IndexError):
+            return None
+        return ppid != studio  # 父进程不再是启动它的工作室（含被过继给 launchd）
+
+    @classmethod
+    def _orphan_group_matches(cls, pgid: int, cmd0: str | None) -> bool:
+        """组长已不在：组内有成员的命令行包含当初记录的命令才算我们的。"""
+        if not cmd0:
             return False
-        return str(WATCHDOG) in out
+        for line in cls._ps("-A", "-o", "pgid=,command=").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0] == str(pgid) and cmd0 in parts[1]:
+                return True
+        return False
 
     def cleanup_stale(self) -> int:
-        """启动时清理上次残留：只杀命令行里确实是本项目看门脚本的进程组。"""
+        """启动时清理上次残留。只杀：工作室已不在的本项目看门脚本所领的组，
+        或组长已不在、但组内成员命令与记录一致的组。"""
         if not self.pids_file.exists():
             return 0
         try:
             data = json.loads(self.pids_file.read_text() or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, OSError):
+            data = {}
+        if not isinstance(data, dict):
             data = {}
         killed = 0
-        for pid_s in data:
-            pid = int(pid_s)
-            if self._is_our_watchdog(pid):
+        for pid_s, info in data.items():
+            try:
+                pid = int(pid_s)
+            except (TypeError, ValueError):
+                continue
+            if pid <= 1:
+                continue
+            cmd0 = info.get("cmd") if isinstance(info, dict) else None
+            stale = self._stale_watchdog(pid)
+            if stale is False:
+                continue
+            if stale is None:
                 try:
-                    os.killpg(pid, signal.SIGKILL)
-                    killed += 1
+                    os.kill(pid, 0)
+                    continue  # PID 已被无关进程占用
                 except ProcessLookupError:
                     pass
-        self.pids_file.write_text("{}")
+                except PermissionError:
+                    continue
+                if not self._orphan_group_matches(pid, cmd0):
+                    continue
+            try:
+                os.killpg(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+        self._write({})
         return killed

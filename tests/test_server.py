@@ -212,19 +212,6 @@ def test_conclusion_room_link(tmp_path):
 
 # ---------- 切换工作区 ----------
 
-@pytest.fixture(autouse=True)
-def _isolated_recent(tmp_path_factory, monkeypatch):
-    """本文件的测试一律不碰真实的 ~/.ai-studio/recent.json，也不弹真实的选择框。"""
-    from studio import workspaces
-    rf = tmp_path_factory.mktemp("cfg") / "recent.json"
-    monkeypatch.setattr(workspaces, "RECENT_FILE", rf)
-
-    async def no_dialog():
-        raise AssertionError("测试里不应真的运行 osascript")
-    monkeypatch.setattr(workspaces, "pick_folder", no_dialog)
-    return rf
-
-
 class _Factory:
     """记录创建过的 Studio，并统计每个的 shutdown 次数。"""
 

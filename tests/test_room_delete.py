@@ -27,6 +27,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     ws = tmp_path / "工作区 ws"
     ws.mkdir()
+    for root in (records.claude_projects_root(), records.codex_home(), records.agy_root(),
+                 records.default_trash_root()):
+        assert root.is_relative_to(tmp_path), root
     return home, ws
 
 

@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import copy
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+AGENTS: tuple[str, ...] = ("claude", "codex", "antigravity")
+DISPLAY = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+ALIASES = {
+    "claude": "claude",
+    "codex": "codex",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "gemini": "antigravity",
+}
+ALL_WORDS = ("全部", "all")
+
+# 启动 AI 进程前要清掉的环境变量，确保走用户本人订阅而不是 API 计费
+STRIP_ENV = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+)
+
+
+def _find(name: str, fallbacks: list[str]) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for f in fallbacks:
+        p = os.path.expanduser(f)
+        if os.path.exists(p):
+            return p
+    return name
+
+
+CLI_PATHS = {
+    "claude": _find("claude", ["/opt/homebrew/bin/claude"]),
+    "codex": _find("codex", ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"]),
+    "antigravity": _find("agy", ["~/.local/bin/agy"]),
+}
+
+DEFAULT_SETTINGS: dict = {
+    "summarizer": "claude",
+    "discussion_rounds": 3,
+    "max_ai_hops": 4,
+    "random_mode": "multi",  # multi：随机 1-3 个；single：只随机 1 个
+    "web_search": True,
+    "turn_timeout_sec": 300,
+    "idle_close_min": 15,
+    "default_models": {"claude": None, "codex": None, "antigravity": None},
+    "default_efforts": {"claude": None, "codex": None, "antigravity": None},
+}
+
+
+def default_settings() -> dict:
+    return copy.deepcopy(DEFAULT_SETTINGS)
+
+
+@dataclass
+class Paths:
+    workspace: Path
+
+    @property
+    def root(self) -> Path:
+        return self.workspace / ".studio"
+
+    @property
+    def db(self) -> Path:
+        return self.root / "studio.db"
+
+    @property
+    def memory(self) -> Path:
+        return self.root / "memory"
+
+    @property
+    def conclusions(self) -> Path:
+        return self.root / "conclusions"
+
+    @property
+    def pids(self) -> Path:
+        return self.root / "pids.json"
+
+    @property
+    def logs(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def models_cache(self) -> Path:
+        return self.root / "models.json"
+
+    def ensure(self) -> None:
+        for p in (self.root, self.memory, self.conclusions, self.logs):
+            p.mkdir(parents=True, exist_ok=True)

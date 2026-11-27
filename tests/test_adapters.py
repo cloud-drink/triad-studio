@@ -168,6 +168,7 @@ def test_codex_belongs():
 async def test_codex_ignores_late_notifications(pm, fake, tmp_path):
     fake("codex", "late")
     a = make_adapter("codex", pm, tmp_path)
+    await asyncio.wait_for(a.ensure_started(), 30)  # 先启动好，下面的 1 秒只用来模拟回合超时
     gen = a.send("第一轮")
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(gen.__anext__(), 1.0)  # 模拟调用方超时放弃

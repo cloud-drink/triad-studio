@@ -1,0 +1,11 @@
+import pytest
+
+from studio.room import Studio
+from tests.fakes import fake_factory
+
+
+@pytest.fixture
+def make_studio(tmp_path):
+    def _make(script, registry=None):
+        return Studio(tmp_path, adapter_factory=fake_factory(script, registry))
+    return _make

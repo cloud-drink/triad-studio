@@ -41,7 +41,14 @@ def permission_answer(options: list[dict]) -> dict:
 class AntigravityAdapter(AgentAdapter):
     name = "antigravity"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._model_dirty = False
+        self._applied_model: str | None = None  # 最近一次成功生效的模型
+        self._model_error: str | None = None  # 待报给用户的切换模型错误（只报一次）
+
     def build_cmd(self) -> list[str]:
+        # 注：agy acp 没有关闭用户级 MCP 服务器的参数；session/new 里传 mcpServers=[] 只是不额外添加
         return [CLI_PATHS["antigravity"], "acp"]
 
     async def _on_request(self, method: str, params: dict) -> dict | None:
@@ -49,31 +56,47 @@ class AntigravityAdapter(AgentAdapter):
             return permission_answer(params.get("options") or [])
         return None
 
+    async def _apply_model(self) -> None:
+        """把 self.model 应用到会话；失败时退回上一个生效的模型，错误留给下一轮报一次。"""
+        self._model_dirty = False
+        try:
+            await self.rpc.request("session/set_model", {"sessionId": self.session_id, "modelId": self.model})
+            self._applied_model = self.model
+        except JsonRpcError as e:
+            self._model_error = f"切换模型失败：{e}"
+            self.model = self._applied_model
+
     async def start(self) -> None:
         self.proc = await self.procman.spawn(self.build_cmd(), self.workspace, None, label="antigravity")
         self.rpc = JsonRpcConnection(self.proc, self._on_request)
         self._model_dirty = False
+        self._applied_model = None
         init = await self.rpc.request("initialize", {
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
                                    "terminal": False}})
-        can_load = bool((init.get("agentCapabilities") or {}).get("loadSession"))
+        can_load = bool(((init or {}).get("agentCapabilities") or {}).get("loadSession"))
         base = {"cwd": str(self.workspace), "mcpServers": []}
-        res = None
+        res, loaded = None, False
         if self.session_id and can_load:
-            try:
+            try:  # 成功的结果可以是 null，所以用 loaded 标记而不是看 res
                 res = await self.rpc.request("session/load", {**base, "sessionId": self.session_id},
                                              timeout=180)
+                loaded = True
             except JsonRpcError:
-                res = None
-        if res is None:
+                pass
+        if not loaded:
+            if self.session_id:
+                self.context_reset = True
             res = await self.rpc.request("session/new", base)
             self.session_id = res["sessionId"]
-        self._models = parse_models(((res or {}).get("models") or {}).get("availableModels") or [])
+        models = parse_models(((res or {}).get("models") or {}).get("availableModels") or [])
+        if models:  # 加载结果里没带模型：保留之前拿到的
+            self._models = models
         self.rpc.drain()  # 丢掉 session/load 回放的历史
         await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "plan"})
         if self.model:
-            await self.rpc.request("session/set_model", {"sessionId": self.session_id, "modelId": self.model})
+            await self._apply_model()
 
     def set_model(self, model: str | None, effort: str | None) -> None:
         self.model, self.effort = model, effort
@@ -81,9 +104,12 @@ class AntigravityAdapter(AgentAdapter):
 
     async def send(self, text: str):
         await self.ensure_started()
-        if getattr(self, "_model_dirty", False) and self.model:
-            await self.rpc.request("session/set_model", {"sessionId": self.session_id, "modelId": self.model})
-            self._model_dirty = False
+        if self._model_dirty and self.model:
+            await self._apply_model()
+        if self._model_error:
+            err, self._model_error = self._model_error, None
+            yield AgentEvent("error", err)
+            return
         self.rpc.drain()
         req = asyncio.create_task(self.rpc.request(
             "session/prompt",

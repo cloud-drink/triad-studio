@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import re
+
 from ..config import CLI_PATHS
 from ..types import AgentEvent, ModelInfo
 from .base import AgentAdapter
@@ -7,6 +11,8 @@ from .jsonrpc import JsonRpcConnection, JsonRpcError
 
 
 TOOL_ITEMS = ("commandExecution", "webSearch", "mcpToolCall", "fileChange")
+# codex -c 的点分路径不支持带引号的键，只能写裸名
+MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def parse_models(data: list[dict]) -> list[ModelInfo]:
@@ -42,13 +48,56 @@ def translate(note: dict) -> AgentEvent | None:
     return None
 
 
+def belongs(note: dict, thread_id: str | None, turn_id: str | None) -> bool:
+    """通知是否属于当前回合。带了别的 threadId/turnId 的（如被放弃的上一轮迟到的通知）丢掉。"""
+    p = note.get("params") or {}
+    th = p.get("threadId")
+    if th and thread_id and th != thread_id:
+        return False
+    tid = p.get("turnId") or (p.get("turn") or {}).get("id")
+    return not (tid and turn_id and tid != turn_id)
+
+
 class CodexAdapter(AgentAdapter):
     name = "codex"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._mcp_off: list[str] = []
+        self._turn_id: str | None = None
+        self._in_turn = False
+        self._interrupt_pending = False
+
     def build_cmd(self) -> list[str]:
-        return [CLI_PATHS["codex"], "app-server",
-                "-c", "features.memories=false",
-                "-c", f'web_search="{"live" if self.web else "disabled"}"']
+        cmd = [CLI_PATHS["codex"], "app-server",
+               "-c", "features.memories=false",
+               "-c", f'web_search="{"live" if self.web else "disabled"}"']
+        # 用户配置的 MCP 服务器不受只读沙箱约束，逐个关掉（-c mcp_servers={} 是合并而不是替换，无效）
+        for name in self._mcp_off:
+            cmd += ["-c", f"mcp_servers.{name}.enabled=false"]
+        return cmd
+
+    async def _list_mcp(self) -> list[str]:
+        """用 `codex mcp list --json` 列出生效的 MCP 服务器（含插件带的）。列不出来就拒绝启动。"""
+        proc = await self.procman.spawn([CLI_PATHS["codex"], "mcp", "list", "--json"],
+                                        self.workspace, None, label="codex-mcp")
+        try:
+            proc.stdin.close()
+            out = await asyncio.wait_for(proc.stdout.read(), 60)
+        finally:
+            await self.procman.terminate(proc)
+        # 看门脚本的退出码恒为 -9，只能靠输出判断：必须是 JSON 列表（空输出也算失败）
+        try:
+            data = json.loads(out)
+            if not isinstance(data, list):
+                raise TypeError("不是列表")
+            names = [str(s["name"]) for s in data if isinstance(s, dict) and s.get("name")]
+        except (ValueError, TypeError) as e:
+            raise RuntimeError(f"无法读取 Codex 的 MCP 配置：{e}") from e
+        bad = [n for n in names if not MCP_NAME_RE.match(n)]
+        if bad:
+            raise RuntimeError(f"Codex 的 MCP 服务器名称无法安全关闭：{bad}（只读模式拒绝启动）")
+        return names
 
     async def _on_request(self, method: str, params: dict) -> dict | None:
         if "pproval" in method:  # 各类 *Approval 请求：只读模式一律拒绝
@@ -56,9 +105,10 @@ class CodexAdapter(AgentAdapter):
         return None
 
     async def start(self) -> None:
+        self._mcp_off = await self._list_mcp()
         self.proc = await self.procman.spawn(self.build_cmd(), self.workspace, None, label="codex")
         self.rpc = JsonRpcConnection(self.proc, self._on_request)
-        self._turn_id: str | None = None
+        self._turn_id = None
         await self.rpc.request("initialize", {"clientInfo": {"name": "ai-studio", "version": "0.1"}})
         await self.rpc.notify("initialized")
         params = {"cwd": str(self.workspace), "sandbox": "read-only", "approvalPolicy": "never"}
@@ -70,6 +120,7 @@ class CodexAdapter(AgentAdapter):
                 res = await self.rpc.request("thread/resume", {**params, "threadId": self.session_id})
             except JsonRpcError:
                 res = None
+                self.context_reset = True
         if res is None:
             res = await self.rpc.request("thread/start", params)
         self.session_id = res["thread"]["id"]
@@ -88,20 +139,38 @@ class CodexAdapter(AgentAdapter):
             params["model"] = self.model
         if self.effort:
             params["effort"] = self.effort
-        res = await self.rpc.request("turn/start", params)
-        self._turn_id = (res.get("turn") or {}).get("id")
-        while True:
-            ev = translate(await self.rpc.notifications.get())
-            if ev:
-                yield ev
-                if ev.kind in ("done", "error"):
-                    self._turn_id = None
-                    return
+        self._in_turn = True
+        self._interrupt_pending = False
+        try:
+            res = await self.rpc.request("turn/start", params)
+            self._turn_id = ((res or {}).get("turn") or {}).get("id")
+            if self._interrupt_pending:  # 回合 ID 还没拿到时用户就点了中断
+                await self._send_interrupt()
+            while True:
+                note = await self.rpc.notifications.get()
+                if not belongs(note, self.session_id, self._turn_id):
+                    continue
+                ev = translate(note)
+                if ev:
+                    yield ev
+                    if ev.kind in ("done", "error"):
+                        return
+        finally:
+            self._in_turn = False
+            self._turn_id = None
+            self._interrupt_pending = False
+
+    async def _send_interrupt(self) -> None:
+        try:
+            await self.rpc.request("turn/interrupt",
+                                   {"threadId": self.session_id, "turnId": self._turn_id}, timeout=10)
+        except Exception:
+            pass
 
     async def interrupt(self) -> None:
-        if self.running and self._turn_id:
-            try:
-                await self.rpc.request("turn/interrupt",
-                                       {"threadId": self.session_id, "turnId": self._turn_id}, timeout=10)
-            except Exception:
-                pass
+        if not self.running:
+            return
+        if self._turn_id:
+            await self._send_interrupt()
+        elif self._in_turn:
+            self._interrupt_pending = True

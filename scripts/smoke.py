@@ -36,7 +36,7 @@ async def check(agent: str, work: Path, pm: ProcessManager) -> None:
     r1 = await asyncio.wait_for(run_turn(a, "请只回复两个字：收到。并记住数字 42。"), 300)
     print("  回复1:", r1[:200])
     r2 = await asyncio.wait_for(run_turn(a, "我刚才让你记住的数字是多少？只回复数字。"), 300)
-    print("  回复2:", r2[:200], "| 会话:", a.session_id)
+    print("  回复2:", r2[:200], "| 会话:", a.session_id, "| 上下文重置:", a.context_reset)
     await a.close()
 
 

@@ -1,4 +1,6 @@
-from studio.adapters import antigravity, claude, codex
+from pathlib import Path
+
+from studio.adapters import antigravity, claude, codex, make_adapter
 
 
 # Claude stream-json
@@ -70,10 +72,6 @@ def test_acp_permission_rejects():
     assert antigravity.permission_answer(opts) == {"outcome": {"outcome": "selected", "optionId": "r"}}
     assert antigravity.permission_answer([]) == {"outcome": {"outcome": "cancelled"}}
 
-from pathlib import Path
-
-from studio.adapters import make_adapter
-
 
 def test_claude_cmd_readonly_and_resume():
     a = make_adapter("claude", None, Path("/w"), session_id="s1", model="opus", effort="high", web=False)
@@ -84,6 +82,7 @@ def test_claude_cmd_readonly_and_resume():
     assert cmd[cmd.index("--resume") + 1] == "s1"
     assert cmd[cmd.index("--model") + 1] == "opus" and cmd[cmd.index("--effort") + 1] == "high"
     assert cmd[cmd.index("--setting-sources") + 1] == "project,local"
+    assert "--strict-mcp-config" in cmd
     web = make_adapter("claude", None, Path("/w"), web=True).build_cmd()
     assert "WebSearch" in web[web.index("--allowedTools") + 1]
     assert "--resume" not in web
@@ -94,6 +93,10 @@ def test_codex_cmd_disables_memory():
     assert cmd[1] == "app-server"
     assert "features.memories=false" in cmd and 'web_search="live"' in cmd
     assert 'web_search="disabled"' in make_adapter("codex", None, Path("/w"), web=False).build_cmd()
+    a = make_adapter("codex", None, Path("/w"))
+    a._mcp_off = ["drawio"]
+    cmd = a.build_cmd()
+    assert cmd[cmd.index("mcp_servers.drawio.enabled=false") - 1] == "-c"
 
 
 def test_antigravity_cmd():

@@ -4,7 +4,7 @@ import asyncio
 
 from ..config import CLI_PATHS
 from ..types import AgentEvent, ModelInfo
-from .base import AgentAdapter, read_json_lines, write_json
+from .base import AgentAdapter, read_json_line, write_json
 
 
 def parse_models(raw: list[dict]) -> list[ModelInfo]:
@@ -35,6 +35,12 @@ def translate(msg: dict) -> AgentEvent | None:
 
 class ClaudeAdapter(AgentAdapter):
     name = "claude"
+    retry_fresh_session = True  # --resume 的会话不存在时进程直接退出
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._in_turn = False
+        self._interrupted = False
 
     def build_cmd(self) -> list[str]:
         tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else [])
@@ -45,7 +51,9 @@ class ClaudeAdapter(AgentAdapter):
                "--allowedTools", ",".join(tools),
                "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
                # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效
-               "--setting-sources", "project,local"]
+               "--setting-sources", "project,local",
+               # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束
+               "--strict-mcp-config"]
         if self.model:
             cmd += ["--model", self.model]
         if self.effort:
@@ -57,7 +65,6 @@ class ClaudeAdapter(AgentAdapter):
     async def start(self) -> None:
         self.proc = await self.procman.spawn(
             self.build_cmd(), self.workspace, {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}, label="claude")
-        self._lines = read_json_lines(self.proc.stdout).__aiter__()
         await write_json(self.proc, {"type": "control_request", "request_id": "init",
                                      "request": {"subtype": "initialize"}})
         while True:
@@ -69,10 +76,10 @@ class ClaudeAdapter(AgentAdapter):
                 return
 
     async def _next(self) -> dict:
-        try:
-            return await self._lines.__anext__()
-        except StopAsyncIteration:
-            raise ConnectionError("Claude 进程已退出") from None
+        msg = await read_json_line(self.proc.stdout)
+        if msg is None:
+            raise ConnectionError("Claude 进程已退出")
+        return msg
 
     def _capture(self, msg: dict) -> None:
         if msg.get("session_id"):
@@ -80,18 +87,26 @@ class ClaudeAdapter(AgentAdapter):
 
     async def send(self, text: str):
         await self.ensure_started()
-        await write_json(self.proc, {"type": "user",
-                                     "message": {"role": "user", "content": text}})
-        while True:
-            msg = await self._next()
-            self._capture(msg)
-            ev = translate(msg)
-            if ev:
-                yield ev
-                if ev.kind in ("done", "error"):
-                    return
+        self._interrupted = False
+        self._in_turn = True
+        try:
+            await write_json(self.proc, {"type": "user",
+                                         "message": {"role": "user", "content": text}})
+            while True:
+                msg = await self._next()
+                self._capture(msg)
+                ev = translate(msg)
+                if ev:
+                    if ev.kind == "error" and self._interrupted:
+                        ev = AgentEvent("error", "已中断")
+                    yield ev
+                    if ev.kind in ("done", "error"):
+                        return
+        finally:
+            self._in_turn = False
 
     async def interrupt(self) -> None:
-        if self.running:
+        if self.running and self._in_turn:
+            self._interrupted = True
             await write_json(self.proc, {"type": "control_request", "request_id": "interrupt",
                                          "request": {"subtype": "interrupt"}})

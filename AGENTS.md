@@ -50,17 +50,15 @@
   - `procman.py` + `watchdog.py`：AI 进程管理，退出/崩溃必清理
   - `room.py`：讨论室运行时；`discussion.py`：结构化讨论；`memory.py`：记忆；`store.py`：SQLite
   - `records.py`：按会话 ID 定位三家 AI 自己的聊天记录（删除讨论室时移入回收站或彻底删除）
-  - `server.py`：FastAPI 接口与 WebSocket
+  - `server.py`：FastAPI 接口与 WebSocket；`workspaces.py`：最近工作区列表与系统选文件夹
 - `web/`：功能版前端（接口见 `docs/api.md`，后续由 GPT 重做 UI）
 - `tests/`：pytest（不调用真实 AI）；`scripts/smoke.py`：真实连通测试（耗少量额度）
 - `docs/`：调研、设计、计划、协议笔记、接口文档
 
 ## 待办
 
-- [ ] 第一期端到端验收（真实 AI）：按计划 Task 16（设计 `docs/superpowers/specs/2026-11-26-discussion-room-design.md`，计划 `docs/superpowers/plans/2026-11-26-discussion-room.md`）
+- [ ] 由 Codex 进行 UI 优化（只改 `web/`，接口以 `docs/api.md` 为准；类名说明见 `docs/superpowers/plans/2026-11-27-phase1-feedback.md` Task 3）
 - [ ] 第二期协作写代码 / 第三期桌面打包 / 第四期增强功能
-- [ ] 第一版功能稳定后，由 GPT 重做 UI 设计
-- [ ] 输入框 @ 候选弹窗（随 GPT 重做 UI 一起做）
 
 ## 进度记录
 
@@ -71,3 +69,4 @@
 | 2026-11-26 | 设计 | 第一期讨论室设计文档定稿 | Claude |
 | 2026-11-27 | 第一期讨论室 | 适配器、群聊、/讨论、记忆、进程管理、功能版前端完成（待端到端验收） | Claude |
 | 2026-11-27 | 删除讨论室 | DELETE /api/rooms/{id}（可恢复 / permanent 彻底删除）与删除预览，清理记忆与三家聊天记录 | Claude |
+| 2026-11-27 | 验收反馈改进 | 用户试用验收通过；消息固定位置与左右布局、界面切换工作区、模型下拉、@ 和 / 即时候选 | Claude |

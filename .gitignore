@@ -3,3 +3,4 @@ __pycache__/
 .studio/
 *.pyc
 .DS_Store
+.claude/

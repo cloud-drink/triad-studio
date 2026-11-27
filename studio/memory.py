@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import time
@@ -12,6 +14,8 @@ from .config import AGENTS, DISPLAY
 TYPES = ("user", "feedback", "project", "reference")
 TAG_RE = re.compile(r"<memory\b([^>]*)>(.*?)</memory>", re.S)
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+ID_RE = re.compile(r"^\d{8}-[0-9a-f]{6}$")
+FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 
 @dataclass
@@ -39,8 +43,17 @@ def parse_tags(text: str) -> tuple[str, list[MemoryOp]]:
             ops.append(MemoryOp("add", mtype, None, content))
         return ""
 
-    clean = TAG_RE.sub(repl, text).strip()
-    return clean, ops
+    # 先把 ``` 围栏代码块换成占位符，避免执行 AI 引用的示例语法
+    fences: list[str] = []
+
+    def hide(m: re.Match) -> str:
+        fences.append(m.group(0))
+        return f"\x00FENCE{len(fences) - 1}\x00"
+
+    clean = TAG_RE.sub(repl, FENCE_RE.sub(hide, text))
+    for i, f in enumerate(fences):
+        clean = clean.replace(f"\x00FENCE{i}\x00", f)
+    return clean.strip(), ops
 
 
 def _summary(content: str) -> str:
@@ -61,21 +74,41 @@ class MemoryStore:
     # 文件读写
     @staticmethod
     def _write(path: Path, meta: dict, content: str) -> None:
-        head = "\n".join(f"{k}: {v}" for k, v in meta.items())
+        head = json.dumps(meta, ensure_ascii=False)
         path.write_text(f"---\n{head}\n---\n{content.strip()}\n", encoding="utf-8")
 
     @staticmethod
     def _read(path: Path) -> dict:
         raw = path.read_text(encoding="utf-8")
         _, head, body = raw.split("---\n", 2)
-        meta = dict(line.split(": ", 1) for line in head.strip().splitlines() if ": " in line)
+        meta = json.loads(head)
+        if not isinstance(meta, dict) or "id" not in meta:
+            raise ValueError("bad header")
         meta["content"] = body.strip()
         meta["created"] = float(meta.get("created", 0))
         meta["updated"] = float(meta.get("updated", meta["created"]))
         return meta
 
-    def _path(self, agent: str, mid: str) -> Path:
-        return self.root / agent / f"{mid}.md"
+    @classmethod
+    def _try_read(cls, path: Path) -> dict | None:
+        try:
+            return cls._read(path)
+        except (OSError, ValueError):
+            return None
+
+    def _path(self, agent: str, mid: str) -> Path | None:
+        """校验 agent/id 后返回路径；非法返回 None（防路径穿越）。"""
+        if agent not in AGENTS or not isinstance(mid, str) or not ID_RE.match(mid):
+            return None
+        p = self.root / agent / f"{mid}.md"
+        if not p.resolve().is_relative_to((self.root / agent).resolve()):
+            return None
+        return p
+
+    def _trash_path(self, agent: str, mid: str) -> Path | None:
+        if self._path(agent, mid) is None:
+            return None
+        return self.trash / f"{agent}__{mid}.md"
 
     def _reindex(self, agent: str) -> None:
         lines = [f"- {m['id']} ({m['type']}) {_summary(m['content'])}" for m in self.list(agent)]
@@ -95,7 +128,7 @@ class MemoryStore:
 
     def get(self, agent: str, mid: str) -> dict | None:
         p = self._path(agent, mid)
-        return self._read(p) if p.exists() else None
+        return self._try_read(p) if p and p.exists() else None
 
     def update(self, agent: str, mid: str, content: str) -> dict | None:
         m = self.get(agent, mid)
@@ -110,26 +143,29 @@ class MemoryStore:
 
     def delete(self, agent: str, mid: str) -> bool:
         p = self._path(agent, mid)
-        if not p.exists():
+        if p is None or not p.exists():
             return False
-        shutil.move(str(p), str(self.trash / f"{agent}__{mid}.md"))
+        dest = self._trash_path(agent, mid)
+        shutil.move(str(p), str(dest))
+        os.utime(dest, None)  # 30 天从进回收站起算
         self._reindex(agent)
         return True
 
     def restore(self, agent: str, mid: str) -> bool:
-        t = self.trash / f"{agent}__{mid}.md"
-        if not t.exists():
+        t = self._trash_path(agent, mid)
+        if t is None or not t.exists():
             return False
         shutil.move(str(t), str(self._path(agent, mid)))
         self._reindex(agent)
         return True
 
     def list(self, agent: str) -> list[dict]:
-        items = [self._read(p) for p in (self.root / agent).glob("*.md") if p.name != "MEMORY.md"]
-        return sorted(items, key=lambda m: m["created"])
+        items = [self._try_read(p) for p in (self.root / agent).glob("*.md") if p.name != "MEMORY.md"]
+        return sorted((m for m in items if m), key=lambda m: m["created"])
 
     def trash_list(self) -> list[dict]:
-        return sorted((self._read(p) for p in self.trash.glob("*.md")), key=lambda m: m["created"])
+        items = [self._try_read(p) for p in self.trash.glob("*.md")]
+        return sorted((m for m in items if m), key=lambda m: m["created"])
 
     def purge_trash(self, days: int = 30) -> None:
         cutoff = time.time() - days * 86400

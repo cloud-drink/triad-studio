@@ -67,3 +67,62 @@ def test_changes_since_and_purge(tmp_path):
         os.utime(f, (old, old))
     ms.purge_trash(30)
     assert ms.trash_list() == []
+
+
+def test_path_traversal_ids_rejected(tmp_path):
+    ms = MemoryStore(tmp_path)
+    victim = ms.add("codex", "user", "原文", "r")
+    evil = f"../codex/{victim['id']}"
+    assert ms.get("claude", evil) is None
+    assert ms.update("claude", evil, "篡改") is None
+    assert ms.delete("claude", evil) is False
+    assert ms.restore("claude", evil) is False
+    assert ms.get("codex", victim["id"])["content"] == "原文"
+    outside = tmp_path / "doc.md"
+    outside.write_text("keep", encoding="utf-8")
+    assert ms.update("claude", "../../doc", "x") is None
+    assert ms.delete("claude", "../doc") is False
+    assert outside.read_text() == "keep"
+    assert ms.get("nobody", victim["id"]) is None
+    assert ms.update("nobody", victim["id"], "x") is None
+    assert ms.delete("nobody", victim["id"]) is False
+    assert ms.restore("nobody", victim["id"]) is False
+
+
+def test_header_injection_room_name(tmp_path):
+    ms = MemoryStore(tmp_path)
+    m = ms.add("claude", "project", "正文", "room\ntype: reference\n---\nevil")
+    got = ms.list("claude")[0]
+    assert got["room"] == "room\ntype: reference\n---\nevil"
+    assert got["type"] == "project" and got["content"] == "正文"
+    assert isinstance(got["created"], float) and isinstance(got["updated"], float)
+    assert ms.get("claude", m["id"])["id"] == m["id"]
+
+
+def test_malformed_files_skipped(tmp_path):
+    ms = MemoryStore(tmp_path)
+    ms.add("claude", "user", "好的", "r")
+    (tmp_path / "claude" / "notes.md").write_text("手写笔记，没有头部", encoding="utf-8")
+    (tmp_path / ".trash" / "junk.md").write_text("---\nbad", encoding="utf-8")
+    assert len(ms.list("claude")) == 1
+    assert ms.trash_list() == []
+    assert "好的" in ms.index_text()
+    assert len(ms.changes_since(0)) == 1
+
+
+def test_trash_age_counts_from_deletion(tmp_path):
+    ms = MemoryStore(tmp_path)
+    m = ms.add("claude", "user", "旧", "r")
+    p = tmp_path / "claude" / f"{m['id']}.md"
+    old = time.time() - 40 * 86400
+    os.utime(p, (old, old))
+    ms.delete("claude", m["id"])
+    ms.purge_trash()
+    assert len(ms.trash_list()) == 1
+
+
+def test_parse_tags_ignores_code_fences():
+    text = '语法如下：\n```\n<memory type="user">示例</memory>\n```\n<memory type="user">真的</memory>'
+    clean, ops = parse_tags(text)
+    assert [o.content for o in ops] == ["真的"]
+    assert '<memory type="user">示例</memory>' in clean

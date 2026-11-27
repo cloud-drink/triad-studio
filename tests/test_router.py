@@ -54,3 +54,8 @@ def test_hop_counter():
     assert [h.step(2), h.step(2), h.step(2)] == [True, True, False]
     h.reset()
     assert h.step(2) is True
+
+
+def test_parse_mention_after_cjk_but_not_email():
+    assert parse_mentions("请@claude 看看") == ["claude"]
+    assert parse_mentions("联系 a@claude.com") == []

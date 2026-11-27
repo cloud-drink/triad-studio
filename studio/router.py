@@ -7,7 +7,7 @@ import re
 from .config import AGENTS, ALIASES, ALL_WORDS
 
 # @ 前面不能是字母数字（排除邮箱），后面取到非字母数字/汉字为止
-MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z]+|全部)")
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.])@([A-Za-z]+|全部)")
 
 ALL_ORDERS: list[tuple[str, ...]] = [
     p for n in (1, 2, 3) for p in itertools.permutations(AGENTS, n)

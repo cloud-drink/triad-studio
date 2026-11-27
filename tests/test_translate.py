@@ -1,0 +1,71 @@
+from studio.adapters import antigravity, claude, codex
+
+
+# Claude stream-json
+def test_claude_models():
+    raw = [{"value": "opus", "displayName": "Opus 5.5", "supportedEffortLevels": ["low", "max"]},
+           {"value": "claude-haiku-4-5", "displayName": "Haiku 4.5", "supportedEffortLevels": None}]
+    ms = claude.parse_models(raw)
+    assert [(m.id, m.name, m.efforts) for m in ms] == [
+        ("opus", "Opus 5.5", ["low", "max"]), ("claude-haiku-4-5", "Haiku 4.5", [])]
+
+
+def test_claude_translate():
+    delta = {"type": "stream_event", "event": {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "你好"}}}
+    tool = {"type": "stream_event", "event": {"type": "content_block_start",
+            "content_block": {"type": "tool_use", "name": "Read"}}}
+    ok = {"type": "result", "subtype": "success", "is_error": False, "result": "完整", "session_id": "s"}
+    bad = {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "额度已用完"}
+    assert claude.translate(delta).kind == "delta" and claude.translate(delta).text == "你好"
+    assert claude.translate(tool).kind == "tool" and claude.translate(tool).text == "Read"
+    assert claude.translate(ok).kind == "done" and claude.translate(ok).text == "完整"
+    assert claude.translate(bad).kind == "error" and "额度" in claude.translate(bad).text
+    assert claude.translate({"type": "system", "subtype": "init"}) is None
+
+
+# Codex app-server
+def test_codex_models_skip_hidden():
+    data = [{"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": False,
+             "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "max"}]},
+            {"id": "secret", "displayName": "x", "hidden": True, "supportedReasoningEfforts": []}]
+    ms = codex.parse_models(data)
+    assert [(m.id, m.name, m.efforts) for m in ms] == [("gpt-6.2-sol", "GPT-6.2-Sol", ["low", "max"])]
+
+
+def test_codex_translate():
+    t = codex.translate
+    assert t({"method": "item/agentMessage/delta", "params": {"delta": "hi"}}).text == "hi"
+    assert t({"method": "item/started", "params": {"item": {"type": "webSearch"}}}).kind == "tool"
+    assert t({"method": "item/started", "params": {"item": {"type": "agentMessage"}}}) is None
+    assert t({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}).kind == "done"
+    failed = t({"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "额度不足"}}}})
+    assert failed.kind == "error" and failed.text == "额度不足"
+    assert t({"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}}).kind == "error"
+    assert t({"method": "error", "params": {"error": {"message": "x"}, "willRetry": True}}) is None
+    assert t({"method": "error", "params": {"error": {"message": "x"}, "willRetry": False}}).kind == "error"
+    assert t({"method": "__closed__", "params": {}}).kind == "error"
+
+
+# Antigravity ACP
+def test_acp_models():
+    ms = antigravity.parse_models([{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}])
+    assert [(m.id, m.name, m.efforts) for m in ms] == [("gemini-4-neon-high", "Gemini 4 Neon (High)", [])]
+
+
+def test_acp_translate():
+    t = antigravity.translate
+    chunk = {"method": "session/update", "params": {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "嗨"}}}}
+    tool = {"method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "读取文件"}}}
+    other = {"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update"}}}
+    assert t(chunk).kind == "delta" and t(chunk).text == "嗨"
+    assert t(tool).kind == "tool" and t(tool).text == "读取文件"
+    assert t(other) is None
+    assert t({"method": "__closed__", "params": {}}).kind == "error"
+
+
+def test_acp_permission_rejects():
+    opts = [{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
+    assert antigravity.permission_answer(opts) == {"outcome": {"outcome": "selected", "optionId": "r"}}
+    assert antigravity.permission_answer([]) == {"outcome": {"outcome": "cancelled"}}

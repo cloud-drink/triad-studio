@@ -69,3 +69,32 @@ def test_acp_permission_rejects():
     opts = [{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
     assert antigravity.permission_answer(opts) == {"outcome": {"outcome": "selected", "optionId": "r"}}
     assert antigravity.permission_answer([]) == {"outcome": {"outcome": "cancelled"}}
+
+from pathlib import Path
+
+from studio.adapters import make_adapter
+
+
+def test_claude_cmd_readonly_and_resume():
+    a = make_adapter("claude", None, Path("/w"), session_id="s1", model="opus", effort="high", web=False)
+    cmd = a.build_cmd()
+    assert cmd[cmd.index("--permission-mode") + 1] == "plan"
+    assert cmd[cmd.index("--allowedTools") + 1] == "Read,Glob,Grep"
+    assert "Bash" in cmd[cmd.index("--disallowedTools") + 1]
+    assert cmd[cmd.index("--resume") + 1] == "s1"
+    assert cmd[cmd.index("--model") + 1] == "opus" and cmd[cmd.index("--effort") + 1] == "high"
+    assert cmd[cmd.index("--setting-sources") + 1] == "project,local"
+    web = make_adapter("claude", None, Path("/w"), web=True).build_cmd()
+    assert "WebSearch" in web[web.index("--allowedTools") + 1]
+    assert "--resume" not in web
+
+
+def test_codex_cmd_disables_memory():
+    cmd = make_adapter("codex", None, Path("/w"), web=True).build_cmd()
+    assert cmd[1] == "app-server"
+    assert "features.memories=false" in cmd and 'web_search="live"' in cmd
+    assert 'web_search="disabled"' in make_adapter("codex", None, Path("/w"), web=False).build_cmd()
+
+
+def test_antigravity_cmd():
+    assert make_adapter("antigravity", None, Path("/w")).build_cmd()[1:] == ["acp"]

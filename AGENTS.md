@@ -1,0 +1,62 @@
+# AGENTS.md — 协作开发约定
+
+本文件是本项目所有 AI（Claude / Codex / Gemini 等）协作开发的**统一约定 + 进度记录表**。
+任何 AI 开始工作前先读本文件，完成模块后在「进度记录」中追加一条。
+
+---
+
+## 1. 项目概况
+
+- 项目名称：AI 脑力工作室
+- 项目目标：本地 AI 工作室，在同一工作空间里通过 @ 给 Claude / Codex / Antigravity 发消息；核心是让三个 AI 自由讨论得出方案，也能协作写代码（串行/并行，并行要做文件隔离）。
+- 技术栈：Python（其余待定）
+- 调研资料：`docs/research.md`
+- **硬性要求**：
+  - 工作室退出（含崩溃、被强杀）时，必须结束它启动的所有 AI 进程及其子进程（MCP、后台命令等），不允许残留。
+  - 不做后台常驻或开机自启。
+
+## 2. 环境约定
+
+- Python 解释器：`/opt/homebrew/anaconda3/envs/ai-using/bin/python`（Python 3.13）
+- 安装包：`/opt/homebrew/anaconda3/envs/ai-using/bin/pip install <包名>`
+- 不要使用系统 Python 或其他 conda 环境。
+- AI CLI（均已用用户本人订阅登录，不用 API Key）：
+  - Claude：`claude`（`/opt/homebrew/bin/claude`）
+  - Codex：`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`（不在 PATH）
+  - Antigravity：`agy`（`~/.local/bin/agy`）
+- **依赖安装规则**：
+  - 小包（预计 < 100MB，含依赖）可直接安装，装完把包名补到 `requirements.txt`。
+  - 大包（≥ 100MB，如 torch、tensorflow、大型模型文件等）**必须先向用户汇报**（包名、大约体积、用途），得到同意后再装。
+
+## 3. 代码约定
+
+- **复用优先**：写新代码前先查看已有模块，能扩展/复用就不新建；避免功能重复、文件堆叠。
+- 通用逻辑抽到公共模块，不在多处复制粘贴。
+- 不再使用的代码直接删除，不留废弃副本（如 `xxx_v2.py`、`xxx_old.py`）。
+- 新增目录或核心模块时，在下方「目录结构」中简要更新一行。
+
+## 4. 进度记录规则
+
+- **只记录进度**：每完成一个具体模块/功能记一条，不记琐碎改动（改错字、调格式、小 bug 修复等不记）。
+- 每条一到两行，格式：`日期 | 模块 | 完成内容 | 记录者`
+- 未完成或待办事项写在「待办」中，完成后移到「进度记录」。
+
+---
+
+## 目录结构
+
+（随项目推进更新）
+
+## 待办
+
+- [ ] 第一期讨论室：按计划开发（设计 `docs/superpowers/specs/2026-11-26-discussion-room-design.md`，计划 `docs/superpowers/plans/2026-11-26-discussion-room.md`）
+- [ ] 第二期协作写代码 / 第三期桌面打包 / 第四期增强功能
+- [ ] 第一版功能稳定后，由 GPT 重做 UI 设计
+
+## 进度记录
+
+| 日期 | 模块 | 完成内容 | 记录者 |
+|------|------|----------|--------|
+| 2026-11-26 | 协作约定 | 创建 AGENTS.md | Claude |
+| 2026-11-26 | 调研 | GitHub 同类项目调研，见 docs/research.md | Claude |
+| 2026-11-26 | 设计 | 第一期讨论室设计文档定稿 | Claude |

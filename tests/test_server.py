@@ -35,7 +35,7 @@ def test_rooms_messages_flow(tmp_path):
         assert client.get("/api/rooms").json()[0]["name"] == "架构"
         assert client.post(f"/api/rooms/{room['id']}/messages", json={"text": "@codex hi"}).status_code == 202
         msgs = wait_for(lambda: [m for m in client.get(f"/api/rooms/{room['id']}/messages").json()
-                                 if m["author"] == "codex"])
+                                 if m["author"] == "codex" and m["status"] == "done"])
         assert msgs[0]["content"] == "codex 回复"
         assert client.post(f"/api/rooms/{room['id']}/stop").json() == {"ok": True}
 
@@ -277,7 +277,7 @@ def test_switch_workspace_shuts_down_old_and_serves_new(tmp_path, _isolated_rece
         room = client.post("/api/rooms", json={"name": "新室"}).json()
         client.post(f"/api/rooms/{room['id']}/messages", json={"text": "@codex hi"})
         wait_for(lambda: [m for m in client.get(f"/api/rooms/{room['id']}/messages").json()
-                          if m["author"] == "codex"])
+                          if m["author"] == "codex" and m["status"] == "done"])
         assert (b / ".studio" / "studio.db").is_file()
         # 切到同一个工作区：直接返回，不重建
         assert client.post("/api/workspace", json={"path": str(b) + "/"}).json()["current"] == str(b)
@@ -351,7 +351,7 @@ def test_switch_while_replying_ends_old_turns_and_processes(tmp_path, _isolated_
         room2 = client.post("/api/rooms", json={"name": "新"}).json()
         client.post(f"/api/rooms/{room2['id']}/messages", json={"text": "@codex hi"})
         wait_for(lambda: [m for m in client.get(f"/api/rooms/{room2['id']}/messages").json()
-                          if m["author"] == "codex"])
+                          if m["author"] == "codex" and m["status"] == "done"])
 
 
 def test_switch_closes_websockets_of_old_workspace(tmp_path, _isolated_recent):

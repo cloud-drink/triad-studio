@@ -4,6 +4,7 @@ import json
 import pytest
 
 from studio.hub import Hub
+from studio.types import AgentEvent
 
 
 def chats(studio, room_id):
@@ -386,6 +387,59 @@ async def test_reply_updates_reserved_row_in_place(make_studio):
     assert upd[0]["message"]["status"] == "done" and upd[0]["message"]["content"] == "codex 收到"
     types = [e["type"] for e in events]
     assert types.index("message_update") < types.index("turn_end")
+
+
+async def test_activity_streams_and_round_trips_without_changing_reply(make_studio):
+    from studio.types import ToolActivity
+
+    st = make_studio(lambda _a, _t: "")
+    room = st.room(st.store.create_room("r")["id"])
+    events = collect(st, room.id)
+    streaming, finish = asyncio.Event(), asyncio.Event()
+
+    async def send(_text):
+        yield AgentEvent("status", "正在分析")
+        yield AgentEvent("status", "正在分析")
+        yield AgentEvent("summary", "正在查看")
+        yield AgentEvent("summary", "接口")
+        yield AgentEvent("tool", "fileRead")
+        yield AgentEvent("tool", "读取文件", ToolActivity("read1", "读取文件", "running"))
+        yield AgentEvent("commentary", "我会先看接口定义。")
+        yield AgentEvent("tool", "README.md", ToolActivity("read1", state="done"))
+        streaming.set()
+        await finish.wait()
+        yield AgentEvent("delta", "这是正文")
+        yield AgentEvent("done")
+
+    room.adapter("codex").send = send
+    task = asyncio.create_task(room.run_turn("codex"))
+    await asyncio.wait_for(streaming.wait(), 5)
+    expected = [
+        {"kind": "phase", "text": "正在准备会话"},
+        {"kind": "phase", "text": "等待模型响应"},
+        {"kind": "status", "text": "正在分析"},
+        {"kind": "summary", "text": "正在查看接口"},
+        {"kind": "tool", "text": "fileRead"},
+        {"kind": "tool", "text": "README.md", "tool_id": "read1", "action": "读取文件", "state": "done", "revision": 2},
+        {"kind": "commentary", "text": "我会先看接口定义。"},
+    ]
+    try:
+        [live] = room.messages()
+        assert live["status"] == "streaming" and live["content"] == ""
+        assert live["meta"]["activity"] == expected
+        snapshots = [e for e in events if e["type"] == "activity"]
+        assert [(e["index"], e["text"]) for e in snapshots] == [
+            (1, "等待模型响应"), (2, "正在分析"), (3, "正在查看"), (3, "正在查看接口"), (4, "fileRead"),
+            (5, "读取文件"), (6, "我会先看接口定义。"), (5, "README.md"),
+        ]
+        assert all(e["message_id"] == live["id"] for e in snapshots)
+    finally:
+        finish.set()
+        assert await task == "这是正文"
+    [saved] = st.store.messages(room.id)
+    assert saved["meta"]["activity"] == [*expected, {"kind": "phase", "text": "开始输出回复"}]
+    assert saved["content"] == "这是正文"
+    assert not room.live_activity
 
 
 async def test_parallel_slots_keep_agent_order(make_studio):

@@ -21,6 +21,22 @@ CREATE TABLE IF NOT EXISTS agent_state(
   last_seen INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT,
   mem_seen REAL NOT NULL DEFAULT 0, PRIMARY KEY(room_id, agent));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS coding_tasks(
+  id TEXT PRIMARY KEY, room_id INTEGER NOT NULL, mode TEXT NOT NULL,
+  prompt TEXT NOT NULL, agents TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '{}',
+  agent_prompts TEXT NOT NULL DEFAULT '{}', permissions TEXT NOT NULL DEFAULT '{}',
+  rounds INTEGER NOT NULL DEFAULT 2,
+  status TEXT NOT NULL, base_ref TEXT, base_branch TEXT,
+  summary TEXT NOT NULL DEFAULT '', error TEXT,
+  created REAL NOT NULL, updated REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_coding_tasks_room ON coding_tasks(room_id, created DESC);
+CREATE TABLE IF NOT EXISTS coding_candidates(
+  task_id TEXT NOT NULL, agent TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coder',
+  branch TEXT, worktree_path TEXT,
+  status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+  files_json TEXT NOT NULL DEFAULT '[]', diff_stat TEXT NOT NULL DEFAULT '',
+  diff_text TEXT NOT NULL DEFAULT '', error TEXT, updated REAL NOT NULL,
+  PRIMARY KEY(task_id, agent));
 """.replace("ROOMS_COLS", ROOMS_COLS).replace("MESSAGES_COLS", MESSAGES_COLS)
 
 STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen")
@@ -51,6 +67,15 @@ class Store:
         for col, decl in MESSAGE_COLUMNS.items():
             if col not in have:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+        for table, col, decl in (
+            ("coding_tasks", "roles", "TEXT NOT NULL DEFAULT '{}'"),
+            ("coding_tasks", "agent_prompts", "TEXT NOT NULL DEFAULT '{}'"),
+            ("coding_tasks", "permissions", "TEXT NOT NULL DEFAULT '{}'"),
+            ("coding_candidates", "role", "TEXT NOT NULL DEFAULT 'coder'"),
+        ):
+            cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if cols and col not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         self.db.commit()
         for table, cols in (("rooms", ROOMS_COLS), ("messages", MESSAGES_COLS)):
             sql = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
@@ -184,12 +209,25 @@ class Store:
         return row[0]
 
     def finish_stale_streaming(self) -> int:
-        """启动时收尾上次遗留的 streaming 行：有内容→done；无内容→改为“回复中断”提示。"""
+        """启动时收尾上次遗留的 streaming 行和运行中的写代码任务。"""
         cur = self.db.execute(
             "UPDATE messages SET kind='system', content=?, status='done'"
             " WHERE status='streaming' AND content=''", (INTERRUPTED,))
         n = cur.rowcount
         n += self.db.execute("UPDATE messages SET status='done' WHERE status='streaming'").rowcount
+        now = time.time()
+        self.db.execute(
+            "UPDATE coding_candidates SET status='cancelled', updated=? WHERE status IN ('pending', 'running')",
+            (now,))
+        # 并行任务如果已有 ready 候选则转为待确认，其余运行中任务标为已中断
+        for row in self.db.execute("SELECT id FROM coding_tasks WHERE status='running'").fetchall():
+            has_ready = self.db.execute(
+                "SELECT 1 FROM coding_candidates WHERE task_id=? AND status='ready' LIMIT 1",
+                (row["id"],)).fetchone() is not None
+            self.db.execute(
+                "UPDATE coding_tasks SET status=?, error=COALESCE(error, ?), updated=? WHERE id=?",
+                ("awaiting_review" if has_ready else "cancelled",
+                 None if has_ready else "工作室上次退出时任务中断", now, row["id"]))
         self.db.commit()
         return n
 
@@ -256,3 +294,135 @@ class Store:
                 )
         self.db.commit()
         return self.get_settings()
+
+    # 第二期：协作写代码任务与候选分支
+    def _candidate_dict(self, row, include_diff: bool) -> dict:
+        d = {
+            "task_id": row["task_id"],
+            "agent": row["agent"],
+            "role": row["role"] or "coder",
+            "branch": row["branch"],
+            "worktree_path": row["worktree_path"],
+            "status": row["status"],
+            "summary": row["summary"],
+            "files": json.loads(row["files_json"] or "[]"),
+            "diff_stat": row["diff_stat"],
+            "error": row["error"],
+            "updated": row["updated"],
+        }
+        if include_diff:
+            d["diff_text"] = row["diff_text"]
+        return d
+
+    def _task_dict(self, row, include_diff: bool = False) -> dict:
+        order = {a: i for i, a in enumerate(AGENTS)}
+        cands = self.db.execute(
+            "SELECT * FROM coding_candidates WHERE task_id=?", (row["id"],)
+        ).fetchall()
+        agents = json.loads(row["agents"] or "[]")
+        roles = json.loads(row["roles"] or "{}")
+        agent_prompts = json.loads(row["agent_prompts"] or "{}") if "agent_prompts" in row.keys() else {}
+        permissions = json.loads(row["permissions"] or "{}") if "permissions" in row.keys() else {}
+        rank = {a: i for i, a in enumerate(agents)}
+        items = [self._candidate_dict(c, include_diff) for c in cands]
+        for it in items:
+            it["agent_prompt"] = agent_prompts.get(it["agent"], "")
+            it["permission"] = permissions.get(it["agent"])
+        items.sort(key=lambda c: (rank.get(c["agent"], 99), order.get(c["agent"], 99)))
+        return {
+            "id": row["id"],
+            "room_id": row["room_id"],
+            "mode": row["mode"],
+            "prompt": row["prompt"],
+            "agents": agents,
+            "roles": roles,
+            "agent_prompts": agent_prompts,
+            "permissions": permissions,
+            "rounds": row["rounds"],
+            "status": row["status"],
+            "base_ref": row["base_ref"],
+            "base_branch": row["base_branch"],
+            "summary": row["summary"],
+            "error": row["error"],
+            "created": row["created"],
+            "updated": row["updated"],
+            "candidates": items,
+        }
+
+    def create_coding_task(self, *, task_id: str, room_id: int, mode: str, prompt: str,
+                           agents: list[str], roles: dict[str, str] | None = None,
+                           agent_prompts: dict[str, str] | None = None,
+                           permissions: dict[str, str] | None = None,
+                           rounds: int = 2, base_ref: str | None = None,
+                           base_branch: str | None = None) -> dict:
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO coding_tasks(id, room_id, mode, prompt, agents, roles, agent_prompts, permissions, rounds, status, base_ref, base_branch, created, updated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, room_id, mode, prompt, json.dumps(agents, ensure_ascii=False),
+             json.dumps(roles or {}, ensure_ascii=False),
+             json.dumps(agent_prompts or {}, ensure_ascii=False),
+             json.dumps(permissions or {}, ensure_ascii=False),
+             rounds, "running", base_ref, base_branch, now, now),
+        )
+        self.db.commit()
+        return self.get_coding_task(task_id)
+
+    def get_coding_task(self, task_id: str, include_diff: bool = True) -> dict | None:
+        row = self.db.execute("SELECT * FROM coding_tasks WHERE id=?", (task_id,)).fetchone()
+        return self._task_dict(row, include_diff=include_diff) if row else None
+
+    def list_coding_tasks(self, room_id: int | None = None, limit: int = 50) -> list[dict]:
+        if room_id is not None:
+            rows = self.db.execute(
+                "SELECT * FROM coding_tasks WHERE room_id=? ORDER BY created DESC LIMIT ?",
+                (room_id, limit),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM coding_tasks ORDER BY created DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._task_dict(r, include_diff=False) for r in rows]
+
+    def update_coding_task(self, task_id: str, **fields) -> dict | None:
+        allowed = ("status", "base_ref", "base_branch", "summary", "error")
+        sets = {k: v for k, v in fields.items() if k in allowed}
+        sets["updated"] = time.time()
+        self.db.execute(
+            f"UPDATE coding_tasks SET {', '.join(f'{k}=?' for k in sets)} WHERE id=?",
+            (*sets.values(), task_id),
+        )
+        self.db.commit()
+        return self.get_coding_task(task_id, include_diff=False)
+
+    def upsert_coding_candidate(self, task_id: str, agent: str, **fields) -> None:
+        row = self.db.execute(
+            "SELECT * FROM coding_candidates WHERE task_id=? AND agent=?", (task_id, agent)
+        ).fetchone()
+        now = time.time()
+        cur = dict(row) if row else {
+            "task_id": task_id, "agent": agent, "role": "coder", "branch": None, "worktree_path": None,
+            "status": "pending", "summary": "", "files_json": "[]",
+            "diff_stat": "", "diff_text": "", "error": None, "updated": now,
+        }
+        if "files" in fields:
+            cur["files_json"] = json.dumps(fields.pop("files") or [], ensure_ascii=False)
+        for k in ("role", "branch", "worktree_path", "status", "summary", "diff_stat", "diff_text", "error"):
+            if k in fields:
+                cur[k] = fields[k]
+        cur["updated"] = now
+        self.db.execute(
+            "INSERT OR REPLACE INTO coding_candidates"
+            "(task_id, agent, role, branch, worktree_path, status, summary, files_json, diff_stat, diff_text, error, updated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, agent, cur["role"], cur["branch"], cur["worktree_path"], cur["status"], cur["summary"],
+             cur["files_json"], cur["diff_stat"], cur["diff_text"], cur["error"], cur["updated"]),
+        )
+        self.db.commit()
+
+    def delete_room_coding_tasks(self, room_id: int) -> None:
+        ids = [r["id"] for r in self.db.execute("SELECT id FROM coding_tasks WHERE room_id=?", (room_id,)).fetchall()]
+        for tid in ids:
+            self.db.execute("DELETE FROM coding_candidates WHERE task_id=?", (tid,))
+        self.db.execute("DELETE FROM coding_tasks WHERE room_id=?", (room_id,))
+        self.db.commit()

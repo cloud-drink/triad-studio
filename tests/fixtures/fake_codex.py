@@ -78,6 +78,10 @@ for line in sys.stdin:
             out({"id": mid, "result": {"turn": {"id": tid}}})
             continue  # 等 turn/interrupt
         out({"id": mid, "result": {"turn": {"id": tid}}})
+        if MODE == "summary":
+            assert p["summary"] == "auto"
+            out({"method": "item/reasoning/summaryTextDelta", "params": {
+                "threadId": th, "turnId": tid, "delta": "可读摘要"}})
         out({"method": "item/agentMessage/delta", "params": {"threadId": th, "turnId": tid, "delta": "新"}})
         out({"method": "turn/completed", "params": {"threadId": th, "turn": {"id": tid, "status": "completed"}}})
     elif method == "turn/interrupt":

@@ -49,19 +49,27 @@ class AgentAdapter(ABC):
     retry_fresh_session: bool = False
 
     def __init__(self, procman, workspace: Path, *, session_id: str | None = None,
-                 model: str | None = None, effort: str | None = None, web: bool = True):
+                 model: str | None = None, effort: str | None = None, web: bool = True,
+                 writable: bool = False, permission: str | None = None):
         self.procman = procman
         self.workspace = workspace
         self.session_id = session_id
         self.model = model
         self.effort = effort
         self.web = web
+        self.permission = permission if permission in ("read-only", "edit", "full") else (
+            "edit" if writable else "read-only"
+        )
         self.proc = None
         self._models: list[ModelInfo] = []
         self._restart = False
         self._start_lock = asyncio.Lock()
         # 原会话无法恢复、换了新会话时置 True；调用方提示用户“上下文已重置”后自行清掉
         self.context_reset = False
+
+    @property
+    def writable(self) -> bool:
+        return self.permission != "read-only"
 
     @property
     def running(self) -> bool:
@@ -108,6 +116,17 @@ class AgentAdapter(ABC):
         """联网开关写在启动参数里：记下来，下一条消息前按会话 ID 重启进程。"""
         self.web = web
         self._restart = True
+
+    def set_permission(self, permission: str) -> None:
+        """权限级别（read-only / edit / full）写在启动参数里：记下来，下一条消息前按会话 ID 重启进程。"""
+        if permission not in ("read-only", "edit", "full"):
+            raise ValueError(f"不支持的权限级别：{permission}")
+        self.permission = permission
+        self._restart = True
+
+    def set_writable(self, writable: bool) -> None:
+        """兼容接口：布尔开关映射到 edit / read-only。"""
+        self.set_permission("edit" if writable else "read-only")
 
     async def list_models(self) -> list[ModelInfo]:
         """已有模型列表就直接返回；否则仅在进程没在跑时启动（不理会待重启标记，免得打断正在进行的回合）。"""

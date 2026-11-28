@@ -3,8 +3,42 @@ from __future__ import annotations
 import asyncio
 
 from ..config import CLI_PATHS
-from ..types import AgentEvent, ModelInfo
+from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter, read_json_line, write_json
+
+TOOL_ACTIONS = {"Read": "读取文件", "Glob": "查找文件", "Grep": "搜索内容",
+                "WebSearch": "搜索网页", "WebFetch": "读取网页", "Bash": "运行命令",
+                "Edit": "修改文件", "Write": "写入文件", "NotebookEdit": "修改文件"}
+
+
+def tool_event(block: dict) -> AgentEvent:
+    name = block.get("name") or "调用工具"
+    args = block.get("input") or {}
+    subject = (args.get("file_path") or args.get("notebook_path") or args.get("command") or
+               args.get("query") or args.get("pattern") or args.get("url"))
+    detail = args.get("path") if subject else ""
+    return AgentEvent("tool", subject or name, ToolActivity(block.get("id") or "",
+                      TOOL_ACTIONS.get(name, "调用工具"), "running", detail or ""))
+
+
+def tool_updates(msg: dict):
+    kind = msg.get("type")
+    if kind not in ("assistant", "user"):
+        return
+    content = (msg.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if kind == "assistant" and block.get("type") in ("tool_use", "server_tool_use"):
+            yield tool_event(block)
+        elif kind == "user" and block.get("type") == "tool_result" and block.get("tool_use_id"):
+            state = "failed" if block.get("is_error") else "done"
+            yield AgentEvent("tool", tool=ToolActivity(block["tool_use_id"], state=state))
+        elif kind == "assistant" and block.get("type") in ("web_search_tool_result", "web_fetch_tool_result"):
+            result = block.get("content")
+            failed = isinstance(result, dict) and str(result.get("type", "")).endswith("_error")
+            yield AgentEvent("tool", tool=ToolActivity(block.get("tool_use_id") or "",
+                                                      state="failed" if failed else "done"))
 
 
 def parse_models(raw: list[dict]) -> list[ModelInfo]:
@@ -24,7 +58,9 @@ def translate(msg: dict) -> AgentEvent | None:
         if ev.get("type") == "content_block_start":
             block = ev.get("content_block") or {}
             if block.get("type") in ("tool_use", "server_tool_use"):
-                return AgentEvent("tool", block.get("name", ""))
+                return tool_event(block)
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                return AgentEvent("status", "正在分析")
         return None
     if t == "result":
         if msg.get("is_error") or msg.get("subtype") != "success":
@@ -43,17 +79,29 @@ class ClaudeAdapter(AgentAdapter):
         self._interrupted = False
 
     def build_cmd(self) -> list[str]:
-        tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else [])
+        perm = self.permission
         cmd = [CLI_PATHS["claude"], "-p",
                "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose", "--include-partial-messages",
-               "--permission-mode", "plan",
-               "--allowedTools", ",".join(tools),
-               "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
-               # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效
-               "--setting-sources", "project,local",
-               # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束
-               "--strict-mcp-config"]
+               "--verbose", "--include-partial-messages"]
+        if perm == "full":
+            cmd += ["--permission-mode", "bypassPermissions", "--setting-sources", "project,local"]
+        elif perm == "edit":
+            tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"] + (
+                ["WebSearch", "WebFetch"] if self.web else []
+            )
+            cmd += ["--permission-mode", "acceptEdits",
+                    "--allowedTools", ",".join(tools),
+                    "--setting-sources", "project,local",
+                    "--strict-mcp-config"]
+        else:
+            tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else [])
+            cmd += ["--permission-mode", "plan",
+                    "--allowedTools", ",".join(tools),
+                    "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
+                    # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效
+                    "--setting-sources", "project,local",
+                    # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束
+                    "--strict-mcp-config"]
         if self.model:
             cmd += ["--model", self.model]
         if self.effort:
@@ -95,6 +143,8 @@ class ClaudeAdapter(AgentAdapter):
             while True:
                 msg = await self._next()
                 self._capture(msg)
+                for update in tool_updates(msg):
+                    yield update
                 ev = translate(msg)
                 if ev:
                     if ev.kind == "error" and self._interrupted:

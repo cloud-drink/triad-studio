@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import prompts, records, trash
+from . import context, prompts, records, trash
 from .adapters import make_adapter
 from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
@@ -17,6 +17,7 @@ from .memory import CROSS_ROOM_TYPES, MemoryStore, parse_tags
 from .procman import ProcessManager
 from .router import HopCounter, ai_mentions, plan_recipients
 from .store import Store
+from .types import ToolActivity
 
 DELTA_CHAR_BUDGET = 12000  # 一次增量里聊天消息的字数上限，超出时省略最早的
 DELTA_MAX_ROWS = 300
@@ -61,6 +62,7 @@ class Studio:
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
         self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
+        self.coding_lock = asyncio.Lock()  # 串行化并行 worktree 的合并与清理
 
     def room(self, room_id: int) -> RoomRuntime:
         if self.closed or room_id in self.deleting:
@@ -206,6 +208,10 @@ class Studio:
                 await rt.close()
             finally:
                 self.rooms.pop(room_id, None)
+
+        from . import coding
+        await coding.cleanup_room_worktrees(self, room_id)
+        context.cleanup_dir(self.paths.context / f"room-{room_id}")
 
         trash_dir = None if permanent else self._trash_dir(room_id)
         sessions = {a: sid for a in AGENTS
@@ -457,11 +463,13 @@ class RoomRuntime:
         self.adapters: dict[str, AgentAdapter] = {}
         self.last_used: dict[str, float] = {}
         self.active: set[str] = set()
+        self.live_activity: dict[int, list[dict]] = {}
         self.lock = asyncio.Lock()
         self.cancelled = False
         self.stop_gen = 0  # 每次“停止”+1；排队等锁的消息发现它变了就不再触发回复
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
+        self.coding = None  # 进行中的 CodingRunState
         self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
         self.deleted = False
 
@@ -479,11 +487,14 @@ class RoomRuntime:
         return msg
 
     def _finish_slot(self, slot_id: int, agent: str, clean: str, error: str | None,
-                     stopped: bool, memory: list[dict] | None = None) -> None:
+                     stopped: bool, memory: list[dict] | None = None,
+                     activity: list[dict] | None = None) -> None:
         """收尾预留行：有文本→正文（出错记 meta.error）；无文本→原位改为系统提示。"""
         meta: dict = {}
         if memory:
             meta["memory"] = memory
+        if activity:
+            meta["activity"] = activity
         if clean:
             if error:
                 meta["error"] = error
@@ -495,30 +506,77 @@ class RoomRuntime:
         msg = self.s.store.update_message(slot_id, status="done", meta=meta, **fields)
         self.publish(type="message_update", message=msg)
 
-    def desired(self, agent: str) -> tuple[str | None, str | None, bool]:
-        """该 AI 应使用的 (模型, 强度, 联网)：讨论室自己的选择优先，其次是设置里的默认。"""
+    def _record_activity(self, slot: int, agent: str, activity: list[dict], kind: str, text: str,
+                         tool: ToolActivity | None = None) -> None:
+        if not isinstance(text, str):
+            return
+        previous = activity[-1] if activity else None
+        index = len(activity)
+        if tool:
+            matched = next((i for i, item in enumerate(activity)
+                            if tool.id and item.get("tool_id") == tool.id), None)
+            prior = activity[matched] if matched is not None else {}
+            if not text and not prior:
+                return
+            item = {**prior, "kind": "tool", "text": text.strip()[:4000] or prior.get("text", "")}
+            for key, value in (("tool_id", tool.id), ("action", tool.action),
+                               ("state", tool.state), ("detail", tool.detail)):
+                if isinstance(value, str) and value:
+                    item[key] = value[:4000] if key == "detail" else value
+            if item == prior:
+                return
+            item["revision"] = prior.get("revision", 0) + 1
+            if matched is not None:
+                index = matched
+        elif kind in ("summary", "commentary") and previous and previous["kind"] == kind:
+            item = {"kind": kind, "text": (previous["text"] + text)[:6000]}
+            index -= 1
+            if item == previous:
+                return
+        else:
+            item = {"kind": kind, "text": text[:6000] if kind in ("summary", "commentary") else text.strip()[:300]}
+            if not item["text"] or item == previous:
+                return
+        if index == len(activity):
+            activity.append(item)
+        else:
+            activity[index] = item
+        self.publish(type="activity", agent=agent, message_id=slot, index=index, **item)
+
+    def messages(self, after: int = 0) -> list[dict]:
+        messages = self.s.store.messages(self.id, after=after)
+        for message in messages:
+            if message["status"] == "streaming" and (activity := self.live_activity.get(message["id"])):
+                message["meta"]["activity"] = [item.copy() for item in activity]
+        return messages
+
+    def desired(self, agent: str) -> tuple[str | None, str | None, bool, str]:
+        """该 AI 应使用的 (模型, 强度, 联网, 权限级别)：讨论室自己的选择优先，其次是设置里的默认。"""
         st = self.s.store.agent_state(self.id, agent)
         cfg = self.settings()
         return (st["model"] or cfg["default_models"].get(agent),
                 st["effort"] or cfg["default_efforts"].get(agent),
-                bool(cfg["web_search"]))
+                bool(cfg["web_search"]),
+                cfg.get("permission_mode") or "read-only")
 
     def adapter(self, agent: str) -> AgentAdapter:
         if self.deleted or self.s.closed:
             raise RuntimeError("讨论室已删除或工作室已关闭")
         if agent not in self.adapters:
             st = self.s.store.agent_state(self.id, agent)
-            model, effort, web = self.desired(agent)
+            model, effort, web, perm = self.desired(agent)
             self.adapters[agent] = self.s.factory(
                 agent, self.s.procman, self.s.paths.workspace,
-                session_id=st["session_id"], model=model, effort=effort, web=web)
+                session_id=st["session_id"], model=model, effort=effort, web=web, permission=perm)
         return self.adapters[agent]
 
     def _sync_settings(self, agent: str, adapter: AgentAdapter) -> None:
-        """设置改动（联网、默认模型/强度）对已存在的适配器也生效：不同才应用，避免无谓重启。"""
-        model, effort, web = self.desired(agent)
+        """设置改动（联网、权限级别、默认模型/强度）对已存在的适配器也生效：不同才应用，避免无谓重启。"""
+        model, effort, web, perm = self.desired(agent)
         if adapter.web != web:
             adapter.set_web(web)
+        if adapter.permission != perm:
+            adapter.set_permission(perm)
         if (adapter.model, adapter.effort) != (model, effort):
             adapter.set_model(model, effort)
 
@@ -530,7 +588,7 @@ class RoomRuntime:
     def agent_info(self) -> list[dict]:
         out = []
         for a in AGENTS:
-            model, effort, _ = self.desired(a)
+            model, effort, _, _ = self.desired(a)
             out.append({"id": a, "name": DISPLAY[a], "model": model, "effort": effort,
                         "running": a in self.adapters and self.adapters[a].running,
                         "busy": a in self.active})
@@ -545,17 +603,27 @@ class RoomRuntime:
         return self.stop_gen, self.s.stop_gen
 
     def chat_delta(self, agent: str, after: int, upto: int | None = None) -> list[str]:
-        """agent 没看过的聊天消息（after < id <= upto），按字数预算保留最新的。"""
+        """agent 没看过的聊天消息（after < id <= upto）：
+        单条超长或含大段代码块的消息先归档到 .studio/context/room-<id>/ 再保留头尾要点与读取路径，
+        整体再按字数预算保留最新的，避免把大段源码反复塞进下游上下文。"""
         rows, total = self.s.store.recent_chats(self.id, after, upto, exclude_author=agent,
                                                 limit=DELTA_MAX_ROWS)
+        archive_dir = self.s.paths.context / f"room-{self.id}"
         lines: list[str] = []
         used = 0
         for m in reversed(rows):
             label = "你" if m["author"] == "user" else DISPLAY.get(m["author"], m["author"])
-            line = prompts.chat_line(label, m["content"])
+            body = context.compact_text(
+                m["content"],
+                archive_dir=archive_dir,
+                workspace=self.s.paths.workspace,
+                rel_name=f"msg-{m['id']}.md",
+                limit=context.CHAT_MSG_COMPACT_LIMIT,
+            )
+            line = prompts.chat_line(label, body)
             if lines and used + len(line) > DELTA_CHAR_BUDGET:
                 break
-            if len(line) > DELTA_CHAR_BUDGET:  # 单条就超预算：截断
+            if len(line) > DELTA_CHAR_BUDGET:  # 兜底
                 line = line[:DELTA_CHAR_BUDGET] + "…（已截断）"
             lines.append(line)
             used += len(line)
@@ -574,8 +642,9 @@ class RoomRuntime:
         st = self.s.store.agent_state(self.id, agent)
         parts = []
         if first or not st["session_id"]:
+            cfg = self.settings()
             parts.append(prompts.preamble(agent, self.name, self.memory_index(),
-                                          self.settings()["web_search"]))
+                                          cfg["web_search"], cfg.get("permission_mode", "read-only")))
         else:
             fresh = [m for m in self.s.memory.changes_since(st["mem_seen"]) if m.get("agent") != agent]
             if fresh:
@@ -606,14 +675,17 @@ class RoomRuntime:
         """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。
         upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。
         第一次 await 之前就预留消息行，所以并行回合里各行顺序 = 调用顺序，与谁先完成无关。"""
-        slot = self.post(agent, "chat", "", status="streaming")["id"]
+        activity = [{"kind": "phase", "text": "正在准备会话"}]
+        slot = self.post(agent, "chat", "", status="streaming", meta={"activity": activity.copy()})["id"]
         self.active.add(agent)
         self.publish(type="turn_start", agent=agent, message_id=slot)
         chunks: list[str] = []
+        self.live_activity[slot] = activity
         error = None
         stopped = False
         sent_upto = None  # 输入真正发出后才记下；没发出去就不推进 last_seen
         finished = False  # 收到 done 事件
+        streaming_answer = False
         gen = None
         adapter = None
         started_at = time.time()
@@ -637,6 +709,7 @@ class RoomRuntime:
                 raise _Stopped
             sent_upto = snap
             gen = adapter.send(text).__aiter__()
+            self._record_activity(slot, agent, activity, "phase", "等待模型响应")
             while True:
                 try:
                     ev = await asyncio.wait_for(gen.__anext__(), timeout)
@@ -648,10 +721,17 @@ class RoomRuntime:
                     await adapter.close()
                     break
                 if ev.kind == "delta":
+                    if not streaming_answer and ev.text.strip():
+                        streaming_answer = True
+                        self._record_activity(slot, agent, activity, "phase", "开始输出回复")
                     chunks.append(ev.text)
                     self.publish(type="delta", agent=agent, text=ev.text, message_id=slot)
                 elif ev.kind == "tool":
-                    self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)
+                    if ev.text:
+                        self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)
+                    self._record_activity(slot, agent, activity, ev.kind, ev.text, ev.tool)
+                elif ev.kind in ("status", "summary", "commentary"):
+                    self._record_activity(slot, agent, activity, ev.kind, ev.text)
                 elif ev.kind == "error":
                     error = ev.text
                     break
@@ -659,6 +739,7 @@ class RoomRuntime:
                     finished = True
                     if not chunks and ev.text:
                         chunks.append(ev.text)
+                        self._record_activity(slot, agent, activity, "phase", "已收到完整回复")
                     break
         except _Stopped:
             stopped = True
@@ -668,7 +749,7 @@ class RoomRuntime:
                 if adapter is not None and adapter.session_id:  # 第一轮被打断也要记下会话 ID（删除时要找记录）
                     self.s.store.update_agent_state(self.id, agent, session_id=adapter.session_id)
             finally:
-                self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True)
+                self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True, activity=activity)
                 self.publish(type="turn_end", agent=agent)
             raise
         except Exception as e:  # 进程崩溃、断线等
@@ -683,6 +764,7 @@ class RoomRuntime:
                     pass
             self.active.discard(agent)
             self.last_used[agent] = time.time()
+            self.live_activity.pop(slot, None)
         clean, ops = parse_tags("".join(chunks))
         memory = None
         try:
@@ -696,7 +778,127 @@ class RoomRuntime:
         except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
             error = error or f"保存失败：{str(e) or type(e).__name__}"
         finally:  # 预留行无论如何都要收尾，不能停在 streaming
-            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory)
+            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory, activity)
+            self.publish(type="turn_end", agent=agent)
+        return clean or None
+
+    async def run_coding_turn(self, agent: str, prompt: str, *, cwd: Path, writable: bool = False,
+                              permission: str | None = None, state=None,
+                              phase_label: str | None = None,
+                              fallback_prompt: str | None = None) -> str | None:
+        """协作写代码专用回合：按指定目录与权限启停进程，结束后必关闭。
+        同一任务内（state.sessions）自动按 session_id 续聊以省去重复上下文；若原会话无法恢复则回退至 fallback_prompt。"""
+        if self.deleted or self.s.closed:
+            return None
+        eff_perm = permission or ("edit" if writable else "read-only")
+        prev_sid = None
+        if state is not None and hasattr(state, "sessions"):
+            saved = state.sessions.get(agent)
+            if saved and saved[1] == cwd and saved[2] == eff_perm:
+                prev_sid = saved[0]
+        activity = [{"kind": "phase", "text": "正在准备协作代码环境"}]
+        slot = self.post(agent, "chat", "", status="streaming", meta={"activity": activity.copy()})["id"]
+        self.active.add(agent)
+        self.publish(type="turn_start", agent=agent, message_id=slot)
+        chunks: list[str] = []
+        self.live_activity[slot] = activity
+        error = None
+        stopped = False
+        streaming_answer = False
+        gen = None
+        adapter = None
+        try:
+            model, effort, web, _ = self.desired(agent)
+            timeout = self.settings()["turn_timeout_sec"]
+            adapter = self.s.factory(
+                agent, self.s.procman, cwd,
+                session_id=prev_sid, model=model, effort=effort, web=web,
+                writable=eff_perm != "read-only", permission=eff_perm,
+            )
+            if state is not None:
+                state.adapters[agent] = adapter
+            try:
+                await asyncio.wait_for(adapter.ensure_started(), timeout)
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"启动超过 {timeout} 秒没有完成") from None
+            if self.cancelled or (state is not None and state.cancelled):
+                raise _Stopped
+            # 若期望续聊但 CLI 未能恢复原会话，自动回退到带完整上下文的 fallback_prompt
+            active_prompt = prompt
+            if prev_sid and getattr(adapter, "context_reset", False) and fallback_prompt:
+                active_prompt = fallback_prompt
+            gen = adapter.send(active_prompt).__aiter__()
+            self._record_activity(
+                slot, agent, activity, "phase",
+                phase_label or ("正在编写与检查代码" if eff_perm != "read-only" else "正在分析与评审"),
+            )
+            while True:
+                try:
+                    ev = await asyncio.wait_for(gen.__anext__(), timeout)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    error = f"超过 {timeout} 秒没有输出，已中断"
+                    await adapter.interrupt()
+                    break
+                if ev.kind == "delta":
+                    if not streaming_answer and ev.text.strip():
+                        streaming_answer = True
+                        self._record_activity(slot, agent, activity, "phase", "开始输出说明")
+                    chunks.append(ev.text)
+                    self.publish(type="delta", agent=agent, text=ev.text, message_id=slot)
+                elif ev.kind == "tool":
+                    if ev.text:
+                        self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)
+                    self._record_activity(slot, agent, activity, ev.kind, ev.text, ev.tool)
+                elif ev.kind in ("status", "summary", "commentary"):
+                    self._record_activity(slot, agent, activity, ev.kind, ev.text)
+                elif ev.kind == "error":
+                    error = ev.text
+                    break
+                elif ev.kind == "done":
+                    if not chunks and ev.text:
+                        chunks.append(ev.text)
+                        self._record_activity(slot, agent, activity, "phase", "已收到完整回复")
+                    break
+        except _Stopped:
+            stopped = True
+        except asyncio.CancelledError:
+            self.active.discard(agent)
+            self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "任务被中断", True, activity=activity)
+            self.publish(type="turn_end", agent=agent)
+            raise
+        except Exception as e:
+            error = str(e) or type(e).__name__
+        finally:
+            if (state is not None and hasattr(state, "sessions") and adapter is not None
+                    and adapter.session_id and not stopped and not error
+                    and not self.cancelled and not state.cancelled):
+                state.sessions[agent] = (adapter.session_id, cwd, eff_perm)
+            if gen is not None:
+                try:
+                    await gen.aclose()
+                except Exception:
+                    pass
+            if state is not None:
+                state.adapters.pop(agent, None)
+            if adapter is not None:
+                try:
+                    await adapter.close()
+                except Exception:
+                    pass
+            self.active.discard(agent)
+            self.last_used[agent] = time.time()
+            self.live_activity.pop(slot, None)
+        clean, ops = parse_tags("".join(chunks))
+        memory = None
+        try:
+            if ops:
+                memory = self.s.memory.apply(agent, ops, self.name, self.id)
+        except Exception as e:
+            error = error or f"保存失败：{str(e) or type(e).__name__}"
+        finally:
+            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled or state.cancelled, memory, activity)
             self.publish(type="turn_end", agent=agent)
         return clean or None
 
@@ -728,6 +930,20 @@ class RoomRuntime:
             finally:
                 if self.discussion is state:
                     self.discussion = None
+            return
+        from . import coding, worktree
+        parsed_code = coding.parse_coding_command(text)
+        if parsed_code is not None:
+            mode, body, agents, rounds = parsed_code
+            self.post("user", "chat", text)
+            if not body:
+                self.post("system", "system",
+                          "用法：/写代码 任务 [@claude @codex] [轮数=2]  |  /领导写代码 任务 [@老大 @成员] [轮数=3]  |  /并行写代码 任务 [@claude @codex]")
+                return
+            try:
+                await coding.start_coding_task(self, mode, body, agents, rounds)
+            except (ValueError, worktree.GitError) as e:
+                self.post("system", "system", f"无法启动协作写代码：{e}")
             return
         self.post("user", "chat", text)
         async with self.lock:
@@ -764,8 +980,16 @@ class RoomRuntime:
         self.stop_gen += 1
         if self.discussion is not None:
             self.discussion.cancelled = True
+        if self.coding is not None:
+            self.coding.cancelled = True
+            for ad in list(self.coding.adapters.values()):
+                try:
+                    await ad.interrupt()
+                except Exception:
+                    pass
         for a in list(self.active):
-            await self.adapters[a].interrupt()
+            if a in self.adapters:
+                await self.adapters[a].interrupt()
 
     async def reap_idle(self, minutes: float) -> None:
         now = time.time()
@@ -774,4 +998,5 @@ class RoomRuntime:
                 await ad.close()
 
     async def close(self) -> None:
-        await asyncio.gather(*(ad.close() for ad in list(self.adapters.values())))
+        extra = list(self.coding.adapters.values()) if self.coding is not None else []
+        await asyncio.gather(*(ad.close() for ad in [*list(self.adapters.values()), *extra]))

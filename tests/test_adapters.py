@@ -85,6 +85,47 @@ async def test_acp_failed_start_leaves_no_process(pm, fake, tmp_path):
     assert a.proc is None and pm.procs == {}
 
 
+@pytest.mark.parametrize("mode", ["denied_empty", "denied_cancelled", "denied_error"])
+async def test_acp_permission_denial_falls_back_once_in_same_session(pm, fake, tmp_path, mode):
+    rec = fake("antigravity", mode)
+    adapter = make_adapter("antigravity", pm, tmp_path)
+    events = await collect(adapter.send("回答我的问题"))
+    assert [(e.kind, e.text) for e in events] == [
+        ("status", "正在分析"), ("tool", "模拟命令"), ("status", "工具权限已拒绝"),
+        ("status", "工具不可用，正在改用文字回答"), ("delta", "补充的文字回答"), ("done", ""),
+    ]
+    prompts = [r["params"] for r in rec() if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2 and prompts[0]["sessionId"] == prompts[1]["sessionId"]
+    assert "不要调用工具" in prompts[1]["prompt"][0]["text"]
+    answer = next(r["permission_answer"] for r in rec() if "permission_answer" in r)
+    assert answer == ({"outcome": "cancelled"} if mode == "denied_cancelled"
+                      else {"outcome": "selected", "optionId": "reject"})
+
+
+@pytest.mark.parametrize(("mode", "sent", "last_kind"), [
+    ("denied_recovers", 1, "done"), ("denied_twice", 2, "error"),
+])
+async def test_acp_permission_does_not_repeat_an_answer_or_retry_indefinitely(pm, fake, tmp_path, mode, sent, last_kind):
+    rec = fake("antigravity", mode)
+    adapter = make_adapter("antigravity", pm, tmp_path)
+    events = await collect(adapter.send("问题"))
+    assert events[-1].kind == last_kind
+    if last_kind == "done":
+        assert [e.text for e in events if e.kind == "delta"] == ["原回合已回退到文字"]
+    assert sum(r.get("method") == "session/prompt" for r in rec()) == sent
+
+
+async def test_acp_explicit_stop_after_permission_denial_never_retries(pm, fake, tmp_path):
+    rec = fake("antigravity", "denied_wait_cancel")
+    adapter = make_adapter("antigravity", pm, tmp_path)
+    async with asyncio.timeout(8):
+        async for event in adapter.send("问题"):
+            if event.text == "工具权限已拒绝":
+                await adapter.interrupt()
+    assert (event.kind, event.text) == ("error", "已中断")
+    assert sum(r.get("method") == "session/prompt" for r in rec()) == 1
+
+
 # B2：恢复会话失败 → 换新会话并标记 context_reset
 async def test_claude_unknown_resume_falls_back(pm, fake, tmp_path):
     rec = fake("claude")
@@ -177,6 +218,13 @@ async def test_codex_ignores_late_notifications(pm, fake, tmp_path):
     evs = await collect(a.send("第二轮"))
     assert [(e.kind, e.text) for e in evs] == [("delta", "新"), ("done", "")]
     await a.close()
+
+
+async def test_codex_requests_and_streams_readable_summary(pm, fake, tmp_path):
+    fake("codex", "summary")
+    adapter = make_adapter("codex", pm, tmp_path)
+    events = await collect(adapter.send("请比较方案"))
+    assert [(e.kind, e.text) for e in events] == [("summary", "可读摘要"), ("delta", "新"), ("done", "")]
 
 
 async def test_codex_interrupt_before_turn_id(pm, fake, tmp_path):

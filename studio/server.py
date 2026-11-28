@@ -7,21 +7,23 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import trash, workspaces
-from .config import AGENTS, DISPLAY, default_settings
+from . import coding, trash, workspaces, worktree
+from .config import AGENTS, DISPLAY, PERMISSION_MODES, default_settings
 from .discussion import conclusion_info, read_conclusion
 from .room import RoomMismatch, Studio
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 MODELS_TIMEOUT = 120
-SETTING_CHOICES = {"summarizer": AGENTS, "random_mode": ("multi", "single")}
+SETTING_CHOICES = {"summarizer": AGENTS, "random_mode": ("multi", "single"), "permission_mode": PERMISSION_MODES}
 DEFAULT_HOSTS = ("127.0.0.1", "localhost")
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_TEXT = 20000
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+               ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".svg": "image/svg+xml"}
 WS_SWITCHED = 1012  # 切换工作区后关闭旧连接用的 WebSocket 关闭码（Service Restart）
 
 
@@ -196,7 +198,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
         return cur().store.create_room(name)
 
     def check_workspace(s: Studio, workspace: str | None) -> None:
-        """改动类操作要带上前端以为的工作区；不对（已切换）直接 409。"""
+        """核对前端请求所指的工作区；已切换时直接返回 409。"""
         if workspace is None or not workspaces.same_path(workspace, s.paths.workspace):
             raise HTTPException(409, "工作区已切换，请刷新后再操作")
 
@@ -229,9 +231,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(409, "讨论室已变化（名字或创建时间对不上），请刷新后再删除") from None
 
     @app.get("/api/rooms/{room_id}/messages")
-    def messages(room_id: int, after: int = 0):
-        room_or_404(room_id)
-        return cur().store.messages(room_id, after=after)
+    async def messages(room_id: int, after: int = 0):
+        return room_or_404(room_id).messages(after=after)
 
     @app.post("/api/rooms/{room_id}/messages", status_code=202)
     async def send(room_id: int, payload: dict = Body(...)):
@@ -326,6 +327,28 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(404, "回收区里没有这条记忆")
         return {"ok": True}
 
+    @app.get("/api/workspace/image")
+    def workspace_image(request: Request, workspace: str, path: str = Query(max_length=4096)):
+        if (request.headers.get("sec-fetch-site") != "same-origin" or
+                request.headers.get("sec-fetch-dest") != "image"):
+            raise HTTPException(403, "请在工作室内预览图片")
+        s = cur()
+        check_workspace(s, workspace)
+        root = s.paths.workspace.resolve()
+        try:
+            image = (root / path).resolve(strict=True)
+            relative = image.relative_to(root)
+            media_type = IMAGE_TYPES.get(image.suffix.lower())
+            if not media_type or any(part.startswith(".") for part in relative.parts) or not image.is_file():
+                raise ValueError
+        except (OSError, ValueError, RuntimeError):
+            raise HTTPException(404, "工作区图片不存在") from None
+        return FileResponse(image, media_type=media_type, headers={
+            "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+        })
+
     @app.get("/api/conclusions")
     def conclusions():
         items = (conclusion_info(p) for p in cur().paths.conclusions.glob("*.md"))
@@ -396,6 +419,105 @@ def create_app(workspace: Path, studio: Studio | None = None,
         with trash_errors():
             trash.purge_conclusion(s.paths.conclusions, name)
         return {"ok": True}
+
+    # 第二期：协作写代码（串行写代码 / 并行 git worktree）
+    @app.get("/api/coding/git")
+    async def coding_git():
+        return await worktree.git_info(cur().paths.workspace)
+
+    @app.get("/api/coding/tasks")
+    def coding_tasks(room_id: int | None = None):
+        return cur().store.list_coding_tasks(room_id=room_id)
+
+    @app.get("/api/coding/tasks/{task_id}")
+    def coding_task_detail(task_id: str):
+        task = cur().store.get_coding_task(task_id, include_diff=True)
+        if not task:
+            raise HTTPException(404, "协作写代码任务不存在")
+        return task
+
+    @app.post("/api/coding/tasks", status_code=202)
+    async def create_coding_task(payload: dict = Body(...)):
+        s = cur()
+        check_workspace(s, payload.get("workspace"))
+        room_id = payload.get("room_id")
+        if not isinstance(room_id, int) or isinstance(room_id, bool):
+            raise HTTPException(422, "room_id 必须是整数")
+        room = room_or_404(room_id, s)
+        mode = str(payload.get("mode") or "")
+        prompt = str(payload.get("prompt") or "")
+        if len(prompt.strip()) > MAX_TEXT:
+            raise HTTPException(413, f"任务描述太长（上限 {MAX_TEXT} 字）")
+        agents = payload.get("agents")
+        if agents is not None and (not isinstance(agents, list) or not all(isinstance(a, str) for a in agents)):
+            raise HTTPException(422, "agents 必须是 AI 名称列表")
+        roles = payload.get("roles")
+        if roles is not None and (not isinstance(roles, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in roles.items()
+        )):
+            raise HTTPException(422, "roles 必须是 {agent: role} 字典")
+        agent_prompts = payload.get("agent_prompts")
+        if agent_prompts is not None:
+            if not isinstance(agent_prompts, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in agent_prompts.items()
+            ):
+                raise HTTPException(422, "agent_prompts 必须是 {agent: string} 字典")
+            if any(len(v.strip()) > MAX_TEXT for v in agent_prompts.values()):
+                raise HTTPException(413, f"单个 AI 的任务或提示词太长（上限 {MAX_TEXT} 字）")
+        permissions = payload.get("permissions")
+        if permissions is not None and (not isinstance(permissions, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in permissions.items()
+        )):
+            raise HTTPException(422, "permissions 必须是 {agent: permission} 字典")
+        leader = payload.get("leader")
+        if leader is not None and not isinstance(leader, str):
+            raise HTTPException(422, "leader 必须是 AI 名称字符串")
+        rounds = payload.get("rounds", 3 if mode == "leader" else 2)
+        if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1 or rounds > 5:
+            raise HTTPException(422, "rounds 必须是 1 到 5 的整数")
+        try:
+            return await coding.start_coding_task(
+                room, mode, prompt, agents, rounds,
+                roles=roles, agent_prompts=agent_prompts,
+                permissions=permissions, leader=leader, announce_user=True,
+            )
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        except worktree.GitError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/coding/tasks/{task_id}/candidates/{agent}/merge")
+    async def coding_merge(task_id: str, agent: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        agent_or_404(agent)
+        try:
+            return await coding.merge_candidate(s, task_id, agent)
+        except KeyError:
+            raise HTTPException(404, "任务或候选分支不存在") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        except worktree.GitError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/coding/tasks/{task_id}/candidates/{agent}/discard")
+    async def coding_discard(task_id: str, agent: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        agent_or_404(agent)
+        try:
+            return await coding.discard_candidate(s, task_id, agent)
+        except KeyError:
+            raise HTTPException(404, "任务或候选分支不存在") from None
+
+    @app.post("/api/coding/tasks/{task_id}/cleanup")
+    async def coding_cleanup(task_id: str, workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        try:
+            return await coding.cleanup_task(s, task_id)
+        except KeyError:
+            raise HTTPException(404, "任务不存在") from None
 
     @app.get("/api/workspaces")
     def get_workspaces():

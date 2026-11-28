@@ -8,12 +8,18 @@ import tomllib
 from pathlib import Path
 
 from ..config import CLI_PATHS
-from ..types import AgentEvent, ModelInfo
+from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
 
 
-TOOL_ITEMS = ("commandExecution", "webSearch", "mcpToolCall", "fileChange")
+TOOL_ITEMS = {
+    "commandExecution": "运行命令", "webSearch": "搜索网页", "mcpToolCall": "调用工具",
+    "dynamicToolCall": "调用工具", "fileChange": "修改文件", "imageView": "查看图片",
+    "imageGeneration": "生成图片", "collabAgentToolCall": "协作任务",
+}
+TOOL_STATES = {"inProgress": "running", "completed": "done", "failed": "failed",
+               "declined": "declined", "interrupted": "interrupted"}
 # codex -c 的点分路径不支持带引号的键，只能写裸名（插件键形如 name@market）
 MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_@-]+$")
 
@@ -57,15 +63,62 @@ def parse_models(data: list[dict]) -> list[ModelInfo]:
             for m in data if not m.get("hidden")]
 
 
-def translate(note: dict) -> AgentEvent | None:
+def tool_event(item: dict, completed: bool) -> AgentEvent:
+    kind = item["type"]
+    title, detail = "", ""
+    state = TOOL_STATES.get(item.get("status"), "done" if completed else "running")
+    if kind == "commandExecution":
+        title = item.get("command") or ""
+        if (code := item.get("exitCode")) is not None:
+            detail = f"退出码 {code}"
+            if code != 0 and state == "done":
+                state = "failed"
+    elif kind == "fileChange":
+        changes = item.get("changes") or []
+        titles = {"add": "新增", "update": "编辑", "delete": "删除"}
+        lines = []
+        for change in changes[:30]:
+            operation = change.get("kind") or {}
+            path = change.get("path") or ""
+            if moved := operation.get("move_path"):
+                path += f" → {moved}"
+            lines.append(f"{titles.get(operation.get('type'), '修改')} {path}")
+        if len(changes) > 30:
+            lines.append(f"另有 {len(changes) - 30} 个文件")
+        title, _, detail = "\n".join(lines).partition("\n")
+    elif kind == "webSearch":
+        title = item.get("query") or ""
+    elif kind in ("imageView", "imageGeneration"):
+        title = item.get("path") or item.get("savedPath") or ""
+        if item.get("failure"):
+            state = "failed"
+    else:
+        title = "/".join(filter(None, (item.get("server") or item.get("namespace"), item.get("tool"))))
+    action = TOOL_ITEMS[kind]
+    return AgentEvent("tool", title or action, ToolActivity(item.get("id") or "", action, state, detail))
+
+
+def translate(note: dict, commentary: set[str] | None = None) -> AgentEvent | None:
     method = note.get("method")
     p = note.get("params") or {}
     if method == "item/agentMessage/delta":
-        return AgentEvent("delta", p.get("delta", ""))
-    if method == "item/started":
+        return AgentEvent("commentary" if commentary and p.get("itemId") in commentary else "delta",
+                          p.get("delta", ""))
+    if method == "item/reasoning/summaryTextDelta":
+        return AgentEvent("summary", p.get("delta", ""))
+    if method == "item/reasoning/summaryPartAdded" and p.get("summaryIndex"):
+        return AgentEvent("summary", "\n\n")
+    if method in ("item/started", "item/completed"):
         item = p.get("item") or {}
+        if method == "item/started" and item.get("type") == "reasoning":
+            return AgentEvent("status", "正在分析")
+        if commentary is not None and item.get("type") == "agentMessage":
+            if method == "item/started" and item.get("phase") == "commentary" and item.get("id"):
+                commentary.add(item["id"])
+            elif method == "item/completed":
+                commentary.discard(item.get("id"))
         if item.get("type") in TOOL_ITEMS:
-            return AgentEvent("tool", item.get("type"))
+            return tool_event(item, method == "item/completed")
         return None
     if method == "turn/completed":
         turn = p.get("turn") or {}
@@ -140,18 +193,19 @@ class CodexAdapter(AgentAdapter):
         return flags
 
     async def _on_request(self, method: str, params: dict) -> dict | None:
-        if "pproval" in method:  # 各类 *Approval 请求：只读模式一律拒绝
-            return {"decision": "decline"}
+        if "pproval" in method:  # 各类 *Approval 请求：只读模式一律拒绝，可写模式允许工作区内操作
+            return {"decision": "accept" if self.writable else "decline"}
         return None
 
     async def start(self) -> None:
-        self._mcp_flags = await self._disable_mcp()
+        self._mcp_flags = [] if self.permission == "full" else await self._disable_mcp()
         self.proc = await self.procman.spawn(self.build_cmd(), self.workspace, None, label="codex")
         self.rpc = JsonRpcConnection(self.proc, self._on_request)
         self._turn_id = None
         await self.rpc.request("initialize", {"clientInfo": {"name": "ai-studio", "version": "0.1"}})
         await self.rpc.notify("initialized")
-        params = {"cwd": str(self.workspace), "sandbox": "read-only", "approvalPolicy": "never"}
+        sandbox = {"read-only": "read-only", "edit": "workspace-write", "full": "danger-full-access"}[self.permission]
+        params = {"cwd": str(self.workspace), "sandbox": sandbox, "approvalPolicy": "never"}
         if self.model:
             params["model"] = self.model
         res = None
@@ -191,13 +245,14 @@ class CodexAdapter(AgentAdapter):
     async def send(self, text: str):
         await self.ensure_started()
         self.rpc.drain()
-        params = {"threadId": self.session_id, "input": [{"type": "text", "text": text}]}
+        params = {"threadId": self.session_id, "input": [{"type": "text", "text": text}], "summary": "auto"}
         if self.model:
             params["model"] = self.model
         if self.effort:
             params["effort"] = self.effort
         self._in_turn = True
         self._interrupt_pending = False
+        commentary: set[str] = set()
         try:
             res = await self.rpc.request("turn/start", params)
             self._turn_id = ((res or {}).get("turn") or {}).get("id")
@@ -207,7 +262,7 @@ class CodexAdapter(AgentAdapter):
                 note = await self.rpc.notifications.get()
                 if not belongs(note, self.session_id, self._turn_id):
                     continue
-                ev = translate(note)
+                ev = translate(note, commentary)
                 if ev:
                     yield ev
                     if ev.kind in ("done", "error"):

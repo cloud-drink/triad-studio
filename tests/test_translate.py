@@ -49,6 +49,48 @@ def test_codex_translate():
     assert t({"method": "__closed__", "params": {}}).kind == "error"
 
 
+def test_tool_details_and_results_use_provider_item_ids():
+    item = {"type": "commandExecution", "id": "cmd", "command": "rg --files"}
+    start = codex.translate({"method": "item/started", "params": {"item": item}})
+    complete = codex.translate({"method": "item/completed", "params": {"item": {
+        **item, "status": "completed", "exitCode": 1, "aggregatedOutput": "ignored"}}})
+    assert (start.text, start.tool.id, start.tool.action, start.tool.state) == ("rg --files", "cmd", "运行命令", "running")
+    assert (complete.tool.id, complete.tool.state, complete.tool.detail) == ("cmd", "failed", "退出码 1")
+    change = codex.translate({"method": "item/completed", "params": {"item": {
+        "type": "fileChange", "id": "patch", "changes": [
+            {"path": "web/app.js", "kind": {"type": "update"}},
+            {"path": "web/image.png", "kind": {"type": "add"}},
+        ], "status": "completed"}}})
+    assert (change.text, change.tool.detail, change.tool.state) == ("编辑 web/app.js", "新增 web/image.png", "done")
+
+    [read] = claude.tool_updates({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "id": "read", "input": {"file_path": "README.md"}},
+    ]}})
+    [result] = claude.tool_updates({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "read", "is_error": True, "content": "ignored"},
+    ]}})
+    assert (read.text, read.tool.action, read.tool.id, result.tool.id, result.tool.state) == (
+        "README.md", "读取文件", "read", "read", "failed")
+
+    update = antigravity.translate({"method": "session/update", "params": {"update": {
+        "sessionUpdate": "tool_call_update", "toolCallId": "acp", "status": "completed",
+        "locations": [{"path": "/w/config.toml"}],
+    }}})
+    assert (update.tool.id, update.tool.state, update.tool.detail) == ("acp", "done", "/w/config.toml")
+
+
+def test_codex_public_commentary_and_final_answer_are_separate():
+    commentary = set()
+    item = {"type": "agentMessage", "phase": "commentary", "id": "progress"}
+    codex.translate({"method": "item/started", "params": {"item": item}}, commentary)
+    for item_id, expected in [("progress", "commentary"), ("answer", "delta")]:
+        event = codex.translate({"method": "item/agentMessage/delta", "params": {
+            "itemId": item_id, "delta": "公开文本"}}, commentary)
+        assert event.kind == expected and event.text == "公开文本"
+    codex.translate({"method": "item/completed", "params": {"item": item}}, commentary)
+    assert not commentary
+
+
 # Antigravity ACP
 def test_acp_models():
     ms = antigravity.parse_models([{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}])
@@ -71,6 +113,20 @@ def test_acp_permission_rejects():
     opts = [{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
     assert antigravity.permission_answer(opts) == {"outcome": {"outcome": "selected", "optionId": "r"}}
     assert antigravity.permission_answer([]) == {"outcome": {"outcome": "cancelled"}}
+
+
+def test_activity_does_not_expose_raw_thoughts():
+    assert codex.translate({"method": "item/reasoning/summaryTextDelta", "params": {"delta": "摘要"}}).text == "摘要"
+    assert codex.translate({"method": "item/reasoning/textDelta", "params": {"delta": "private"}}) is None
+    start = {"type": "stream_event", "event": {
+        "type": "content_block_start", "content_block": {"type": "thinking", "thinking": "private"}}}
+    delta = {"type": "stream_event", "event": {
+        "type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "private"}}}
+    assert claude.translate(start).text == "正在分析"
+    assert claude.translate(delta) is None
+    thought = {"method": "session/update", "params": {"update": {
+        "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private"}}}}
+    assert antigravity.translate(thought).text == "正在分析"
 
 
 def test_claude_cmd_readonly_and_resume():

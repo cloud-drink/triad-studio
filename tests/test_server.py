@@ -118,6 +118,34 @@ def test_conclusions_and_unknown_room(tmp_path):
         assert client.get("/").status_code == 200
 
 
+def test_workspace_image_serves_only_same_origin_workspace_images(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    image = root / "示意 图.svg"
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>'
+    image.write_text(svg, encoding="utf-8")
+    outside = tmp_path / "outside.svg"
+    outside.write_text(svg, encoding="utf-8")
+    (root / "symlink.svg").symlink_to(outside)
+    (root / ".hidden.svg").write_text(svg, encoding="utf-8")
+    (root / "page.html").write_text("<html>", encoding="utf-8")
+    headers = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "image"}
+    route = "/api/workspace/image"
+    client, _ = make_client(root)
+    with client:
+        for path in [image.name, str(image)]:
+            result = client.get(route, params={"workspace": str(root), "path": path}, headers=headers)
+            assert result.status_code == 200 and result.text == svg
+            assert result.headers["content-type"] == "image/svg+xml"
+            assert "sandbox" in result.headers["content-security-policy"]
+        for path in ["../outside.svg", "symlink.svg", ".hidden.svg", "page.html", "\0.svg"]:
+            assert client.get(route, params={"workspace": str(root), "path": path}, headers=headers).status_code == 404
+        params = {"workspace": str(root), "path": image.name}
+        assert client.get(route, params=params).status_code == 403
+        assert client.get(route, params=params, headers={**headers, "Sec-Fetch-Site": "same-site"}).status_code == 403
+        assert client.get(route, params={**params, "workspace": str(tmp_path)}, headers=headers).status_code == 409
+
+
 def test_bad_host_rejected(tmp_path):
     client, st = make_client(tmp_path)
     with client:

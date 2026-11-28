@@ -16,6 +16,7 @@ ALIASES = {
     "gemini": "antigravity",
 }
 ALL_WORDS = ("全部", "all")
+PERMISSION_MODES: tuple[str, ...] = ("read-only", "edit", "full")
 
 # 启动 AI 进程前要清掉的环境变量，确保走用户本人订阅而不是 API 计费
 STRIP_ENV = (
@@ -59,6 +60,7 @@ DEFAULT_SETTINGS: dict = {
     "max_ai_hops": 4,
     "random_mode": "multi",  # multi：随机 1-3 个；single：只随机 1 个
     "web_search": True,
+    "permission_mode": "read-only",  # read-only（只读）| edit（修改）| full（完全）
     "turn_timeout_sec": 300,
     "idle_close_min": 15,
     "default_models": {"claude": None, "codex": None, "antigravity": None},
@@ -101,6 +103,14 @@ class Paths:
     @property
     def models_cache(self) -> Path:
         return self.root / "models.json"
+
+    @property
+    def worktrees(self) -> Path:
+        return self.root / "worktrees"
+
+    @property
+    def context(self) -> Path:
+        return self.root / "context"
 
     def ensure(self) -> None:
         for p in (self.root, self.memory, self.conclusions, self.logs):

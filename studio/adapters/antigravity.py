@@ -1,11 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from contextlib import aclosing
 
 from ..config import CLI_PATHS
-from ..types import AgentEvent, ModelInfo
+from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
+
+TEXT_FALLBACK = (
+    "请根据本轮的问题直接给出文字回答。不要调用工具、执行命令或申请权限。"
+    "如果缺少必要信息，请说明限制，并给出能够判断的部分。"
+)
+DENIAL_ERROR = re.compile(
+    r"(?:permission|command|tool|execution|access).{0,80}(?:denied|rejected|not allowed|not permitted)"
+    r"|(?:denied|rejected).{0,80}(?:permission|command|tool|execution|access)|权限.{0,30}(?:拒绝|不足)",
+    re.IGNORECASE,
+)
+TOOL_ACTIONS = {"read": "读取文件", "edit": "修改文件", "delete": "删除文件", "move": "移动文件",
+                "search": "搜索", "execute": "运行命令", "fetch": "获取内容"}
+TOOL_STATES = {"pending": "pending", "in_progress": "running", "completed": "done", "failed": "failed"}
 
 
 def parse_models(raw: list[dict]) -> list[ModelInfo]:
@@ -17,6 +32,8 @@ def translate(note: dict) -> AgentEvent | None:
     method = note.get("method")
     if method == "__closed__":
         return AgentEvent("error", "Antigravity 进程已退出")
+    if method == "__permission_denied__":
+        return AgentEvent("status", "工具权限已拒绝")
     if method != "session/update":
         return None
     u = (note.get("params") or {}).get("update") or {}
@@ -25,13 +42,31 @@ def translate(note: dict) -> AgentEvent | None:
         content = u.get("content") or {}
         if content.get("type") == "text":
             return AgentEvent("delta", content.get("text", ""))
-    if kind == "tool_call":
-        return AgentEvent("tool", u.get("title", ""))
+    if kind in ("tool_call", "tool_call_update"):
+        paths = dict.fromkeys(loc["path"] for loc in u.get("locations") or [] if loc.get("path"))
+        args = u.get("rawInput")
+        command = args.get("command") if isinstance(args, dict) else None
+        if isinstance(command, str) and command:
+            paths = {command: None, **paths}
+        action = TOOL_ACTIONS.get(u.get("kind"), "调用工具" if kind == "tool_call" else "")
+        state = TOOL_STATES.get(u.get("status"), "running" if kind == "tool_call" else "")
+        return AgentEvent("tool", u.get("title") or "", ToolActivity(u.get("toolCallId") or "", action,
+                          state, "\n".join(paths)))
+    if kind == "agent_thought_chunk":
+        return AgentEvent("status", "正在分析")
     return None
 
 
-def permission_answer(options: list[dict]) -> dict:
-    """只读模式：一律拒绝权限申请。"""
+def permission_answer(options: list[dict], writable: bool = False, permission: str | None = None) -> dict:
+    """只读模式一律拒绝权限申请；修改模式优先 allow_once；完全模式优先 allow_always。"""
+    mode = permission or ("edit" if writable else "read-only")
+    if mode != "read-only":
+        order = ("allow_always", "allow_once", "allow") if mode == "full" else ("allow_once", "allow")
+        for preferred in order:
+            for o in options:
+                if str(o.get("kind", "")).startswith(preferred):
+                    return {"outcome": {"outcome": "selected", "optionId": o["optionId"]}}
+        return {"outcome": {"outcome": "cancelled"}}
     for o in options:
         if str(o.get("kind", "")).startswith("reject"):
             return {"outcome": {"outcome": "selected", "optionId": o["optionId"]}}
@@ -46,6 +81,9 @@ class AntigravityAdapter(AgentAdapter):
         self._model_dirty = False
         self._applied_model: str | None = None  # 最近一次成功生效的模型
         self._model_error: str | None = None  # 待报给用户的切换模型错误（只报一次）
+        self._prompt_active = False
+        self._interrupted = False
+        self._permission_denied = False
 
     def build_cmd(self) -> list[str]:
         # 注：agy acp 没有关闭用户级 MCP 服务器的参数；session/new 里传 mcpServers=[] 只是不额外添加
@@ -53,7 +91,13 @@ class AntigravityAdapter(AgentAdapter):
 
     async def _on_request(self, method: str, params: dict) -> dict | None:
         if method == "session/request_permission":
-            return permission_answer(params.get("options") or [])
+            if self._interrupted:
+                return {"outcome": {"outcome": "cancelled"}}
+            if not self.writable:
+                if self._prompt_active and params.get("sessionId") == self.session_id and not self._permission_denied:
+                    self._permission_denied = True
+                    self.rpc.notifications.put_nowait({"method": "__permission_denied__"})
+            return permission_answer(params.get("options") or [], permission=self.permission)
         return None
 
     async def _apply_model(self) -> None:
@@ -94,7 +138,13 @@ class AntigravityAdapter(AgentAdapter):
         if models:  # 加载结果里没带模型：保留之前拿到的
             self._models = models
         self.rpc.drain()  # 丢掉 session/load 回放的历史
-        await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "plan"})
+        if self.writable:
+            try:
+                await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "code"})
+            except JsonRpcError:
+                pass  # 部分 ACP 版本默认即开发模式，不认 code 时沿用默认模式
+        else:
+            await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "plan"})
         if self.model:
             await self._apply_model()
 
@@ -113,6 +163,47 @@ class AntigravityAdapter(AgentAdapter):
             err, self._model_error = self._model_error, None
             yield AgentEvent("error", err)
             return
+        self._interrupted = False
+        self._prompt_active = True
+        try:
+            for attempt, prompt in enumerate((text, TEXT_FALLBACK)):
+                self._permission_denied = False
+                has_text = False
+                async with aclosing(self._prompt_events(prompt)) as events:
+                    async for event in events:
+                        if event.kind in ("done", "cancelled", "denied", "error"):
+                            break
+                        if event.kind == "delta" and event.text.strip():
+                            has_text = True
+                        yield event
+                if self._interrupted:
+                    yield AgentEvent("error", "已中断")
+                    return
+                if event.kind == "error":
+                    yield event
+                    return
+                can_fallback = event.kind in ("cancelled", "denied") or event.text in ("", "end_turn")
+                if not has_text and self._permission_denied and attempt == 0 and can_fallback:
+                    yield AgentEvent("status", "工具不可用，正在改用文字回答")
+                    if self._interrupted:
+                        yield AgentEvent("error", "已中断")
+                        return
+                    continue
+                if not has_text and (self._permission_denied or attempt):
+                    yield AgentEvent("error", "工具权限已拒绝，Antigravity 未返回文字")
+                elif event.kind == "cancelled" and not (has_text and self._permission_denied):
+                    yield AgentEvent("error", "已中断")
+                elif event.kind == "denied" and not (has_text and self._permission_denied):
+                    yield AgentEvent("error", event.text)
+                else:
+                    yield AgentEvent("done")
+                return
+        finally:
+            self._prompt_active = False
+            self._permission_denied = False
+            self._interrupted = False
+
+    async def _prompt_events(self, text: str):
         self.rpc.drain()
         req = asyncio.create_task(self.rpc.request(
             "session/prompt",
@@ -120,39 +211,48 @@ class AntigravityAdapter(AgentAdapter):
             timeout=None))
         get = None
         try:
-            while True:
+            while not req.done():
                 get = asyncio.create_task(self.rpc.notifications.get())
                 done, _ = await asyncio.wait({req, get}, return_when=asyncio.FIRST_COMPLETED)
                 if get in done:
-                    ev = translate(get.result())
+                    ev = self._translate_update(get.result())
                     if ev:
                         yield ev
                         if ev.kind == "error":
                             return
                 else:
                     get.cancel()
-                if req in done:
-                    while not self.rpc.notifications.empty():
-                        ev = translate(self.rpc.notifications.get_nowait())
-                        if ev and ev.kind in ("delta", "tool"):
-                            yield ev
-                    try:
-                        res = req.result()
-                    except Exception as e:
-                        yield AgentEvent("error", str(e))
-                        return
-                    if (res or {}).get("stopReason") == "cancelled":
-                        yield AgentEvent("error", "已中断")
-                    else:
-                        yield AgentEvent("done", "")
-                    return
+            # ACP 在 prompt 响应前发完本轮通知，先消费队列，再决定是否结束或回退。
+            while not self.rpc.notifications.empty():
+                ev = self._translate_update(self.rpc.notifications.get_nowait())
+                if ev and ev.kind != "error":
+                    yield ev
+            try:
+                res = req.result()
+            except JsonRpcError as e:
+                permission_error = e.error.get("code") == -32800 or DENIAL_ERROR.search(str(e))
+                yield AgentEvent("denied" if self._permission_denied and permission_error else "error", str(e))
+                return
+            except ConnectionError as e:
+                yield AgentEvent("error", str(e))
+                return
+            reason = (res or {}).get("stopReason", "")
+            yield AgentEvent("cancelled" if reason == "cancelled" else "done", reason)
         finally:
-            if get is not None and not get.done():
+            if get is not None:
                 get.cancel()
-            if not req.done():
-                req.cancel()
+            req.cancel()
+            await asyncio.gather(req, *([get] if get is not None else []), return_exceptions=True)
+
+    def _translate_update(self, note: dict) -> AgentEvent | None:
+        session = (note.get("params") or {}).get("sessionId")
+        if session and session != self.session_id:
+            return None
+        return translate(note)
 
     async def interrupt(self) -> None:
+        if self._prompt_active:
+            self._interrupted = True
         if self.running and self.session_id:
             try:
                 await self.rpc.notify("session/cancel", {"sessionId": self.session_id})

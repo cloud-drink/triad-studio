@@ -85,10 +85,13 @@ const CodingUI = (() => {
   function candStatusPill(cand, task) {
     const role = cand.role || "coder";
     const meta = ROLE_BY_ID[role];
-    const isParallelBranch = task?.mode === "parallel" && Boolean(cand.branch);
+    const hasMergeBranch = Boolean(cand.branch);
     let label = CAND_STATUS[cand.status] || cand.status;
     let visual = cand.status;
-    if (cand.status === "ready" && !isParallelBranch) {
+    if (cand.status === "merging") {
+      label = "合并中";
+      visual = "running";
+    } else if (cand.status === "ready" && !hasMergeBranch) {
       label = meta?.done || "已完成";
       visual = "completed";
     } else if (cand.status === "running") {
@@ -105,33 +108,189 @@ const CodingUI = (() => {
     return span;
   }
 
-  function renderDiff(diffText) {
-    const box = el("div", "diff-box");
-    const toolbar = el("div", "diff-toolbar");
-    const lines = diffText ? diffText.split("\n") : [];
-    toolbar.append(
-      el("span", "", `Unified Diff · ${lines.length} 行`),
-      copyButton(diffText, "复制 Diff", "复制完整 Diff"),
-    );
-    const pre = el("pre", "diff-viewer");
-    if (!diffText.trim()) {
-      pre.appendChild(el("span", "diff-line diff-meta", "（无代码差异）"));
-    } else {
-      lines.forEach((line) => {
-        let cls = "diff-line";
-        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("new file")) {
-          cls += " diff-meta";
-        } else if (line.startsWith("@@")) {
-          cls += " diff-hunk";
-        } else if (line.startsWith("+")) {
-          cls += " diff-add";
-        } else if (line.startsWith("-")) {
-          cls += " diff-del";
-        }
-        pre.appendChild(el("span", cls, line));
-      });
+  function parseUnifiedDiff(diffText, filesMeta = []) {
+    const metaByPath = new Map((filesMeta || []).map((f) => [f.path, f]));
+    const raw = (diffText || "").replace(/\r\n/g, "\n");
+    if (!raw.trim()) return [];
+    const lines = raw.split("\n");
+    const chunks = [];
+    let cur = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const gitMatch = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      const standaloneOld = !cur && line.startsWith("--- ") && (lines[i + 1] || "").startsWith("+++ ");
+      if (gitMatch) {
+        cur = { path: gitMatch[2], oldPath: gitMatch[1], status: "M", lines: [line], added: 0, deleted: 0 };
+        chunks.push(cur);
+        continue;
+      }
+      if (standaloneOld) {
+        const nextLine = lines[i + 1] || "";
+        const p = nextLine.replace(/^\+\+\+\s+(?:b\/)?/, "").trim() || line.replace(/^---\s+(?:a\/)?/, "").trim();
+        cur = { path: p, oldPath: p, status: "M", lines: [line], added: 0, deleted: 0 };
+        chunks.push(cur);
+        continue;
+      }
+      if (!cur) {
+        cur = { path: "改动详情", oldPath: "", status: "M", lines: [], added: 0, deleted: 0 };
+        chunks.push(cur);
+      }
+      cur.lines.push(line);
+      if (line.startsWith("new file mode")) cur.status = "A";
+      else if (line.startsWith("deleted file mode")) cur.status = "D";
+      else if (line.startsWith("rename to ")) { cur.status = "R"; cur.path = line.slice(10).trim(); }
+      else if (line.startsWith("+") && !line.startsWith("+++")) cur.added++;
+      else if (line.startsWith("-") && !line.startsWith("---")) cur.deleted++;
     }
-    box.append(toolbar, pre);
+    return chunks.map((ch) => {
+      const meta = metaByPath.get(ch.path) || metaByPath.get(ch.oldPath);
+      return {
+        ...ch,
+        status: meta?.status || ch.status,
+        added: meta?.added != null ? meta.added : ch.added,
+        deleted: meta?.deleted != null ? meta.deleted : ch.deleted,
+      };
+    });
+  }
+
+  function renderFileDiffLines(lines) {
+    const body = el("div", "diff-term-lines");
+    let oldLn = 0, newLn = 0, inHunk = false;
+    lines.forEach((line) => {
+      if (line.startsWith("diff --git ") || line.startsWith("index ") ||
+          line.startsWith("--- ") || line.startsWith("+++ ") ||
+          line === "new file" || line.startsWith("new file mode") ||
+          line.startsWith("deleted file mode") ||
+          line.startsWith("similarity index") || line.startsWith("rename ")) {
+        return;
+      }
+      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+      if (hunk) {
+        oldLn = Number(hunk[1]);
+        newLn = Number(hunk[2]);
+        inHunk = true;
+        const row = el("div", "diff-row diff-hunk");
+        row.append(
+          el("span", "diff-ln", "···"),
+          el("span", "diff-ln", "···"),
+          el("span", "diff-code", line),
+        );
+        body.appendChild(row);
+        return;
+      }
+      if (!inHunk && line === "") return;
+      if (line.startsWith("\\ No newline")) {
+        const row = el("div", "diff-row diff-meta");
+        row.append(el("span", "diff-ln", ""), el("span", "diff-ln", ""), el("span", "diff-code", line));
+        body.appendChild(row);
+        return;
+      }
+      const row = el("div", "diff-row");
+      let oText = "", nText = "";
+      if (line.startsWith("+")) {
+        row.classList.add("diff-add");
+        nText = newLn ? String(newLn++) : "";
+      } else if (line.startsWith("-")) {
+        row.classList.add("diff-del");
+        oText = oldLn ? String(oldLn++) : "";
+      } else {
+        row.classList.add("diff-ctx");
+        oText = oldLn ? String(oldLn++) : "";
+        nText = newLn ? String(newLn++) : "";
+      }
+      row.append(
+        el("span", "diff-ln diff-ln-old", oText),
+        el("span", "diff-ln diff-ln-new", nText),
+        el("span", "diff-code", line || " "),
+      );
+      body.appendChild(row);
+    });
+    if (!body.childNodes.length) {
+      const row = el("div", "diff-row diff-meta");
+      row.append(el("span", "diff-ln", ""), el("span", "diff-ln", ""), el("span", "diff-code", "（二进制文件或仅模式变更）"));
+      body.appendChild(row);
+    }
+    return body;
+  }
+
+  function renderDiff(diffText, filesMeta = [], { defaultOpenMax = 3 } = {}) {
+    const box = el("div", "diff-box diff-accordion");
+    const sections = parseUnifiedDiff(diffText, filesMeta);
+    const totalAdd = sections.reduce((s, x) => s + (x.added || 0), 0);
+    const totalDel = sections.reduce((s, x) => s + (x.deleted || 0), 0);
+
+    const toolbar = el("div", "diff-toolbar");
+    const summary = el("div", "diff-toolbar-meta");
+    summary.append(
+      el("span", "diff-toolbar-count", `${sections.length} 个改动文件`),
+      el("span", "diff-plus", `+${totalAdd}`),
+      el("span", "diff-minus", `-${totalDel}`),
+    );
+    const rightActs = el("div", "diff-toolbar-actions");
+    const detailsEls = [];
+    if (sections.length > 0) {
+      const toggleAll = el("button", "diff-toggle-all", "");
+      toggleAll.type = "button";
+      const syncToggleLabel = () => {
+        const allOpen = detailsEls.every((d) => d.open);
+        toggleAll.textContent = allOpen ? "全部折叠" : "全部展开";
+      };
+      toggleAll.onclick = () => {
+        const target = !detailsEls.every((d) => d.open);
+        detailsEls.forEach((d) => { d.open = target; });
+        syncToggleLabel();
+      };
+      rightActs.appendChild(toggleAll);
+      rightActs._sync = syncToggleLabel;
+    }
+    if (diffText && diffText.trim()) {
+      rightActs.appendChild(copyButton(diffText, "复制 Diff", "复制完整 Diff"));
+    }
+    toolbar.append(summary, rightActs);
+    box.appendChild(toolbar);
+
+    if (!sections.length) {
+      const empty = el("div", "diff-empty muted", "（无代码差异）");
+      box.appendChild(empty);
+      return box;
+    }
+
+    const list = el("div", "diff-file-list");
+    sections.forEach((sec) => {
+      const card = el("details", "diff-file-card");
+      card.dataset.path = sec.path;
+      card.open = sections.length <= defaultOpenMax && sec.lines.length <= 220;
+      const head = el("summary", "diff-file-head");
+      const st = el("span", "diff-file-status", sec.status || "M");
+      st.dataset.code = (sec.status || "M").slice(0, 1);
+      const pathEl = el("span", "diff-file-path", sec.path);
+      const counts = el("span", "diff-file-counts");
+      if (sec.added) counts.appendChild(el("span", "diff-plus", `+${sec.added}`));
+      if (sec.deleted) counts.appendChild(el("span", "diff-minus", `-${sec.deleted}`));
+      const rawPatch = sec.lines.join("\n");
+      const copyFileBtn = copyButton(rawPatch, "", "复制该文件 Diff");
+      copyFileBtn.addEventListener("click", (e) => e.stopPropagation());
+      head.append(icon("chevron", "icon diff-file-chevron"), st, pathEl, counts, copyFileBtn);
+
+      const bodyWrap = el("div", "diff-file-body");
+      let rendered = false;
+      const ensureRendered = () => {
+        if (rendered) return;
+        rendered = true;
+        bodyWrap.appendChild(renderFileDiffLines(sec.lines));
+      };
+      if (card.open) ensureRendered();
+      card.addEventListener("toggle", () => {
+        if (card.open) ensureRendered();
+        if (rightActs._sync) rightActs._sync();
+      });
+
+      card.append(head, bodyWrap);
+      detailsEls.push(card);
+      list.appendChild(card);
+    });
+    if (rightActs._sync) rightActs._sync();
+    box.appendChild(list);
     return box;
   }
 
@@ -201,6 +360,7 @@ const CodingUI = (() => {
       parallel: { claude: "", codex: "", antigravity: "" },
     };
     const roundsByMode = { serial: 2, leader: 3 };
+    let isolated = Boolean(canParallel && !git.dirty);
 
     const promptInput = el("textarea", "confirm-textarea");
     promptInput.autofocus = true;
@@ -266,6 +426,42 @@ const CodingUI = (() => {
           gitPill.appendChild(el("span", "", git.error || "非 Git 仓库（仅支持串行与领导模式）"));
         }
         gitBar.appendChild(gitPill);
+
+        // 2.5 安全隔离选项（串行与领导模式可选：单任务 Worktree 隔离 或 直接写入主工作区）
+        const isoWrap = el("div", "coding-iso-wrap");
+        const isoBtns = el("div", "coding-iso-picker");
+        const btnIsoWt = el("button", "preset-chip");
+        btnIsoWt.type = "button";
+        btnIsoWt.append(icon("git-branch"), el("span", "", "隔离 Worktree（推荐 · 可一键撤销）"));
+        btnIsoWt.disabled = !canParallel;
+        const btnIsoDirect = el("button", "preset-chip");
+        btnIsoDirect.type = "button";
+        btnIsoDirect.append(icon("edit"), el("span", "", "直接写入主工作区"));
+        isoBtns.append(btnIsoWt, btnIsoDirect);
+        const isoHint = el("div", "coding-iso-hint muted");
+        isoWrap.append(isoBtns, isoHint);
+        btnIsoWt.onclick = () => { if (!btnIsoWt.disabled) { isolated = true; syncIso(); } };
+        btnIsoDirect.onclick = () => { isolated = false; syncIso(); };
+
+        function syncIso() {
+          isoWrap.classList.toggle("hidden", mode === "parallel");
+          btnIsoWt.setAttribute("aria-pressed", String(isolated));
+          btnIsoDirect.setAttribute("aria-pressed", String(!isolated));
+          if (!canParallel) {
+            isoHint.textContent = "非 Git 仓库：改动将直接写入当前工作区，请注意提前备份。";
+            isoHint.className = "coding-iso-hint warn";
+          } else if (isolated) {
+            isoHint.textContent = git.dirty
+              ? `将在独立分支（基于 ${git.branch} HEAD）隔离执行，不含当前未提交改动；合并前需先提交主工作区。`
+              : `所有参与 AI 共用同一隔离 Worktree（基于 ${git.branch}），完成后审阅 Diff 再确认合并或一键放弃。`;
+            isoHint.className = "coding-iso-hint muted";
+          } else {
+            isoHint.textContent = git.dirty
+              ? `将直接修改当前工作区（保留你现有未提交改动，方便接着开发；不会自动回滚）。`
+              : "将直接写入当前工作区文件（不经独立分支合并确认）。";
+            isoHint.className = "coding-iso-hint warn";
+          }
+        }
 
         // 3. 总任务描述区（并行模式下可选）
         const promptWrap = el("label", "form-label");
@@ -387,6 +583,7 @@ const CodingUI = (() => {
 
         function renderDynamic() {
           modeBtns.forEach(({ id, btn }) => btn.setAttribute("aria-pressed", String(mode === id)));
+          syncIso();
 
           if (mode === "serial") {
             promptLabel.textContent = "协作任务目标";
@@ -550,7 +747,7 @@ const CodingUI = (() => {
         }
 
         promptInput.oninput = updateValidation;
-        form.append(modePicker, gitBar, promptWrap, presetWrap, agentCardsWrap, flowPreview, roundsWrap);
+        form.append(modePicker, gitBar, isoWrap, promptWrap, presetWrap, agentCardsWrap, flowPreview, roundsWrap);
         body.appendChild(form);
         renderDynamic();
       },
@@ -573,6 +770,7 @@ const CodingUI = (() => {
       payload.agents = Object.keys(activeRoles);
       payload.roles = activeRoles;
       payload.rounds = roundsByMode.serial;
+      payload.isolated = isolated;
       payload.agents.forEach((a) => {
         if (agentNotes.serial[a].trim()) notesOut[a] = agentNotes.serial[a].trim();
         if (agentPerms.serial[a] && agentPerms.serial[a] !== "default") permsOut[a] = agentPerms.serial[a];
@@ -584,6 +782,7 @@ const CodingUI = (() => {
       payload.agents = Object.keys(activeRoles);
       payload.roles = activeRoles;
       payload.rounds = roundsByMode.leader;
+      payload.isolated = isolated;
       payload.agents.forEach((a) => {
         if (agentNotes.leader[a].trim()) notesOut[a] = agentNotes.leader[a].trim();
         if (agentPerms.leader[a] && agentPerms.leader[a] !== "default") permsOut[a] = agentPerms.leader[a];
@@ -734,6 +933,11 @@ const CodingUI = (() => {
     const titleBox = el("div", "coding-detail-title");
     const badges = el("div", "coding-detail-badges");
     badges.append(modePill(task.mode), statusPill(task.status));
+    if (task.mode !== "parallel" && task.worktree_mode) {
+      const wtTag = el("span", "git-pill", task.worktree_mode === "worktree" ? "隔离 Worktree" : "直写主工作区");
+      wtTag.dataset.state = task.worktree_mode === "worktree" ? "clean" : "dirty";
+      badges.appendChild(wtTag);
+    }
     if (task.base_branch) badges.appendChild(el("span", "git-pill", `基准分支：${task.base_branch}`));
     const link = roomLink(task.room_id);
     if (link) badges.appendChild(link);
@@ -742,8 +946,7 @@ const CodingUI = (() => {
     if (task.error) titleBox.appendChild(el("p", "error", "错误：" + task.error));
     head.appendChild(titleBox);
 
-    const hasPendingWorktrees = task.mode === "parallel" &&
-      (task.candidates || []).some((c) => c.worktree_path || (c.status === "ready" && c.branch));
+    const hasPendingWorktrees = (task.candidates || []).some((c) => c.worktree_path || (c.status === "ready" && c.branch));
     if (hasPendingWorktrees) {
       const cleanup = el("button", "danger");
       cleanup.type = "button";
@@ -807,31 +1010,58 @@ const CodingUI = (() => {
     info.appendChild(candStatusPill(cand, task));
     if (cand.branch) info.appendChild(el("span", "coding-branch-code", cand.branch));
     if (cand.files?.length) info.appendChild(el("span", "muted", `${cand.files.length} 个文件改动`));
+    const preview = cand.merge_preview;
+    if (cand.status === "ready" && cand.branch && preview?.supported) {
+      const prePill = el("span", "coding-status-pill");
+      if (!preview.can_merge) {
+        prePill.textContent = preview.conflicts?.length ? `预检冲突(${preview.conflicts.length})` : "预检未通过";
+        prePill.dataset.status = "error";
+      } else if (task.repo_dirty || preview.dirty) {
+        prePill.textContent = "主工作区未提交";
+        prePill.dataset.status = "awaiting_review";
+      } else {
+        prePill.textContent = "预检可无冲突合并";
+        prePill.dataset.status = "completed";
+      }
+      info.appendChild(prePill);
+    }
     bar.appendChild(info);
 
-    if (task.mode === "parallel" && cand.status === "ready" && cand.branch) {
+    if (cand.status === "ready" && cand.branch) {
       const acts = el("div", "coding-cand-actions");
       const mergeBtn = el("button", "primary");
       mergeBtn.type = "button";
       mergeBtn.append(icon("git-merge"), el("span", "", "确认合并到当前分支"));
+      if (preview?.supported && !preview.can_merge) mergeBtn.disabled = true;
       mergeBtn.onclick = async () => {
         const filesSummary = (cand.files || []).slice(0, 8).map((f) => `${f.status} ${f.path}`).join("、");
-        const ok = await confirmDialog(`合并 ${NAMES[cand.agent]} 的并行修改？`, [
-          `来源分支：${cand.branch}`,
-          `目标分支：${git.branch || task.base_branch || "当前分支"}`,
+        const targetBranch = preview?.target_branch || task.repo_branch || git.branch || task.base_branch || "当前分支";
+        const targetHead = preview?.target_head || task.repo_head || null;
+        const candSha = preview?.candidate_sha || cand.head_sha || null;
+        const ok = await confirmDialog(`合并 ${NAMES[cand.agent]} 的隔离修改？`, [
+          `来源分支：${cand.branch}${candSha ? " (" + candSha.slice(0, 7) + ")" : ""}`,
+          `目标分支：${targetBranch}${targetHead ? " (" + targetHead.slice(0, 7) + ")" : ""}`,
           `涉及文件（${(cand.files || []).length} 个）：${filesSummary || "见 Diff"}`,
-          "合并成功后将自动清理该 worktree 与临时分支；如遇冲突会自动中止，不会破坏主工作区。",
+          "合并前将校验目标分支与候选提交未发生变化；如遇冲突会自动中止，不会破坏主工作区。",
         ], "确认合并", { primary: true });
         if (!ok) return;
         mergeBtn.disabled = true;
         try {
-          const res = await api(`/api/coding/tasks/${encodeURIComponent(task.id)}/candidates/${cand.agent}/merge?${wsQuery()}`, { method: "POST" });
-          showToast(`已合并 ${NAMES[cand.agent]} 的代码到当前分支（提交 ${res.commit}）`, "success");
+          const res = await api(`/api/coding/tasks/${encodeURIComponent(task.id)}/candidates/${cand.agent}/merge?${wsQuery()}`, {
+            method: "POST",
+            body: {
+              expected_branch: preview?.target_branch || task.repo_branch || null,
+              expected_base_head: targetHead,
+              expected_candidate_sha: candSha,
+            },
+          });
+          showToast(`已合并到当前分支（提交 ${res.commit}）`, "success");
           refreshBadgeAndRoomCard();
           renderView(container).catch(() => {});
         } catch (err) {
           mergeBtn.disabled = false;
           showToast("合并未完成：" + err.message, "error");
+          renderView(container).catch(() => {});
         }
       };
 
@@ -839,13 +1069,13 @@ const CodingUI = (() => {
       discardBtn.type = "button";
       discardBtn.append(icon("trash"), el("span", "", "放弃并清理"));
       discardBtn.onclick = async () => {
-        const ok = await confirmDialog(`放弃 ${NAMES[cand.agent]} 的并行分支？`, [
-          `将删除分支 ${cand.branch} 及其隔离 worktree，不可恢复。`,
+        const ok = await confirmDialog(`放弃隔离分支 ${cand.branch}？`, [
+          `将删除分支 ${cand.branch} 及其隔离 worktree（彻底撤销本次修改），不可恢复。`,
         ], "放弃并清理");
         if (!ok) return;
         try {
           await api(`/api/coding/tasks/${encodeURIComponent(task.id)}/candidates/${cand.agent}/discard?${wsQuery()}`, { method: "POST" });
-          showToast(`已清理 ${NAMES[cand.agent]} 的 worktree`, "success");
+          showToast(`已清理 ${NAMES[cand.agent]} 的隔离 worktree`, "success");
           refreshBadgeAndRoomCard();
           renderView(container).catch(() => {});
         } catch (err) {
@@ -856,6 +1086,13 @@ const CodingUI = (() => {
       bar.appendChild(acts);
     }
     detailCol.appendChild(bar);
+
+    if (cand.status === "ready" && cand.branch && preview?.supported && !preview.can_merge) {
+      const warnBox = el("div", "coding-conflict-banner");
+      const filesTxt = preview.conflicts?.length ? `冲突文件：${preview.conflicts.join("、")}` : (preview.error || "与当前 HEAD 存在冲突");
+      warnBox.append(el("strong", "", "合并预检冲突"), el("span", "", `${filesTxt}。合并操作未触碰主工作区；请先处理冲突分支或放弃该分支。`));
+      detailCol.appendChild(warnBox);
+    }
 
     const assignedNote = (cand.agent_prompt || task.agent_prompts?.[cand.agent] || "").trim();
     if (assignedNote) {
@@ -872,22 +1109,35 @@ const CodingUI = (() => {
       detailCol.appendChild(box);
     }
 
+    let diffEl = null;
+    if (cand.diff_text) {
+      diffEl = renderDiff(cand.diff_text, cand.files || []);
+    }
+
     if (cand.files?.length) {
       const filesWrap = el("div", "diff-files");
       cand.files.forEach((f) => {
-        const chip = el("span", "diff-file-chip");
+        const chip = el("button", "diff-file-chip");
+        chip.type = "button";
         const st = el("span", "diff-file-status", f.status || "M");
-        st.dataset.code = f.status || "M";
+        st.dataset.code = (f.status || "M").slice(0, 1);
         chip.append(st, el("span", "", f.path));
         if (f.added) chip.appendChild(el("span", "diff-plus", `+${f.added}`));
         if (f.deleted) chip.appendChild(el("span", "diff-minus", `-${f.deleted}`));
+        chip.onclick = () => {
+          const target = diffEl?.querySelector(`.diff-file-card[data-path="${CSS.escape(f.path)}"]`);
+          if (target) {
+            target.open = true;
+            target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        };
         filesWrap.appendChild(chip);
       });
       detailCol.appendChild(filesWrap);
     }
 
-    if (cand.diff_text) {
-      detailCol.appendChild(renderDiff(cand.diff_text));
+    if (diffEl) {
+      detailCol.appendChild(diffEl);
     } else if (cand.status === "running" || cand.status === "pending") {
       detailCol.appendChild(el("p", "muted", "该 AI 正在执行中，完成后将在此处展示产出与 Diff…"));
     } else if (cand.role === "planner") {
@@ -908,5 +1158,5 @@ const CodingUI = (() => {
     }
   }
 
-  return { openModal, renderView, refreshBadgeAndRoomCard, onTaskEvent };
+  return { openModal, renderView, refreshBadgeAndRoomCard, onTaskEvent, renderDiff };
 })();

@@ -26,9 +26,11 @@ const Dropdown = (() => {
     const flip = (d.preferAbove || root.offsetHeight > below) && above > below;
     root.style.setProperty("--dropdown-available", Math.max(48, flip ? above : below) + "px");
     const w = root.offsetWidth;
+    const h = root.offsetHeight;
     root.dataset.side = flip ? "top" : "bottom";
     root.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
-    root.style.top = Math.max(8, flip ? r.top - root.offsetHeight - 4 : r.bottom + 4) + "px";
+    const rawTop = flip ? r.top - h - 4 : r.bottom + 4;
+    root.style.top = Math.max(8, Math.min(rawTop, window.innerHeight - h - 8)) + "px";
   }
 
   function open(anchor, extraClass, { preferAbove = false } = {}) {

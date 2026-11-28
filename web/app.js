@@ -1,6 +1,6 @@
 const NAMES = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", user: "你", system: "系统" };
 const AGENT_IDS = ["claude", "codex", "antigravity"];
-const VIEW_NAMES = { chat: "讨论室", coding: "代码协作", memory: "记忆面板", conclusions: "讨论结论", trash: "回收站", settings: "设置" };
+const VIEW_NAMES = { chat: "讨论室", coding: "代码协作", extensions: "扩展中心", memory: "记忆面板", conclusions: "讨论结论", trash: "回收站", settings: "设置" };
 const SVG_NS = "http://www.w3.org/2000/svg";
 const $ = (s) => document.querySelector(s);
 // roomTok：每次切换讨论室 +1，await 之后发现它变了就放弃（防止旧讨论室的结果画到新讨论室里）
@@ -64,29 +64,527 @@ function showToast(message, kind = "info") {
   setTimeout(dismiss, kind === "error" ? 6500 : 4200);
 }
 
-// 主题切换（浅色 / 深色）
+// 主题切换（Obsidian Prism 四主题：暖白画册 / 白昼冷晶 / 哑光石墨 / 深空黑曜）
+const PRISM_THEMES = [
+  { id: "light", label: "暖白画册", desc: "暖石灰岩与徽墨，日间长文阅读", bg: "#f6f5f0", accent: "#b55233" },
+  { id: "crystal", label: "白昼冷晶", desc: "冷瓷光透与冰钛描边，极净高对比", bg: "#eef3f8", accent: "#0f6e8c" },
+  { id: "dark", label: "哑光石墨", desc: "哑光石墨与暖钛金，低眩光暗调", bg: "#181a1e", accent: "#c4b092" },
+  { id: "obsidian", label: "深空黑曜", desc: "Obsidian Prism 光学冷曜与冰青微光", bg: "#090d16", accent: "#5cd4e6" },
+];
+const DARK_THEMES = new Set(["dark", "obsidian"]);
+
 function currentTheme() {
   const explicit = document.documentElement.dataset.theme;
-  if (explicit === "light" || explicit === "dark") return explicit;
+  if (PRISM_THEMES.some((t) => t.id === explicit)) return explicit;
   return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 function syncThemeButton() {
   const btn = $("#theme-toggle");
   if (!btn) return;
-  const dark = currentTheme() === "dark";
-  const label = dark ? "切换到浅色主题" : "切换到深色主题";
+  const cur = currentTheme();
+  const meta = PRISM_THEMES.find((t) => t.id === cur) || PRISM_THEMES[0];
+  const label = `主题配色：${meta.label}（点击切换）`;
   btn.title = label;
   btn.setAttribute("aria-label", label);
+  btn.dataset.themeMode = DARK_THEMES.has(cur) ? "dark" : "light";
 }
 if ($("#theme-toggle")) {
   $("#theme-toggle").onclick = () => {
-    const next = currentTheme() === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    try { localStorage.setItem("studio-theme", next); } catch {}
-    syncThemeButton();
+    const btn = $("#theme-toggle");
+    const dd = Dropdown.open(btn, "theme-menu");
+    if (!dd) return;
+    dd.body.appendChild(el("div", "dropdown-label", "外观配色 · Obsidian Prism"));
+    const list = el("div", "dropdown-options");
+    const cur = currentTheme();
+    PRISM_THEMES.forEach((t) => {
+      const swatch = el("span", "theme-swatch");
+      swatch.style.setProperty("--swatch-bg", t.bg);
+      swatch.style.setProperty("--swatch-accent", t.accent);
+      list.appendChild(Dropdown.item(t.label, () => {
+        document.documentElement.dataset.theme = t.id;
+        try { localStorage.setItem("studio-theme", t.id); } catch {}
+        syncThemeButton();
+        dd.close();
+      }, { selected: t.id === cur, detail: t.desc, leading: swatch }));
+    });
+    dd.body.appendChild(list);
+    dd.reposition();
   };
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeButton);
   syncThemeButton();
+}
+
+// 上下文窗口与 Token 计量（Obsidian Prism 液位瓶 + 侧栏光学进度条）
+const DEFAULT_CONTEXT_WINDOWS = { claude: 200000, codex: 272000, antigravity: 1000000 };
+const AGENT_MENTION_ALIAS = { claude: "@claude", codex: "@codex", antigravity: "@agy" };
+
+function formatTokens(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1_000_000) {
+    const s = (v / 1_000_000).toFixed(2).replace(/\.?0+$/, "");
+    return s + "M";
+  }
+  if (v >= 10_000) return `${Math.round(v / 1000)}k`;
+  if (v >= 1000) {
+    const s = (v / 1000).toFixed(1).replace(/\.0$/, "");
+    return s + "k";
+  }
+  return String(v);
+}
+
+let inspCtxAgent = "antigravity";
+
+function agentUsageInfo(id) {
+  const info = roomAgents.get(id) || {};
+  const u = info.usage || {};
+  const limit = Math.max(1000, Number(u.limit ?? u.context_window) || DEFAULT_CONTEXT_WINDOWS[id] || 200000);
+  const used = Math.max(0, Number(u.used ?? u.context_used) || 0);
+  const pct = Math.min(100, Math.max(0, Number(u.pct ?? u.percent) || (used / limit) * 100));
+  const level = u.level || (pct >= 90 ? "critical" : pct >= 75 ? "high" : pct >= 55 ? "warm" : "calm");
+  const remaining = u.remaining != null ? Math.max(0, Number(u.remaining)) : Math.max(0, limit - used);
+  const srcKey = u.source || (used > 0 ? "estimated" : "idle");
+  const hasUsage = srcKey !== "idle" || used > 0 || Number(u.total_tokens) > 0;
+  return {
+    used,
+    limit,
+    pct,
+    level,
+    remaining,
+    hasUsage,
+    estimated: srcKey === "estimated",
+    turns: Number(u.turns) || 0,
+    input: Number(u.input_tokens) || 0,
+    cached: Number(u.cache_read_tokens ?? u.cached_input_tokens) || 0,
+    output: Number(u.output_tokens) || 0,
+    source: srcKey === "exact" ? "CLI 实测" : srcKey === "estimated" ? "字符估算" : "未开始",
+  };
+}
+
+function renderAgentContext(id) {
+  const row = $(`#agents-bar [data-agent="${id}"]`);
+  if (row) {
+    const u = agentUsageInfo(id);
+    const pctEl = row.querySelector(".agent-ctx-badge");
+    if (pctEl) {
+      pctEl.dataset.level = u.level;
+      pctEl.textContent = `${Math.round(u.pct)}%`;
+      pctEl.title = `${NAMES[id]} 上下文：${formatTokens(u.used)} / ${formatTokens(u.limit)}（${u.pct.toFixed(1)}%）`;
+    }
+  }
+  if (id === inspCtxAgent) renderContextInspector(id);
+}
+
+function renderContextInspector(agent = inspCtxAgent) {
+  if (!AGENT_IDS.includes(agent)) agent = "antigravity";
+  inspCtxAgent = agent;
+  const panel = $("#insp-ctx-panel");
+  if (!panel) return;
+  document.querySelectorAll("#insp-ctx-tabs [data-ctx-agent]").forEach((btn) => {
+    const on = btn.dataset.ctxAgent === agent;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", String(on));
+  });
+  document.querySelectorAll("#agents-bar .agent-row").forEach((row) => {
+    row.classList.toggle("is-focused", row.dataset.agent === agent);
+  });
+
+  const u = agentUsageInfo(agent);
+  panel.dataset.level = u.level;
+  panel.dataset.agent = agent;
+  $("#insp-ctx-pct").textContent = `${Math.round(u.pct)}% 已用`;
+  $("#insp-ctx-ratio").textContent = `${formatTokens(u.used)} / ${formatTokens(u.limit)}`;
+
+  let inTok = u.input, cacheTok = u.cached, outTok = u.output;
+  if (u.used > 0 && inTok + cacheTok + outTok === 0) inTok = u.used;
+  const inPct = Math.min(100, (inTok / u.limit) * 100);
+  const cachePct = Math.min(100 - inPct, (cacheTok / u.limit) * 100);
+  const outPct = Math.min(100 - inPct - cachePct, (outTok / u.limit) * 100);
+  $("#insp-seg-input").style.width = `${inPct.toFixed(2)}%`;
+  $("#insp-seg-cache").style.width = `${cachePct.toFixed(2)}%`;
+  $("#insp-seg-output").style.width = `${outPct.toFixed(2)}%`;
+
+  const rowsBox = $("#insp-ctx-rows");
+  rowsBox.replaceChildren();
+  const addRow = (dotCls, label, val, pctText) => {
+    const r = el("div", "insp-ctx-row");
+    const left = el("span", "insp-ctx-label");
+    left.append(el("span", "insp-ctx-dot " + dotCls), el("span", "", label));
+    r.append(left, el("span", "insp-ctx-val", val), el("span", "insp-ctx-share", pctText));
+    rowsBox.appendChild(r);
+  };
+  const pctOf = (v) => `${((v / u.limit) * 100).toFixed(1)}%`;
+  addRow("dot-input", "输入消息", formatTokens(inTok), pctOf(inTok));
+  addRow("dot-cache", "缓存读取", formatTokens(cacheTok), pctOf(cacheTok));
+  addRow("dot-output", "模型输出", formatTokens(outTok), pctOf(outTok));
+  rowsBox.appendChild(el("div", "insp-ctx-sep"));
+  addRow("dot-free", "剩余空间", formatTokens(u.remaining), pctOf(u.remaining));
+  addRow("dot-src", "计量来源", u.source, `${u.turns} 轮`);
+
+  $("#insp-ctx-hint").textContent = u.pct >= 75
+    ? "占用偏高，建议压缩"
+    : `剩余 ${formatTokens(u.remaining)} 可用`;
+}
+
+async function refreshInspectorSummary() {
+  try {
+    const s = await api("/api/workspace/summary");
+    if ($("#insp-ws-name")) $("#insp-ws-name").textContent = s.name || workspaceName(s.workspace);
+    if ($("#insp-ws-parent")) $("#insp-ws-parent").textContent = s.parent || "";
+    const git = s.git || {};
+    if ($("#insp-git-branch")) {
+      $("#insp-git-branch").textContent = git.is_git && !git.error ? (git.branch || "HEAD") : "非 Git 目录";
+    }
+    if ($("#insp-git-state")) {
+      const st = $("#insp-git-state");
+      if (!git.is_git || git.error) {
+        st.textContent = "";
+        st.dataset.state = "none";
+      } else {
+        st.textContent = git.dirty ? "有改动" : "干净";
+        st.dataset.state = git.dirty ? "dirty" : "clean";
+      }
+    }
+    if ($("#insp-ext-meta") && s.extensions) {
+      $("#insp-ext-meta").textContent = `项目 ${s.extensions.project || 0} · 全局 ${s.extensions.global || 0}`;
+    }
+    const conclBox = $("#insp-conclusions");
+    if (conclBox) {
+      conclBox.replaceChildren();
+      const list = s.conclusions || [];
+      if (!list.length) {
+        conclBox.appendChild(el("div", "insp-empty-line", "暂无讨论结论（用 /讨论 生成）"));
+      } else {
+        list.slice(0, 4).forEach((c) => {
+          const btn = el("button", "insp-output-item");
+          btn.type = "button";
+          btn.title = c.title || c.name;
+          btn.append(icon("file"), el("span", "insp-output-name", c.name));
+          btn.onclick = () => {
+            showView("conclusions");
+            showConclusion(c.name).catch((err) => showToast("打开失败：" + err.message, "error"));
+          };
+          conclBox.appendChild(btn);
+        });
+      }
+    }
+    const ch = s.changes || {};
+    if ($("#insp-changes-files")) {
+      $("#insp-changes-files").textContent = ch.files ? `${ch.files} 个文件` : "";
+    }
+    const diffBox = $("#insp-diff-stat");
+    if (diffBox) {
+      diffBox.replaceChildren();
+      if (ch.files) {
+        const btn = el("button", "insp-diff-pill");
+        btn.type = "button";
+        btn.title = "点击展开实时代码改动 Diff 抽屉";
+        btn.append(
+          el("span", "diff-plus", `+${ch.added || 0}`),
+          el("span", "diff-minus", `-${ch.deleted || 0}`),
+        );
+        btn.onclick = () => openWorkspaceDiffDrawer();
+        diffBox.appendChild(btn);
+      } else {
+        diffBox.appendChild(el("span", "insp-empty-line", git.is_git ? "工作区干净" : "非 Git 仓库"));
+      }
+    }
+  } catch {
+    // 忽略静默轮询错误
+  }
+}
+
+let activeDiffDrawer = null;
+function closeWorkspaceDiffDrawer() {
+  if (!activeDiffDrawer) return;
+  const d = activeDiffDrawer;
+  activeDiffDrawer = null;
+  document.removeEventListener("keydown", d.onKey);
+  d.layer.remove();
+}
+
+async function openWorkspaceDiffDrawer() {
+  closeWorkspaceDiffDrawer();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
+  const layer = el("div", "ext-drawer-layer");
+  const backdrop = el("div", "ext-drawer-backdrop");
+  const drawer = el("aside", "ext-drawer diff-drawer");
+  drawer.setAttribute("role", "dialog");
+  drawer.setAttribute("aria-modal", "true");
+  drawer.setAttribute("aria-label", "工作区代码改动 Diff");
+
+  const head = el("div", "ext-drawer-head");
+  const ident = el("div", "ext-drawer-ident");
+  const titleCol = el("div", "ext-drawer-title-col");
+  const title = el("h2", "ext-drawer-title", "工作区代码改动");
+  const sub = el("div", "ext-drawer-badges");
+  titleCol.append(title, sub);
+  ident.append(icon("git-branch"), titleCol);
+
+  const headActs = el("div", "diff-drawer-head-acts");
+  const refreshBtn = el("button", "insp-action-btn");
+  refreshBtn.type = "button";
+  refreshBtn.append(icon("restore"), el("span", "", "刷新"));
+  const reviewBtn = el("button", "insp-action-btn");
+  reviewBtn.type = "button";
+  reviewBtn.textContent = "发起 /评审";
+  const closeBtn = el("button", "icon-button ext-drawer-close");
+  closeBtn.type = "button";
+  closeBtn.title = "关闭";
+  closeBtn.setAttribute("aria-label", "关闭代码改动抽屉");
+  closeBtn.appendChild(icon("close"));
+  closeBtn.onclick = closeWorkspaceDiffDrawer;
+  headActs.append(refreshBtn, reviewBtn, closeBtn);
+  head.append(ident, headActs);
+
+  const body = el("div", "ext-drawer-body");
+  drawer.append(head, body);
+  layer.append(backdrop, drawer);
+  document.body.appendChild(layer);
+
+  backdrop.onclick = closeWorkspaceDiffDrawer;
+  const onKey = (e) => {
+    if (e.key === "Escape" && !$("#confirm-dialog")?.open && !$("#studio-dropdown")) {
+      e.preventDefault();
+      closeWorkspaceDiffDrawer();
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  const state = { layer, onKey };
+  activeDiffDrawer = state;
+
+  reviewBtn.onclick = async () => {
+    closeWorkspaceDiffDrawer();
+    if (!currentRoom) return;
+    try {
+      await api(`/api/rooms/${currentRoom}/messages`, { method: "POST", body: { text: "/评审" } });
+      showToast("已发起当前工作区改动只读评审", "info");
+    } catch (err) {
+      showToast("发送失败：" + err.message, "error");
+    }
+  };
+
+  async function loadDiff() {
+    body.replaceChildren(el("p", "muted", "正在加载工作区 Diff…"));
+    try {
+      const res = await api("/api/workspace/diff");
+      if (activeDiffDrawer !== state) return;
+      sub.replaceChildren();
+      if (res.branch) sub.appendChild(el("span", "git-pill", res.branch));
+      if (res.head) sub.appendChild(el("span", "coding-branch-code", res.head.slice(0, 7)));
+      body.replaceChildren();
+      if (res.error) {
+        body.appendChild(el("p", "muted", res.error));
+      } else if (!res.has_changes) {
+        body.appendChild(el("p", "muted", "当前工作区干净，没有未提交的代码改动。"));
+      } else {
+        body.appendChild(CodingUI.renderDiff(res.diff_text, res.files, { defaultOpenMax: 4 }));
+      }
+      refreshInspectorSummary();
+    } catch (err) {
+      if (activeDiffDrawer !== state) return;
+      body.replaceChildren(el("p", "error", "加载 Diff 失败：" + err.message));
+    }
+  }
+  refreshBtn.onclick = loadDiff;
+  loadDiff();
+}
+
+// 左右侧边栏拖拽调宽与折叠控制（持久化至 localStorage）
+function initSidebars() {
+  const root = document.documentElement;
+  const syncButtons = () => {
+    const lc = root.dataset.leftCollapsed === "true";
+    const rc = root.dataset.rightCollapsed === "true";
+    const lBtn = $("#toggle-left-rail");
+    const rBtn = $("#toggle-right-rail");
+    if (lBtn) {
+      lBtn.setAttribute("aria-pressed", String(lc));
+      lBtn.title = lc ? "展开左侧导航栏" : "折叠左侧导航栏";
+    }
+    if (rBtn) {
+      rBtn.setAttribute("aria-pressed", String(rc));
+      rBtn.title = rc ? "展开右侧信息栏" : "折叠右侧信息栏";
+    }
+  };
+
+  if ($("#toggle-left-rail")) {
+    $("#toggle-left-rail").onclick = () => {
+      const next = root.dataset.leftCollapsed !== "true";
+      if (next) root.dataset.leftCollapsed = "true";
+      else delete root.dataset.leftCollapsed;
+      try { localStorage.setItem("studio-left-collapsed", next ? "1" : "0"); } catch {}
+      syncButtons();
+    };
+  }
+  if ($("#toggle-right-rail")) {
+    $("#toggle-right-rail").onclick = () => {
+      const next = root.dataset.rightCollapsed !== "true";
+      if (next) root.dataset.rightCollapsed = "true";
+      else delete root.dataset.rightCollapsed;
+      try { localStorage.setItem("studio-right-collapsed", next ? "1" : "0"); } catch {}
+      syncButtons();
+    };
+  }
+
+  function bindResizer(handle, { side, cssVar, storageKey, min, max }) {
+    if (!handle) return;
+    handle.ondblclick = () => {
+      root.style.removeProperty(cssVar);
+      try { localStorage.removeItem(storageKey); } catch {}
+    };
+    handle.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("dragging");
+      document.body.classList.add("is-resizing");
+      const panel = handle.parentElement;
+      const startX = e.clientX;
+      const startW = panel ? panel.getBoundingClientRect().width : min;
+      let latest = startW;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        const raw = side === "left" ? startW + dx : startW - dx;
+        latest = Math.round(Math.max(min, Math.min(max, raw)));
+        root.style.setProperty(cssVar, latest + "px");
+      };
+      const onUp = (ev) => {
+        try { handle.releasePointerCapture(ev.pointerId); } catch {}
+        handle.classList.remove("dragging");
+        document.body.classList.remove("is-resizing");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onUp);
+        handle.removeEventListener("pointercancel", onUp);
+        try { localStorage.setItem(storageKey, String(latest)); } catch {}
+      };
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onUp);
+      handle.addEventListener("pointercancel", onUp);
+    };
+  }
+
+  bindResizer($("#resize-left"), {
+    side: "left", cssVar: "--left-width", storageKey: "studio-left-width", min: 180, max: 440,
+  });
+  bindResizer($("#resize-right"), {
+    side: "right", cssVar: "--right-width", storageKey: "studio-right-width", min: 230, max: 520,
+  });
+  syncButtons();
+}
+initSidebars();
+
+function refreshComposerVial(agent = composerModelAgent()) {
+  const vial = $("#context-vial");
+  if (!vial) return;
+  const u = agentUsageInfo(agent);
+  vial.dataset.level = u.level;
+  vial.dataset.agent = agent;
+  const arc = vial.querySelector(".prism-ring-arc");
+  if (arc) {
+    const circ = 47.12;
+    const clamped = u.used > 0 ? Math.max(4, Math.min(100, u.pct)) : 0;
+    arc.style.strokeDashoffset = String((circ * (1 - clamped / 100)).toFixed(2));
+  }
+  const pct = vial.querySelector(".prism-vial-pct");
+  if (pct) pct.textContent = `${Math.round(u.pct)}%`;
+  vial.title = `${NAMES[agent]} 上下文窗口：${formatTokens(u.used)} / ${formatTokens(u.limit)}（${u.pct.toFixed(1)}%，${u.source}）— 点击查看三方限额`;
+}
+
+function openContextPopover(anchor, focusAgent = null) {
+  if (!currentRoom) return;
+  const dd = Dropdown.open(anchor, "prism-ctx-menu", { preferAbove: anchor.id === "context-vial" });
+  if (!dd) return;
+  const head = el("div", "prism-ctx-head");
+  const titleWrap = el("div", "prism-ctx-title-wrap");
+  titleWrap.append(icon("vial"), el("span", "prism-ctx-title", "上下文窗口与 Token 限额"));
+  const reportBtn = el("button", "prism-ctx-mini", "发 /上下文");
+  reportBtn.type = "button";
+  reportBtn.onclick = async () => {
+    dd.close();
+    try { await api(`/api/rooms/${currentRoom}/messages`, { method: "POST", body: { text: "/上下文" } }); }
+    catch (err) { showToast("发送失败：" + err.message, "error"); }
+  };
+  head.append(titleWrap, reportBtn);
+  dd.body.appendChild(head);
+
+  const list = el("div", "prism-ctx-list");
+  AGENT_IDS.forEach((id) => {
+    const u = agentUsageInfo(id);
+    const modelDesc = ModelMenu.describe(id, readAgentModel(id));
+    const card = el("div", "prism-ctx-card" + (focusAgent === id ? " is-focus" : ""));
+    card.dataset.agent = id;
+    card.dataset.level = u.level;
+
+    const top = el("div", "prism-ctx-top");
+    const ident = el("div", "prism-ctx-ident");
+    ident.append(agentAvatar(id), el("strong", "", NAMES[id]), el("span", "prism-ctx-model", modelDesc.name));
+    const right = el("div", "prism-ctx-right");
+    const src = el("span", "prism-ctx-src", u.source);
+    const pct = el("span", "prism-ctx-pct", `${u.pct.toFixed(1)}%`);
+    right.append(src, pct);
+    top.append(ident, right);
+
+    const track = el("div", "prism-ctx-track");
+    const bar = el("span", "prism-ctx-bar");
+    bar.style.width = `${Math.min(100, u.pct)}%`;
+    track.appendChild(bar);
+
+    const grid = el("div", "prism-ctx-grid");
+    [
+      ["当前占用", `${formatTokens(u.used)} / ${formatTokens(u.limit)}`],
+      ["缓存读取", formatTokens(u.cached)],
+      ["最近输出", formatTokens(u.output)],
+      ["剩余空间", formatTokens(u.remaining)],
+    ].forEach(([k, v]) => {
+      const cell = el("div", "prism-ctx-cell");
+      cell.append(el("span", "prism-ctx-k", k), el("span", "prism-ctx-v", v));
+      grid.appendChild(cell);
+    });
+
+    const acts = el("div", "prism-ctx-actions");
+    const compactBtn = el("button", "prism-ctx-btn", "压缩 (/compact)");
+    compactBtn.type = "button";
+    compactBtn.onclick = async () => {
+      dd.close();
+      try {
+        await api(`/api/rooms/${currentRoom}/messages`, {
+          method: "POST",
+          body: { text: `/压缩 ${AGENT_MENTION_ALIAS[id]}` },
+        });
+        showToast(`已请求 ${NAMES[id]} 压缩上下文`, "info");
+      } catch (err) {
+        showToast("压缩失败：" + err.message, "error");
+      }
+    };
+    const clearBtn = el("button", "prism-ctx-btn danger", "重置 (/clear)");
+    clearBtn.type = "button";
+    clearBtn.onclick = async () => {
+      dd.close();
+      try {
+        await api(`/api/rooms/${currentRoom}/reset`, { method: "POST", body: { agents: [id] } });
+        await loadAgents();
+        showToast(`已清空 ${NAMES[id]} 的会话上下文与窗口计数`, "success");
+      } catch (err) {
+        showToast("重置失败：" + err.message, "error");
+      }
+    };
+    acts.append(compactBtn, clearBtn);
+
+    card.append(top, track, grid, acts);
+    list.appendChild(card);
+  });
+  dd.body.appendChild(list);
+  dd.reposition();
+}
+
+async function loadDynamicCommands() {
+  try {
+    const res = await api("/api/commands");
+    if (typeof setDynamicCommands === "function") setDynamicCommands(res.builtin, res.skills);
+  } catch {
+    // 使用内置默认命令表
+  }
 }
 
 // 通用确认框：lines 为若干行文字；setup(body, ok) 可往正文里加控件（如复选框）并控制确定按钮。返回 Promise<boolean>
@@ -269,6 +767,9 @@ function resetWorkspace(newWs) {
   refreshState();
   loadRooms().catch(() => { $("#procs").textContent = "已断开"; });
   CodingUI.refreshBadgeAndRoomCard();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.refreshBadge();
+  loadDynamicCommands();
+  refreshInspectorSummary();
 }
 
 function clearChat() {
@@ -482,6 +983,10 @@ async function loadAgents(tok = roomTok) {
     if (!row) {
       row = el("div", "agent-row");
       row.dataset.agent = a.id;
+      row.onclick = (e) => {
+        if (e.target.closest(".chip")) return;
+        renderContextInspector(a.id);
+      };
       const info = el("div", "agent-info");
       const head = el("div", "agent-head");
       const button = el("button", "chip");
@@ -489,20 +994,24 @@ async function loadAgents(tok = roomTok) {
       button.dataset.agent = a.id;
       button.setAttribute("aria-expanded", "false");
       button.append(el("span", "model-label"), icon("chevron", "icon chevron"));
-      head.append(el("div", "agent-name", a.name), el("span", "agent-status"));
+      const ctxBadge = el("span", "agent-ctx-badge", "0%");
+      ctxBadge.dataset.level = "calm";
+      head.append(el("div", "agent-name", a.name), el("span", "agent-status"), ctxBadge);
       info.append(head, button);
       row.append(agentAvatar(a.id), info);
       $("#agents-bar").appendChild(row);
     }
     const button = row.querySelector(".chip");
     renderAgentModel(a.id);
-    button.onclick = () => openModelMenu(button, a.id);
+    renderAgentContext(a.id);
+    button.onclick = (e) => { e.stopPropagation(); openModelMenu(button, a.id); };
     const status = row.querySelector(".agent-status");
     row.classList.toggle("busy", a.busy);
     status.classList.toggle("busy", a.busy);
     status.dataset.state = a.busy ? "busy" : a.running ? "idle" : "off";
-    status.textContent = a.busy ? "回复中" : a.running ? "空闲" : "未启动";
+    status.textContent = a.busy ? "回复中" : a.running ? "空闲" : "待机";
   }
+  renderContextInspector(inspCtxAgent);
   refreshComposerModel();
 }
 
@@ -768,10 +1277,28 @@ function buildMessage(m) {
     d = el("div", "round");
     d.appendChild(el("span", "", m.content.replace(/^──\s*|\s*──$/g, "")));
   } else {
-    // 系统提示；AI 的错误 / 没有回复行 author 仍是该 AI
+    // 系统提示；多行或带 Markdown 语法的命令结果（如 /帮助 /上下文 /状态 /diff）按富文本卡片渲染
     const name = NAMES[m.author];
     const text = isAgent && !m.content.startsWith(name) ? `${name}：${m.content}` : m.content;
-    d = el("div", "sys", text);
+    const isRich = text.includes("\n") || /\*\*|`|^\s*[-|]/m.test(text);
+    if (isRich || meta.diff?.diff_text) {
+      d = el("div", "sys sys-rich");
+      if (meta.diff?.diff_text && typeof CodingUI?.renderDiff === "function") {
+        const files = meta.diff.files || [];
+        const headLine = el("div", "sys-diff-head");
+        headLine.append(
+          icon("git-branch"),
+          el("strong", "", `分支 ${meta.diff.branch || "HEAD"} 未提交改动`),
+        );
+        d.append(headLine, CodingUI.renderDiff(meta.diff.diff_text, files, { defaultOpenMax: 2 }));
+      } else {
+        const body = el("div", "sys-body markdown-content");
+        renderMarkdown(body, text);
+        d.appendChild(body);
+      }
+    } else {
+      d = el("div", "sys", text);
+    }
     if (isAgent) d.dataset.agent = m.author;
     if (meta.activity?.length) d.appendChild(activityPanel(false));
   }
@@ -846,8 +1373,16 @@ function onEvent(ev) {
     if (stick) box.scrollTop = box.scrollHeight;
   } else if (ev.type === "coding_update") {
     CodingUI.onTaskEvent(ev.task);
+    refreshInspectorSummary();
+  } else if (ev.type === "usage") {
+    if (AGENT_IDS.includes(ev.agent)) {
+      const prev = roomAgents.get(ev.agent) || { id: ev.agent, name: NAMES[ev.agent] };
+      roomAgents.set(ev.agent, { ...prev, usage: ev.usage });
+      renderAgentContext(ev.agent);
+      refreshComposerVial();
+    }
   } else if (ev.type === "turn_end") {
-    loadAgents().catch(() => {}); loadStatus().catch(() => {}); refreshState();
+    loadAgents().catch(() => {}); loadStatus().catch(() => {}); refreshState(); refreshInspectorSummary();
   }
 }
 
@@ -862,24 +1397,84 @@ $("#jump-latest").onclick = () => {
 };
 
 // 输入
+function autoSizeInput() {
+  const input = $("#input");
+  if (!input) return;
+  input.style.height = "auto";
+  const next = Math.min(180, Math.max(36, input.scrollHeight));
+  input.style.height = next + "px";
+  input.style.overflowY = input.scrollHeight > 180 ? "auto" : "hidden";
+}
+
 async function send() {
   const input = $("#input");
   const text = input.value.trim(); if (!text || !currentRoom) return;
   const tok = roomTok;
-  input.value = ""; updateHint();
+  input.value = ""; autoSizeInput(); updateHint();
   try { await api(`/api/rooms/${currentRoom}/messages`, { method: "POST", body: { text } }); }
   catch (err) {
-    if (tok === roomTok && !input.value) { input.value = text; updateHint(); }
+    if (tok === roomTok && !input.value) { input.value = text; autoSizeInput(); updateHint(); }
     showToast("发送失败：" + err.message, "error");
   }
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); send(); };
-const autocomplete = attachAutocomplete($("#input"), { onSubmit: send, onChange: updateHint });
-$("#mention-shortcut").onclick = () => autocomplete.openFor("@");
-$("#discussion-shortcut").onclick = () => autocomplete.openFor("/");
-$("#coding-shortcut").onclick = () => CodingUI.openModal("serial");
+const autocomplete = attachAutocomplete($("#input"), { onSubmit: send, onChange: () => { autoSizeInput(); updateHint(); } });
+if ($("#composer-plus")) {
+  $("#composer-plus").onclick = (event) => {
+    const btn = event.currentTarget;
+    const dd = Dropdown.open(btn, "composer-plus-menu", { preferAbove: true });
+    if (!dd) return;
+    const list = el("div", "dropdown-options");
+    list.appendChild(Dropdown.item("@ 提及 AI", () => { dd.close(); autocomplete.openFor("@"); },
+      { leading: icon("bubble"), detail: "指定 Claude / Codex / Antigravity 回答" }));
+    list.appendChild(Dropdown.item("/ 命令列表", () => { dd.close(); autocomplete.openFor("/"); },
+      { leading: icon("terminal"), detail: "讨论、压缩、上下文、评审、技能等全部命令" }));
+    list.appendChild(Dropdown.item("协作写代码", () => { dd.close(); CodingUI.openModal("serial"); },
+      { leading: icon("code"), detail: "发起串行 / 领导 / 并行 Worktree 编码任务" }));
+    dd.body.appendChild(list);
+    dd.reposition();
+  };
+}
+if ($("#coding-shortcut")) $("#coding-shortcut").onclick = () => CodingUI.openModal("serial");
 $("#composer-model").onclick = (event) => openModelMenu(event.currentTarget);
+if ($("#context-vial")) $("#context-vial").onclick = (event) => openContextPopover(event.currentTarget, composerModelAgent());
 $("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, { method: "POST" }).catch((err) => showToast("停止失败：" + err.message, "error"));
+
+// 右侧 Inspector 快捷事件绑定
+if ($("#insp-settings-btn")) $("#insp-settings-btn").onclick = () => showView("settings");
+if ($("#insp-ws-row")) $("#insp-ws-row").onclick = () => $("#workspace")?.click();
+if ($("#insp-ext-row")) $("#insp-ext-row").onclick = () => showView("extensions");
+if ($("#insp-all-conclusions")) $("#insp-all-conclusions").onclick = () => showView("conclusions");
+if ($("#insp-code-btn")) $("#insp-code-btn").onclick = () => CodingUI.openModal("serial");
+document.querySelectorAll("#insp-ctx-tabs [data-ctx-agent]").forEach((btn) => {
+  btn.onclick = () => renderContextInspector(btn.dataset.ctxAgent);
+});
+if ($("#insp-compact-btn")) {
+  $("#insp-compact-btn").onclick = async () => {
+    if (!currentRoom) return;
+    try {
+      await api(`/api/rooms/${currentRoom}/messages`, {
+        method: "POST",
+        body: { text: `/压缩 ${AGENT_MENTION_ALIAS[inspCtxAgent]}` },
+      });
+      showToast(`已请求 ${NAMES[inspCtxAgent]} 压缩上下文`, "info");
+    } catch (err) {
+      showToast("压缩失败：" + err.message, "error");
+    }
+  };
+}
+if ($("#insp-clear-btn")) {
+  $("#insp-clear-btn").onclick = async () => {
+    if (!currentRoom) return;
+    try {
+      await api(`/api/rooms/${currentRoom}/reset`, { method: "POST", body: { agents: [inspCtxAgent] } });
+      await loadAgents();
+      showToast(`已重置 ${NAMES[inspCtxAgent]} 会话上下文`, "success");
+    } catch (err) {
+      showToast("重置失败：" + err.message, "error");
+    }
+  };
+}
 $("#messages").addEventListener("click", (e) => {
   const chip = e.target.closest?.(".welcome-chip");
   if (!chip || !currentRoom) return;
@@ -894,6 +1489,7 @@ $("#messages").addEventListener("click", (e) => {
   input.value = snippet.startsWith("/") ? snippet + current.replace(/^\/\S*\s*/, "") : (current && !/\s$/.test(current) ? current + " " : current) + snippet;
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
+  autoSizeInput();
   updateHint();
 });
 function updateComposer() {
@@ -917,7 +1513,8 @@ function draftRecipients(text) {
 }
 
 function composerModelAgent(text = $("#input").value.trim(), recipients = draftRecipients(text)) {
-  const isCmd = text.startsWith("/讨论") || text.startsWith("/写代码") || text.startsWith("/并行写代码");
+  const isCmd = text.startsWith("/");
+  if (isCmd && recipients.length === 1) return recipients[0];
   return !discussing && !isCmd && recipients.length === 1 ? recipients[0] : composerAgent;
 }
 
@@ -934,6 +1531,7 @@ function refreshComposerModel(agent = composerModelAgent()) {
   const description = [NAMES[agent], name, effort].filter(Boolean).join(" · ");
   button.title = description;
   button.setAttribute("aria-label", `输入栏模型设置：${description}`);
+  refreshComposerVial(agent);
 }
 
 function updateHint() {
@@ -944,13 +1542,49 @@ function updateHint() {
   $("#send").disabled = !currentRoom || !t;
   if (!currentRoom) { hint.textContent = ""; return; }
   if (discussing) { hint.textContent = "讨论进行中：发送的内容作为插话（并入下一轮）"; return; }
-  let to = recipients === AGENT_IDS ? "全部" : recipients.map((id) => NAMES[id]).join("、");
-  if (t.startsWith("/讨论")) to = "结构化讨论（三方）";
-  else if (t.startsWith("/并行写代码")) to = "并行写代码（独立 git worktree）" + (to ? ` · ${to}` : "");
-  else if (t.startsWith("/写代码")) to = "串行写代码（编写 → 审查）" + (to ? ` · ${to}` : "");
+  const to = recipients === AGENT_IDS ? "全部" : recipients.map((id) => NAMES[id]).join("、");
+  const cmd = (t.split(/\s+/)[0] || "").toLowerCase();
+  const cmdHints = {
+    "/讨论": "结构化讨论（三方方案互评并保存结论）",
+    "/并行写代码": "并行写代码（独立 git worktree）" + (to ? ` · ${to}` : ""),
+    "/领导写代码": "领导统筹写代码（老大派活与验收）" + (to ? ` · ${to}` : ""),
+    "/写代码": "串行写代码（多角色闭环）" + (to ? ` · ${to}` : ""),
+    "/压缩": "压缩摘要并重置上下文窗口" + (to ? ` · ${to}` : " · 已启动会话"),
+    "/compact": "压缩摘要并重置上下文窗口" + (to ? ` · ${to}` : " · 已启动会话"),
+    "/清空": "重置 AI 会话与上下文计数" + (to ? ` · ${to}` : " · 全部"),
+    "/clear": "重置 AI 会话与上下文计数" + (to ? ` · ${to}` : " · 全部"),
+    "/reset": "重置 AI 会话与上下文计数" + (to ? ` · ${to}` : " · 全部"),
+    "/new": "重置 AI 会话与上下文计数" + (to ? ` · ${to}` : " · 全部"),
+    "/上下文": "输出三位 AI 上下文窗口占用与限额明细",
+    "/context": "输出三位 AI 上下文窗口占用与限额明细",
+    "/cost": "输出三位 AI 上下文窗口占用与限额明细",
+    "/状态": "查看当前讨论室权限、模型、进程与 Git 状态",
+    "/status": "查看当前讨论室权限、模型、进程与 Git 状态",
+    "/权限": "切换对话权限（只读 / 修改 / 完全）",
+    "/perm": "切换对话权限（只读 / 修改 / 完全）",
+    "/diff": "查看当前工作区 Git 变更统计",
+    "/评审": "对当前工作区改动发起只读代码评审" + (to ? ` · ${to}` : ""),
+    "/review": "对当前工作区改动发起只读代码评审" + (to ? ` · ${to}` : ""),
+    "/规划": "只读架构拆解与分步实施计划" + (to ? ` · ${to}` : ""),
+    "/plan": "只读架构拆解与分步实施计划" + (to ? ` · ${to}` : ""),
+    "/记忆": "检索工作区共享记忆",
+    "/memory": "检索工作区共享记忆",
+    "/扩展": "列出项目（可编辑）与全局（只读）Skill / Plugin / MCP",
+    "/skills": "列出项目（可编辑）与全局（只读）Skills",
+    "/plugins": "列出项目（可编辑）与全局（只读）Plugins",
+    "/mcp": "列出项目（可编辑）与全局（只读）MCP 服务器",
+    "/技能": "加载指定 Skill 提示并交由 AI 执行" + (to ? ` · ${to}` : ""),
+    "/skill": "加载指定 Skill 提示并交由 AI 执行" + (to ? ` · ${to}` : ""),
+    "/帮助": "显示全部可用 / 命令速查表",
+    "/help": "显示全部可用 / 命令速查表",
+  };
+  if (Object.hasOwn(cmdHints, cmd)) {
+    hint.textContent = "命令：" + cmdHints[cmd];
+    return;
+  }
   hint.textContent = "将发给：" + (to || (settings.random_mode === "single" ? "随机 1 位" : "随机 1–3 位"));
 }
-$("#input").addEventListener("input", updateHint);
+$("#input").addEventListener("input", () => { autoSizeInput(); updateHint(); });
 
 // 其他页面
 function updateHeading() {
@@ -990,6 +1624,8 @@ for (const id of ["nav-toggle", "participants-toggle"]) {
 function showView(name) {
   viewTok++;
   Dropdown.close();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
+  closeWorkspaceDiffDrawer();
   $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("main").dataset.view = name;
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
@@ -999,6 +1635,7 @@ function showView(name) {
   updateComposer();
   const fail = (err) => $("#view-" + name).appendChild(el("p", "muted", "加载失败：" + err.message));
   if (name === "coding") CodingUI.renderView($("#view-coding")).catch(fail);
+  if (name === "extensions") ExtensionsUI.renderView($("#view-extensions")).catch(fail);
   if (name === "memory") renderMemory().catch(fail);
   if (name === "conclusions") renderConclusions().catch(fail);
   if (name === "settings") renderSettings().catch(fail);
@@ -1490,5 +2127,11 @@ async function renderSettings() {
   v.appendChild(stack);
 }
 
-refreshState().then(() => { loadRooms(); CodingUI.refreshBadgeAndRoomCard(); }).catch(() => { $("#procs").textContent = "已断开"; });
+refreshState().then(() => {
+  loadRooms();
+  CodingUI.refreshBadgeAndRoomCard();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.refreshBadge();
+  loadDynamicCommands();
+  refreshInspectorSummary();
+}).catch(() => { $("#procs").textContent = "已断开"; });
 updateComposer();

@@ -8,8 +8,15 @@
   <script>
     (() => {
       try {
+        const root = document.documentElement;
         const saved = localStorage.getItem("studio-theme");
-        if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+        if (["light", "crystal", "dark", "obsidian"].includes(saved)) root.dataset.theme = saved;
+        const lw = Number(localStorage.getItem("studio-left-width"));
+        if (lw >= 180 && lw <= 460) root.style.setProperty("--left-width", lw + "px");
+        const rw = Number(localStorage.getItem("studio-right-width"));
+        if (rw >= 220 && rw <= 560) root.style.setProperty("--right-width", rw + "px");
+        if (localStorage.getItem("studio-left-collapsed") === "1") root.dataset.leftCollapsed = "true";
+        if (localStorage.getItem("studio-right-collapsed") === "1") root.dataset.rightCollapsed = "true";
       } catch {}
     })();
   </script>
@@ -52,16 +59,25 @@
             <span>代码协作</span>
             <span id="coding-nav-badge" class="nav-badge hidden">0</span>
           </button>
+          <button type="button" class="nav" data-view="extensions">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#puzzle"></use></svg>
+            <span>扩展中心</span>
+            <span id="extensions-nav-badge" class="nav-badge hidden">0</span>
+          </button>
           <button type="button" class="nav" data-view="memory"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#layers"></use></svg>记忆面板</button>
           <button type="button" class="nav" data-view="conclusions"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>讨论结论</button>
           <button type="button" class="nav" data-view="trash"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#trash"></use></svg>回收站</button>
           <button type="button" class="nav" data-view="settings"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#settings"></use></svg>设置</button>
         </div>
       </div>
+      <div id="resize-left" class="rail-resizer rail-resizer-left" role="separator" aria-orientation="vertical" aria-label="调整左侧边栏宽度（双击恢复默认）" title="拖动调整宽度，双击恢复默认"></div>
     </nav>
     <main data-view="chat">
       <header id="topbar">
         <div class="page-heading">
+          <button type="button" id="toggle-left-rail" class="icon-button rail-toggle-btn" title="折叠或展开左侧导航栏" aria-label="折叠或展开左侧导航栏" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#panel-left"></use></svg>
+          </button>
           <h1 id="page-title">讨论室</h1>
           <div id="room-mode" class="muted" role="status"></div>
         </div>
@@ -72,13 +88,12 @@
             <span id="perm-label">只读</span>
             <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
           </button>
-          <label class="web-switch" title="仅对 Claude 和 Codex 生效">
-            <span>联网</span>
-            <input type="checkbox" id="web-toggle" role="switch" aria-label="联网（仅对 Claude 和 Codex 生效）">
-          </label>
-          <button type="button" id="theme-toggle" class="icon-button theme-btn" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+          <button type="button" id="theme-toggle" class="icon-button theme-btn" title="切换主题配色" aria-label="切换主题配色">
             <svg class="icon icon-sun" aria-hidden="true"><use href="assets/icons.svg#sun"></use></svg>
             <svg class="icon icon-moon" aria-hidden="true"><use href="assets/icons.svg#moon"></use></svg>
+          </button>
+          <button type="button" id="toggle-right-rail" class="icon-button rail-toggle-btn" title="折叠或展开右侧信息栏" aria-label="折叠或展开右侧信息栏" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#panel-right"></use></svg>
           </button>
           <button type="button" id="stop-all" class="danger">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>
@@ -87,30 +102,128 @@
         </div>
       </header>
       <aside id="room-details" aria-labelledby="participants-title">
-        <div class="participants-heading">
-          <h2 id="participants-title">参与者</h2>
-          <button type="button" id="participants-toggle" class="icon-button" aria-label="参与者和讨论进度" aria-controls="participants-content" aria-expanded="false">
+        <div id="resize-right" class="rail-resizer rail-resizer-right" role="separator" aria-orientation="vertical" aria-label="调整右侧信息栏宽度（双击恢复默认）" title="拖动调整宽度，双击恢复默认"></div>
+        <div class="participants-heading mobile-only-head">
+          <h2 id="participants-title">工作区与上下文</h2>
+          <button type="button" id="participants-toggle" class="icon-button" aria-label="展开工作区与上下文面板" aria-controls="participants-content" aria-expanded="false">
             <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
           </button>
         </div>
-        <div id="participants-content">
-          <div id="agents-bar"></div>
-          <section id="discussion-progress" class="hidden" aria-labelledby="progress-title">
-            <h2 id="progress-title">讨论进度</h2>
-            <ol id="progress-steps" aria-label="讨论轮次"></ol>
-            <p id="progress-caption" class="muted"></p>
-          </section>
-          <section id="room-coding-card" class="hidden" aria-labelledby="room-coding-title">
-            <div class="room-coding-head">
-              <h2 id="room-coding-title">代码协作</h2>
-              <span id="room-coding-badge" class="coding-status-pill"></span>
+        <div id="participants-content" class="inspector-stack">
+          <!-- 1. Environment -->
+          <section class="insp-section" id="insp-env" aria-label="工作区环境">
+            <div class="insp-head">
+              <h2 class="insp-title">环境</h2>
+              <button type="button" id="insp-settings-btn" class="icon-button insp-head-btn" title="打开工作室设置" aria-label="打开工作室设置">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#settings"></use></svg>
+              </button>
             </div>
-            <p id="room-coding-prompt" class="room-coding-prompt"></p>
-            <div id="room-coding-agents" class="room-coding-agents"></div>
-            <button type="button" id="room-coding-open" class="room-coding-btn">
-              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
-              查看 Diff 与合并
+            <div class="insp-env-list">
+              <button type="button" id="insp-ws-row" class="insp-env-row insp-env-btn" title="点击切换工作区">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg>
+                <span class="insp-env-primary" id="insp-ws-name">加载中…</span>
+                <span class="insp-env-sub" id="insp-ws-parent"></span>
+              </button>
+              <div class="insp-env-row" id="insp-git-row">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
+                <span class="insp-env-primary" id="insp-git-branch">—</span>
+                <span class="insp-git-dot" id="insp-git-state"></span>
+              </div>
+              <label class="insp-env-row insp-switch-row" title="仅对 Claude 和 Codex 生效">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg>
+                <span class="insp-env-primary">联网搜索</span>
+                <input type="checkbox" id="web-toggle" role="switch" aria-label="联网搜索（仅对 Claude 和 Codex 生效）">
+              </label>
+            </div>
+          </section>
+
+          <!-- 2. Agents -->
+          <section class="insp-section" id="insp-agents" aria-label="参与者">
+            <div class="insp-head">
+              <h2 class="insp-title">参与者</h2>
+              <span class="insp-head-meta">点击查看上下文</span>
+            </div>
+            <div id="agents-bar"></div>
+          </section>
+
+          <!-- 3. Context Breakdown (Claude Desktop Inspector style) -->
+          <section class="insp-section" id="insp-context" aria-label="上下文窗口">
+            <div class="insp-head">
+              <h2 class="insp-title">上下文</h2>
+              <div class="insp-agent-tabs" id="insp-ctx-tabs" role="tablist" aria-label="选择要查看的 AI 上下文">
+                <button type="button" class="insp-agent-tab" data-ctx-agent="claude" role="tab">Claude</button>
+                <button type="button" class="insp-agent-tab" data-ctx-agent="codex" role="tab">Codex</button>
+                <button type="button" class="insp-agent-tab active" data-ctx-agent="antigravity" role="tab">Agy</button>
+              </div>
+            </div>
+            <div id="insp-ctx-panel" class="insp-ctx-panel" data-level="calm">
+              <div class="insp-ctx-headline">
+                <strong class="insp-ctx-used-pct" id="insp-ctx-pct">0% 已用</strong>
+                <span class="insp-ctx-ratio" id="insp-ctx-ratio">0 / 1M</span>
+              </div>
+              <div class="insp-ctx-bar" aria-hidden="true">
+                <span class="insp-seg seg-input" id="insp-seg-input"></span>
+                <span class="insp-seg seg-cache" id="insp-seg-cache"></span>
+                <span class="insp-seg seg-output" id="insp-seg-output"></span>
+              </div>
+              <div class="insp-ctx-rows" id="insp-ctx-rows"></div>
+              <div class="insp-ctx-foot">
+                <span class="insp-ctx-hint" id="insp-ctx-hint">剩余可用 —</span>
+                <div class="insp-ctx-btns">
+                  <button type="button" id="insp-compact-btn" class="insp-action-btn">压缩会话</button>
+                  <button type="button" id="insp-clear-btn" class="insp-action-btn insp-action-ghost" title="重置该 AI 的会话上下文与窗口计数">重置</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4. Extensions / MCP Summary -->
+          <section class="insp-section insp-section-compact" id="insp-extensions" aria-label="扩展与工具">
+            <button type="button" id="insp-ext-row" class="insp-nav-row">
+              <span class="insp-nav-label">扩展与 MCP</span>
+              <span class="insp-nav-meta" id="insp-ext-meta">加载中…</span>
+              <svg class="icon chevron-right" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
             </button>
+          </section>
+
+          <!-- 5. Outputs & Discussion Progress -->
+          <section class="insp-section" id="insp-outputs" aria-label="产出与讨论结论">
+            <div class="insp-head">
+              <h2 class="insp-title">产出与结论</h2>
+              <button type="button" id="insp-all-conclusions" class="insp-head-link">全部</button>
+            </div>
+            <section id="discussion-progress" class="hidden" aria-labelledby="progress-title">
+              <h2 id="progress-title">讨论进度</h2>
+              <ol id="progress-steps" aria-label="讨论轮次"></ol>
+              <p id="progress-caption" class="muted"></p>
+            </section>
+            <div id="insp-conclusions" class="insp-outputs-list"></div>
+          </section>
+
+          <!-- 6. Workspace Changes & Coding -->
+          <section class="insp-section" id="insp-changes" aria-label="工作区改动">
+            <div class="insp-head">
+              <h2 class="insp-title">代码改动</h2>
+              <span class="insp-head-meta" id="insp-changes-files"></span>
+            </div>
+            <div class="insp-changes-row">
+              <div class="insp-diff-stat" id="insp-diff-stat">
+                <span class="muted">工作区干净</span>
+              </div>
+              <button type="button" id="insp-code-btn" class="insp-action-btn">协作写代码</button>
+            </div>
+            <section id="room-coding-card" class="hidden" aria-labelledby="room-coding-title">
+              <div class="room-coding-head">
+                <h2 id="room-coding-title">当前协作任务</h2>
+                <span id="room-coding-badge" class="coding-status-pill"></span>
+              </div>
+              <p id="room-coding-prompt" class="room-coding-prompt"></p>
+              <div id="room-coding-agents" class="room-coding-agents"></div>
+              <button type="button" id="room-coding-open" class="room-coding-btn">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
+                查看 Diff 与合并
+              </button>
+            </section>
           </section>
         </div>
       </aside>
@@ -128,14 +241,27 @@
           </button>
         </div>
         <div id="composer-area">
-          <button type="button" id="jump-latest" class="hidden">
+          <button type="button" id="jump-latest" class="hidden" title="跳到最新消息" aria-label="跳到最新消息">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
-            跳到最新
           </button>
           <form id="composer">
-            <textarea id="input" rows="2" autocomplete="off" aria-label="消息" placeholder="输入消息，用 @ 指定 AI，/讨论 评议方案，或点击「协作写代码」开始编码…"></textarea>
-            <div class="composer-toolbar">
-              <div class="composer-shortcuts">
+            <div class="composer-shell">
+              <button type="button" id="composer-plus" class="icon-button composer-plus" title="插入 @ 提及、/ 命令或发起协作写代码" aria-label="快捷工具菜单" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#plus"></use></svg>
+              </button>
+              <textarea id="input" rows="1" autocomplete="off" aria-label="消息" placeholder="输入消息，@ 提及 AI 或 / 命令…"></textarea>
+              <div class="composer-inline-actions">
+                <button type="button" id="stop" class="icon-button composer-stop" title="停止当前回复" aria-label="停止当前回复">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>
+                </button>
+                <button type="submit" class="primary composer-send" id="send" title="发送消息" aria-label="发送消息">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#send"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="composer-footer">
+              <div id="hint" class="muted"></div>
+              <div class="composer-meta-controls">
                 <button type="button" id="composer-model" class="composer-model" aria-label="输入栏模型设置" aria-expanded="false">
                   <img class="agent-avatar" src="assets/antigravity.png" alt="">
                   <span class="composer-model-agent">Antigravity</span>
@@ -143,29 +269,24 @@
                   <span class="composer-model-effort" hidden></span>
                   <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
                 </button>
-                <button type="button" class="key-button" id="mention-shortcut">@ 提及</button>
-                <button type="button" class="key-button" id="discussion-shortcut">/讨论</button>
-                <button type="button" class="key-button key-button-code" id="coding-shortcut">
+                <button type="button" id="coding-shortcut" class="composer-ghost-btn" title="发起串行 / 领导 / 并行协作写代码">
                   <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#code"></use></svg>
-                  协作写代码
+                  <span>协作写代码</span>
                 </button>
-              </div>
-              <div class="composer-actions">
-                <button type="button" id="stop">
-                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>
-                  停止
-                </button>
-                <button type="submit" class="primary" id="send">
-                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#send"></use></svg>
-                  发送
+                <button type="button" id="context-vial" class="prism-ring-btn" data-level="calm" aria-label="上下文窗口限额" aria-expanded="false" title="查看各 AI 上下文窗口用量与限额">
+                  <svg class="prism-ring-svg" viewBox="0 0 20 20" aria-hidden="true">
+                    <circle class="prism-ring-track" cx="10" cy="10" r="7.5"></circle>
+                    <circle class="prism-ring-arc" cx="10" cy="10" r="7.5" stroke-dasharray="47.12" stroke-dashoffset="47.12"></circle>
+                  </svg>
+                  <span class="prism-vial-pct">0%</span>
                 </button>
               </div>
             </div>
           </form>
-          <div id="hint" class="muted"></div>
         </div>
       </section>
       <section id="view-coding" class="view utility-view hidden" aria-labelledby="page-title"></section>
+      <section id="view-extensions" class="view utility-view hidden" aria-labelledby="page-title"></section>
       <section id="view-memory" class="view utility-view hidden" aria-labelledby="page-title"></section>
       <section id="view-conclusions" class="view utility-view hidden" aria-labelledby="page-title"></section>
       <section id="view-trash" class="view utility-view trash-view hidden" aria-labelledby="page-title"></section>
@@ -200,6 +321,7 @@
   <script src="markdown.js"></script>
   <script src="model-menu.js"></script>
   <script src="coding.js"></script>
+  <script src="extensions.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -24,7 +24,14 @@
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
 | GET | `/api/rooms/{id}/status` | `{discussion, busy:[agent]}`：是否正在结构化讨论（讨论中发送的消息作为插话并入下一轮）、正在回复的 AI |
-| GET | `/api/rooms/{id}/agents` | `[{id,name,model,effort,running,busy}]`（model/effort 为 null 表示默认） |
+| GET | `/api/rooms/{id}/agents` | `[{id,name,model,effort,running,busy,usage}]`（`model`/`effort` 为 null 表示默认；`usage` 为归一化上下文窗口与 token 用量 `{used,limit,pct,remaining,level,input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,total_tokens,turns,source,updated}`） |
+| POST | `/api/rooms/{id}/reset` | 可选 body `{agents?:[agent]}`；重置指定或全部 AI 的会话 ID 与上下文窗口计量（保留讨论室历史消息），返回 `{ok:true, agents:[...]}` |
+| GET | `/api/commands` | `{builtin:[...], skills:[...]}`：返回全部内置 `/` 命令（含中英文别名与分类）以及当前工作区和全局动态发现的 Skill 快捷命令 |
+| GET | `/api/extensions` | 发现并汇总项目级（`editable:true`）与全局级（`editable:false`，只读）Skill / Plugin / MCP，返回 `{workspace, skills, plugins, mcps, counts}`（MCP 敏感环境变量/请求头自动脱敏） |
+| GET | `/api/extensions/detail?kind=&scope=&provider=&name=` | 读取单个 Skill / Plugin / MCP 详情与原文（MCP 敏感值脱敏） |
+| PUT / DELETE | `/api/extensions/skills/{name}` | 仅限 `scope="project"`；在当前工作区 `.agents/skills` / `.claude/skills` / `.codex/skills` / `.gemini/skills` 内新增、编辑或删除项目 Skill（传 `scope="global"` 或符号链接越界一律返回 403） |
+| PUT / DELETE | `/api/extensions/plugins/{name}` | 仅限 `scope="project"`；在当前工作区 `.claude/plugins` / `.codex/plugins` / `.gemini/plugins` 内新增、编辑或删除项目 Plugin 清单（全局一律 403） |
+| PUT / DELETE | `/api/extensions/mcps/{name}` | 仅限 `scope="project"`；在当前工作区根目录 `.mcp.json` 中新增、编辑或删除项目 MCP（全局一律 403；二次编辑保持脱敏占位符 `••••` 时保留原密钥） |
 | PUT | `/api/rooms/{id}/agents/{agent}` | body `{model, effort}`（字符串或 null，null = 用设置里的默认）切换模型（下一条消息起生效），返回该 AI 的新信息 |
 | GET | `/api/rooms/{id}/models/{agent}` | `{models:[{id,name,efforts}], cached, error?}`；会按需启动该 AI（最长等 120 秒），失败时返回上次缓存且 `cached:true` |
 | GET / PUT | `/api/settings` | 读取 / 局部更新设置（只认已知键，返回完整设置） |
@@ -45,10 +52,12 @@
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
 | POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换。同一时间只能开一个，已有对话框打开时为 409 |
 | GET | `/api/coding/git` | `{is_git, root, branch, head, dirty, error}`：检测当前工作区是否具备并行 git worktree 条件 |
+| GET | `/api/workspace/summary` | `{workspace, name, parent, git, changes:{files,added,deleted,top_files}, conclusions:[...], extensions:{...}}`：右侧工作区 Inspector 面板的一次性轻量汇总 |
+| GET | `/api/workspace/diff` | `{is_git, branch, head, error, has_changes, files, diff_stat, diff_text}`：返回当前工作区实时未提交改动的按文件列表与 Unified Diff 原文（供终端风格可折叠查看） |
 | GET | `/api/coding/tasks?room_id=` | 列出协作写代码任务（按时间倒序，含候选分支摘要） |
-| GET | `/api/coding/tasks/{task_id}` | 协作写代码任务详情（含各候选分支的改动文件清单、`diff_stat` 与 `diff_text`） |
-| POST | `/api/coding/tasks` | body `{room_id, mode:"serial"\|"leader"\|"parallel", prompt, agents?, roles?, agent_prompts?:{agent:string}, permissions?:{agent:"read-only"\|"edit"\|"full"}, leader?, rounds?, workspace}`，202 立即返回任务对象并异步执行。`serial` 支持规划/编写/测试/评审/文档角色 + 每 AI 权限与额外提示；`leader` 需 1 位 `leader` 与至少 1 位 `worker`，通过相互 `@` 统筹派活与汇报；`parallel` 无需角色，直接通过 `agent_prompts` 为各 AI 分配独立 Worktree 任务（`prompt` 可留空） |
-| POST | `/api/coding/tasks/{task_id}/candidates/{agent}/merge?workspace=` | 将指定 AI 的并行 worktree 分支安全合并到主工作区当前分支并清理 worktree（工作区有未提交改动或合并冲突返回 409 并自动中止合并） |
+| GET | `/api/coding/tasks/{task_id}` | 协作写代码任务详情（含各候选分支的改动文件清单、`diff_stat`、`diff_text`、主仓库基线 `repo_branch`/`repo_head`/`repo_dirty` 及待合并分支的 `merge_preview` 只读冲突预检） |
+| POST | `/api/coding/tasks` | body `{room_id, mode:"serial"\|"leader"\|"parallel", prompt, agents?, roles?, agent_prompts?:{agent:string}, permissions?:{agent:"read-only"\|"edit"\|"full"}, leader?, isolated?:bool, rounds?, workspace}`，202 立即返回任务对象并异步执行。`serial` / `leader` 在干净 Git 仓库默认走单任务隔离 Worktree（`isolated=false` 可切换为直写主工作区）；`parallel` 无需角色，通过 `agent_prompts` 为各 AI 分配独立 Worktree 任务（`prompt` 可留空） |
+| POST | `/api/coding/tasks/{task_id}/candidates/{agent}/merge?workspace=` | 可选 body `{expected_branch?, expected_base_head?, expected_candidate_sha?}`；先强校验审阅版本并用 `git merge-tree` 只读预检冲突，再经 `merging` 状态安全合并到当前分支并清理 worktree（版本过期、主工作区脏或冲突均返回 409 且不改动主工作区） |
 | POST | `/api/coding/tasks/{task_id}/candidates/{agent}/discard?workspace=` | 放弃并清理指定 AI 的并行 worktree 与临时分支 |
 | POST | `/api/coding/tasks/{task_id}/cleanup?workspace=` | 清理任务下全部尚未合并的 worktree 与临时分支 |
 
@@ -139,6 +148,7 @@
 
 - `{type:"room_deleted", room_id}`：该讨论室已被删除，前端应离开它并刷新讨论室列表。
 - `{type:"coding_update", task}`：协作写代码任务状态或候选 worktree 分支发生变化，前端同步刷新侧栏徽章、右侧卡片与代码协作页。
+- `{type:"usage", agent, usage}`：该 AI 在本轮回复完成或会话重置后的最新上下文窗口与 Token 计量（前端实时更新侧栏光学条与输入栏液位瓶）。
 - `{type:"workspace_changed", workspace}`：工作区已切换，服务端随后以关闭码 1012 断开。
 
 断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。

@@ -19,7 +19,8 @@
 | GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}`。讨论室与消息的 id 永不复用（删掉的 id 不会再分配） |
 | GET | `/api/rooms/{id}/delete-preview?name=&created=&workspace=&permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为回收站的大致路径，实际文件夹名按删除时的时间生成） |
 | DELETE | `/api/rooms/{id}?name=&created=&workspace=&permanent=false` | 删除讨论室，见下方「删除讨论室」 |
-| GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的） |
+| GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的），含进行中回复的执行活动快照 |
+| GET | `/api/workspace/image?workspace=…&path=…` | 同源页面内预览当前工作区的图片，支持相对路径及工作区内绝对路径 |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
 | GET | `/api/rooms/{id}/status` | `{discussion, busy:[agent]}`：是否正在结构化讨论（讨论中发送的消息作为插话并入下一轮）、正在回复的 AI |
@@ -43,6 +44,13 @@
 | GET | `/api/workspaces` | `{current, recent:[路径]}`：当前工作区与最近工作区（最新在前，最多 8 个，已不存在的文件夹不列出） |
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
 | POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换。同一时间只能开一个，已有对话框打开时为 409 |
+| GET | `/api/coding/git` | `{is_git, root, branch, head, dirty, error}`：检测当前工作区是否具备并行 git worktree 条件 |
+| GET | `/api/coding/tasks?room_id=` | 列出协作写代码任务（按时间倒序，含候选分支摘要） |
+| GET | `/api/coding/tasks/{task_id}` | 协作写代码任务详情（含各候选分支的改动文件清单、`diff_stat` 与 `diff_text`） |
+| POST | `/api/coding/tasks` | body `{room_id, mode:"serial"\|"leader"\|"parallel", prompt, agents?, roles?, agent_prompts?:{agent:string}, permissions?:{agent:"read-only"\|"edit"\|"full"}, leader?, rounds?, workspace}`，202 立即返回任务对象并异步执行。`serial` 支持规划/编写/测试/评审/文档角色 + 每 AI 权限与额外提示；`leader` 需 1 位 `leader` 与至少 1 位 `worker`，通过相互 `@` 统筹派活与汇报；`parallel` 无需角色，直接通过 `agent_prompts` 为各 AI 分配独立 Worktree 任务（`prompt` 可留空） |
+| POST | `/api/coding/tasks/{task_id}/candidates/{agent}/merge?workspace=` | 将指定 AI 的并行 worktree 分支安全合并到主工作区当前分支并清理 worktree（工作区有未提交改动或合并冲突返回 409 并自动中止合并） |
+| POST | `/api/coding/tasks/{task_id}/candidates/{agent}/discard?workspace=` | 放弃并清理指定 AI 的并行 worktree 与临时分支 |
+| POST | `/api/coding/tasks/{task_id}/cleanup?workspace=` | 清理任务下全部尚未合并的 worktree 与临时分支 |
 
 ## 删除讨论室
 
@@ -108,12 +116,13 @@
 - `DELETE /api/trash/conclusions/{name}`：彻底删除，返回 `{ok:true}`。
 - 名字只认结论文件夹（或其 `.trash/`）下直接的 `.md` 文件，不存在或不合法为 404。
 
-设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
-设置改动对已在运行的 AI 也生效：联网开关、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。
+设置字段：`summarizer`（`claude`/`codex`/`antigravity`）、`discussion_rounds`、`max_ai_hops`、`turn_timeout_sec`、`idle_close_min`（正整数）、`random_mode`（`multi` 随机 1–3 位 / `single` 只随机 1 位）、`permission_mode`（`read-only` 只读 / `edit` 修改 / `full` 完全权限，默认 `read-only`）、`web_search`（布尔，只对 Claude / Codex 生效，Antigravity 没有联网开关）、`default_models` / `default_efforts`（`{agent: 字符串或 null}`，整体替换）。
+设置改动对已在运行的 AI 也生效：联网开关、权限级别、默认模型 / 强度在该 AI 下一次回复前应用（需要时按会话 ID 重启进程，上下文保留）。讨论室里单独选的模型优先于默认。
 
-消息对象：`{id, room_id, author, kind, content, created}`
+消息对象：`{id, room_id, author, kind, content, created, status, meta}`
 - `author`：`user` / `claude` / `codex` / `antigravity` / `system`
 - `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`；`update` 另带 `old`（修改前的内容），用于撤销）
+- `status` 为 `streaming` 或 `done`。完成后可在 `meta` 读取 `error`、`memory` 和 `activity`。活动按顺序保存，每项含 `kind`、`text`。`kind` 包含回复阶段（`phase`）、CLI 状态（`status`）、工具（`tool`）、CLI 提供的摘要（`summary`）和公开进度说明（`commentary`）。工具可附带 `tool_id`、`action`、`state`、`detail` 和递增的 `revision`。历史消息与实时快照使用同一结构。
 
 记忆对象：`{id, agent, type, room, room_id?, created, updated, content}`（`room_id` 为产生它的讨论室，旧记忆没有），`type` 为 `user`/`feedback`/`project`/`reference`，时间为 Unix 秒。
 
@@ -121,12 +130,15 @@
 
 连上即开始收该讨论室的实时事件（建议先连 WebSocket 再拉历史消息，按消息 `id` 去重）。服务端推送 JSON：
 - `{type:"message", message}`：新消息已落库
-- `{type:"turn_start", agent}` / `{type:"turn_end", agent}`
-- `{type:"delta", agent, text}`：流式文本片段（回合结束后以 `message` 事件给出完整、去掉记忆标记的内容）
-- `{type:"tool", agent, text}`：AI 正在使用的只读工具
-- `{type:"resync"}`：客户端处理太慢，服务端丢掉了积压的事件。客户端应清掉正在输出的气泡，用 `GET /api/rooms/{id}/messages?after=<已收到的最大消息 id>` 补拉消息（按 id 去重），并重新拉取 AI 状态（`/agents`、`/status`），之后照常接收新事件。
+- `{type:"message_update", message}`：回复结束，按相同 id 替换预留行，正文已去掉记忆标记
+- `{type:"turn_start", agent, message_id}` / `{type:"turn_end", agent}`
+- `{type:"delta", agent, message_id, text}`：正文流式片段
+- `{type:"tool", agent, message_id, text}`：AI 使用的工具
+- `{type:"activity", agent, message_id, index, kind, text, …}`：执行活动单项快照。按回复 id 和活动序号合并。工具项有 `revision` 时优先保留较新版本，其余项的 `text` 包含截至当前的累计文本。
+- `{type:"resync"}`：服务端丢掉了积压事件。客户端从最近一条消息或最早的流式回复前补拉，按 id 合并正文和活动快照，并重新拉取 AI 状态（`/agents`、`/status`）。
 
 - `{type:"room_deleted", room_id}`：该讨论室已被删除，前端应离开它并刷新讨论室列表。
+- `{type:"coding_update", task}`：协作写代码任务状态或候选 worktree 分支发生变化，前端同步刷新侧栏徽章、右侧卡片与代码协作页。
 - `{type:"workspace_changed", workspace}`：工作区已切换，服务端随后以关闭码 1012 断开。
 
 断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。

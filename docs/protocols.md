@@ -4,7 +4,7 @@
 
 ## 0. 公共部分
 
-**统一事件**（`AgentEvent`）：`delta`（文本增量）、`tool`（开始用工具）、`done`、`error`。一个回合以 `done` 或 `error` 结束。
+**统一事件**（`AgentEvent`）：`delta`（正文增量）、`tool`（工具开始或后续更新，可附工具 ID、操作、状态和详情）、`status`（分析或回退阶段）、`summary`（CLI 提供的可读摘要增量）、`commentary`（公开进度说明）、`done`、`error`。一个回合以 `done` 或 `error` 结束。
 
 **进程启动**（`ProcessManager.spawn`）
 - 实际命令为 `python -I studio/watchdog.py <工作室PID> <cli> ...`，看门脚本领头，`start_new_session=True` 独立进程组；stderr 写 `logs/<label>.log`；stdout 的 StreamReader limit 为 32MB。
@@ -53,6 +53,8 @@
 |---|---|
 | `stream_event` / `content_block_delta` / `delta.type=text_delta` -> `delta.text` | `delta` |
 | `stream_event` / `content_block_start` / `content_block.type` 为 `tool_use` 或 `server_tool_use` -> `content_block.name` | `tool` |
+| 完整 `assistant` 工具调用及 `tool_result`（含网页工具结果） | `tool`，按工具 ID 补充参数或完成状态 |
+| `content_block_start` 的 `content_block.type` 为 `thinking` 或 `redacted_thinking` | `status`（“正在分析”） |
 | `type=result`，`subtype=success` 且非 `is_error` -> `result` | `done`（带完整文本） |
 | `type=result` 其他 -> `result` 或 `subtype` | `error` |
 
@@ -83,14 +85,16 @@
 
 **握手**：`initialize`（`clientInfo: ai-studio/0.1`）-> notify `initialized` -> `thread/resume`（有会话 ID 时）或 `thread/start` -> `model/list`。线程 ID 取 `result.thread.id`。
 
-**发消息**：`turn/start`，参数 `threadId`、`input:[{"type":"text","text":...}]`，可选 `model`、`effort`（每回合都可指定，所以换模型不用重启）；返回 `result.turn.id` 即 turnId。
+**发消息**：`turn/start`，参数 `threadId`、`input:[{"type":"text","text":...}]` 和 `summary:"auto"`，可选 `model`、`effort`（每回合都可指定，所以换模型不用重启）；返回 `result.turn.id` 即 turnId。
 
 **事件翻译**（先用 `belongs()` 按 `threadId`/`turnId` 过滤别的回合的迟到通知）
 
 | 通知 | 事件 |
 |---|---|
-| `item/agentMessage/delta` -> `params.delta` | `delta` |
-| `item/started`，`item.type` 属于 `commandExecution/webSearch/mcpToolCall/fileChange` | `tool`（内容为类型名） |
+| `item/agentMessage/delta` -> `params.delta` | 通常为 `delta`；明确标为 `commentary` 的消息走公开进度说明 |
+| `item/started`，`item.type=reasoning` | `status`（“正在分析”） |
+| `item/reasoning/summaryTextDelta` -> `params.delta` | `summary` |
+| `item/started` 与 `item/completed` 的命令、文件变更、网页搜索、工具调用等 | `tool`，按项目 ID 补充命令、退出码、文件或状态 |
 | `turn/completed`，`turn.status=failed` -> `turn.error.message` | `error` |
 | `turn/completed`，`status=interrupted` | `error`（“已中断”） |
 | `turn/completed` 其他 | `done` |
@@ -111,19 +115,23 @@
 
 **只读**：`plan` 模式 + `session/request_permission` 一律选 `kind` 以 `reject` 开头的选项（没有则 `cancelled`）+ 声明无 fs / terminal 客户端能力。
 
-**发消息**：`session/prompt {sessionId, prompt:[{"type":"text","text":...}]}`（无超时）；与通知队列并行等待，请求返回即回合结束。换模型：下一条消息前 `session/set_model`，失败则退回上一个生效的模型并在下一轮报一次“切换模型失败”。
+**发消息**：`session/prompt {sessionId, prompt:[{"type":"text","text":...}]}`（无独立超时，沿用工作室回合超时）；请求返回后先消费此前的通知，再处理结果。换模型：下一条消息前 `session/set_model`，失败则退回上一个生效的模型并在下一轮报一次“切换模型失败”。
 
 **事件翻译**
 
 | 来源 | 事件 |
 |---|---|
 | `session/update`，`sessionUpdate=agent_message_chunk` 且 `content.type=text` -> `content.text` | `delta` |
-| `sessionUpdate=tool_call` -> `title` | `tool` |
-| `session/prompt` 返回 `stopReason=cancelled` | `error`（“已中断”） |
-| `session/prompt` 返回其他 | `done`（先排空队列里剩余 delta/tool） |
+| `sessionUpdate=tool_call` 或 `tool_call_update` | `tool`，按 `toolCallId` 更新标题、位置和执行状态 |
+| `sessionUpdate=agent_thought_chunk` | `status`（“正在分析”） |
+| `session/request_permission` 被工作室拒绝 | `status`（“工具权限已拒绝”） |
+| 用户停止或 `session/prompt` 返回 `stopReason=cancelled` 且无需回退 | `error`（“已中断”） |
+| `session/prompt` 正常完成 | `done` |
 | `session/prompt` 抛错 / `__closed__` | `error` |
 
 **中断**：通知 `session/cancel {sessionId}`。
+
+**权限拒绝后的补答**：若本轮拒绝了工具权限，而且 CLI 在未产生正文的情况下正常结束或以取消、权限错误结束，工作室会在同一会话追加一次纯文字请求，沿用原来的消息行。已经产生正文时保留它。用户主动停止、明确拒绝继续或连接失败时直接收尾。
 
 **模型列表字段**：`session/new|load` 结果的 `models.availableModels[]`：`modelId`、`name`；推理强度编码在模型 ID 里（如 `-high`），所以 efforts 为空。
 

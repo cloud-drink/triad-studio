@@ -1,4 +1,4 @@
-# Riad Studio
+# Triad Studio
 
 A local-first multi-AI brainstorming and collaborative coding studio. Bring **Claude**, **Codex**, and **Antigravity** into the same workspace to debate ideas, reach structured conclusions, and write code together—powered directly by your existing CLI subscriptions with zero extra API keys and zero background daemons.
 

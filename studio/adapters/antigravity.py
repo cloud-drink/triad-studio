@@ -28,6 +28,49 @@ def parse_models(raw: list[dict]) -> list[ModelInfo]:
     return [ModelInfo(m["modelId"], m.get("name") or m["modelId"], []) for m in raw if m.get("modelId")]
 
 
+def parse_prompt_usage(ru: dict) -> dict | None:
+    """解析 ACP session/prompt 返回的 usage。
+
+    Antigravity ACP 中 inputTokens 是未命中缓存的纯新增输入（与 cachedReadTokens 互斥，
+    totalTokens == inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens）；
+    而原始 Gemini API 的 promptTokenCount 则包含 cachedContentTokenCount（totalTokenCount == promptTokenCount + candidatesTokenCount）。
+    此处按总和关系自动判定，避免误减导致 input_tokens 归零。
+    """
+    inp = int(ru.get("inputTokens") or ru.get("promptTokenCount") or 0)
+    out = int(ru.get("outputTokens") or ru.get("candidatesTokenCount") or 0)
+    cached = int(ru.get("cachedReadTokens") or ru.get("cachedContentTokenCount") or 0)
+    cache_write = int(ru.get("cachedWriteTokens") or ru.get("cacheCreationTokens") or 0)
+    raw_total = int(ru.get("totalTokens") or ru.get("totalTokenCount") or 0)
+    cw = ru.get("contextWindow") or ru.get("size")
+    if not (inp or out or cached or cache_write or raw_total or cw):
+        return None
+    if cached > 0 or cache_write > 0:
+        # 若 inp 明显小于缓存，或 raw_total 与 (inp + cached + cache_write + out) 一致，说明 inp 本身不含缓存
+        sep_sum = inp + cached + cache_write + out
+        inc_sum = inp + out
+        if inp < cached + cache_write or (raw_total and abs(raw_total - sep_sum) < abs(raw_total - inc_sum)):
+            non_cached_inp = inp
+            total = raw_total or sep_sum
+        elif not raw_total and "inputTokens" in ru and "cachedReadTokens" in ru:
+            non_cached_inp = inp
+            total = sep_sum
+        else:
+            non_cached_inp = max(0, inp - cached - cache_write)
+            total = raw_total or inc_sum
+    else:
+        non_cached_inp = inp
+        total = raw_total or (inp + out)
+    return {
+        "used": total,
+        "input_tokens": non_cached_inp,
+        "cache_read_tokens": cached,
+        "cache_creation_tokens": cache_write,
+        "output_tokens": out,
+        "total_tokens": total,
+        "context_window": int(cw) if isinstance(cw, int) and cw > 0 else None,
+    }
+
+
 def translate(note: dict) -> AgentEvent | None:
     method = note.get("method")
     if method == "__closed__":
@@ -248,20 +291,9 @@ class AntigravityAdapter(AgentAdapter):
                 return
             if isinstance(res, dict) and isinstance(res.get("usage"), dict):
                 ru = res["usage"]
-                inp = int(ru.get("inputTokens") or ru.get("promptTokenCount") or 0)
-                out = int(ru.get("outputTokens") or ru.get("candidatesTokenCount") or 0)
-                cached = int(ru.get("cachedReadTokens") or ru.get("cachedContentTokenCount") or 0)
-                total = int(ru.get("totalTokens") or ru.get("totalTokenCount") or 0) or (inp + out)
-                cw = ru.get("contextWindow") or ru.get("size")
-                if total or cw:
-                    yield AgentEvent("usage", usage={
-                        "used": total,
-                        "input_tokens": max(0, inp - cached),
-                        "cache_read_tokens": cached,
-                        "output_tokens": out,
-                        "total_tokens": total,
-                        "context_window": int(cw) if isinstance(cw, int) and cw > 0 else None,
-                    })
+                u = parse_prompt_usage(ru)
+                if u:
+                    yield AgentEvent("usage", usage=u)
             reason = (res or {}).get("stopReason", "")
             yield AgentEvent("cancelled" if reason == "cancelled" else "done", reason)
         finally:

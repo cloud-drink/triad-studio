@@ -192,6 +192,135 @@ def test_adapter_usage_extraction():
     assert agy_ev.usage["used"] == 64000 and agy_ev.usage["context_window"] == 1000000
 
 
+def test_real_cli_cache_usage_accuracy():
+    """回归测试：核对三家真实 CLI 协议下的缓存读取、缓存写入、新增输入与输出精确口径。"""
+    # 1. Claude --include-partial-messages：assistant 占位 output_tokens=1，message_delta 给最终 output_tokens=1820
+    tracker = claude_mod._ClaudeUsageTracker()
+    tracker.feed({
+        "type": "stream_event",
+        "event": {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 4,
+                    "cache_creation_input_tokens": 6290,
+                    "cache_read_input_tokens": 124528,
+                    "output_tokens": 1,
+                },
+            },
+        },
+    })
+    tracker.feed({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 6290,
+                "cache_read_input_tokens": 124528,
+                "output_tokens": 1,
+            },
+        },
+    })
+    tracker.feed({
+        "type": "stream_event",
+        "event": {"type": "message_delta", "usage": {"output_tokens": 1820}},
+    })
+    tracker.feed({
+        "type": "result",
+        "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 6290,
+            "cache_read_input_tokens": 124528,
+            "output_tokens": 1820,
+        },
+        "modelUsage": {"claude-opus-5-5": {"contextWindow": 1000000}},
+    })
+    assert tracker.final_usage == {
+        "used": 132642,
+        "input_tokens": 4,
+        "cache_read_tokens": 124528,
+        "cache_creation_tokens": 6290,
+        "output_tokens": 1820,
+        "context_window": 1000000,
+    }
+
+    # 1b. Claude 兜底：若无 message_delta 且仅单次调用，用 result 的 output_tokens 修正占位 1
+    tracker2 = claude_mod._ClaudeUsageTracker()
+    tracker2.feed({
+        "type": "assistant",
+        "message": {
+            "id": "msg_2",
+            "usage": {"input_tokens": 4, "cache_creation_input_tokens": 6290, "cache_read_input_tokens": 124528, "output_tokens": 1},
+        },
+    })
+    tracker2.feed({
+        "type": "result",
+        "usage": {"input_tokens": 4, "cache_creation_input_tokens": 6290, "cache_read_input_tokens": 124528, "output_tokens": 1820},
+        "modelUsage": {"claude-opus-5-5": {"contextWindow": 1000000}},
+    })
+    assert tracker2.final_usage["output_tokens"] == 1820
+    assert tracker2.final_usage["used"] == 132642
+
+    # 2. Codex：outputTokens 已包含 reasoningOutputTokens（65380 + 1255 == 66635），不能重复相加
+    cx_ev = codex_mod.translate({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "tokenUsage": {
+                "modelContextWindow": 475000,
+                "last": {
+                    "inputTokens": 65380,
+                    "cachedInputTokens": 61312,
+                    "cacheWriteInputTokens": 0,
+                    "outputTokens": 1255,
+                    "reasoningOutputTokens": 632,
+                    "totalTokens": 66635,
+                },
+                "total": {"totalTokens": 490020},
+            }
+        },
+    })
+    assert cx_ev is not None and cx_ev.usage is not None
+    assert cx_ev.usage["input_tokens"] == 4068
+    assert cx_ev.usage["cache_read_tokens"] == 61312
+    assert cx_ev.usage["output_tokens"] == 1255
+    assert cx_ev.usage["used"] == 66635
+    assert (
+        cx_ev.usage["input_tokens"]
+        + cx_ev.usage["cache_read_tokens"]
+        + cx_ev.usage["cache_creation_tokens"]
+        + cx_ev.usage["output_tokens"]
+        == cx_ev.usage["used"]
+    )
+
+    # 3. Antigravity ACP：inputTokens 与 cachedReadTokens 互斥（6851 + 158521 + 2912 == 168284）
+    agy_u = agy_mod.parse_prompt_usage({
+        "inputTokens": 6851,
+        "cachedReadTokens": 158521,
+        "outputTokens": 2912,
+        "totalTokens": 168284,
+    })
+    assert agy_u is not None
+    assert agy_u["input_tokens"] == 6851
+    assert agy_u["cache_read_tokens"] == 158521
+    assert agy_u["output_tokens"] == 2912
+    assert agy_u["used"] == 168284
+
+    # 3b. Gemini 原始格式兼容：promptTokenCount 包含 cachedContentTokenCount
+    gem_u = agy_mod.parse_prompt_usage({
+        "promptTokenCount": 165372,
+        "cachedContentTokenCount": 158521,
+        "candidatesTokenCount": 2912,
+        "totalTokenCount": 168284,
+    })
+    assert gem_u is not None
+    assert gem_u["input_tokens"] == 6851
+    assert gem_u["cache_read_tokens"] == 158521
+    assert gem_u["output_tokens"] == 2912
+    assert gem_u["used"] == 168284
+
+
 @pytest.mark.asyncio
 async def test_room_usage_persistence_broadcast_and_reset(tmp_path):
     ws = tmp_path / "ws"

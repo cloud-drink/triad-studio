@@ -109,15 +109,24 @@ def translate(note: dict, commentary: set[str] | None = None) -> AgentEvent | No
         cw = tu.get("modelContextWindow") or p.get("modelContextWindow")
         inp = int(last.get("inputTokens") or 0)
         cached = int(last.get("cachedInputTokens") or 0)
-        out = int(last.get("outputTokens") or 0) + int(last.get("reasoningOutputTokens") or 0)
-        used = int(last.get("totalTokens") or 0) or (inp + out)
+        cache_write = int(last.get("cacheWriteInputTokens") or 0)
+        raw_out = int(last.get("outputTokens") or 0)
+        reasoning = int(last.get("reasoningOutputTokens") or 0)
+        raw_total = int(last.get("totalTokens") or 0)
+        # Codex 的 outputTokens 通常已包含 reasoningOutputTokens（即 inp + raw_out == raw_total），不能重复相加
+        if raw_total and raw_total == inp + raw_out + reasoning:
+            out = raw_out + reasoning
+        else:
+            out = raw_out
+        used = raw_total or (inp + out)
         tot = int(total.get("totalTokens") or 0) or used
+        non_cached_inp = max(0, inp - cached - cache_write)
         if used or cw:
             return AgentEvent("usage", usage={
                 "used": used,
-                "input_tokens": max(0, inp - cached),
+                "input_tokens": non_cached_inp,
                 "cache_read_tokens": cached,
-                "cache_creation_tokens": 0,
+                "cache_creation_tokens": cache_write,
                 "output_tokens": out,
                 "total_tokens": tot,
                 "context_window": int(cw) if isinstance(cw, int) and cw > 0 else None,

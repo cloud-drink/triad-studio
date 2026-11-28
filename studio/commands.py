@@ -88,11 +88,15 @@ async def try_handle_command(room, text: str, gen: tuple[int, int]) -> bool:
         for info in room.agent_info():
             u = info["usage"]
             src = {"exact": "CLI实测", "estimated": "估算", "idle": "未开始"}.get(u["source"], u["source"])
-            detail = (
-                f"输入 {usage.format_tokens(u['input_tokens'])} · 缓存 {usage.format_tokens(u['cache_read_tokens'])} · 输出 {usage.format_tokens(u['output_tokens'])}"
-                if u["used"]
-                else "尚无会话占用"
-            )
+            if u["used"]:
+                parts = [f"输入 {usage.format_tokens(u['input_tokens'])}"]
+                if u.get("cache_creation_tokens"):
+                    parts.append(f"缓存写入 {usage.format_tokens(u['cache_creation_tokens'])}")
+                parts.append(f"缓存读取 {usage.format_tokens(u['cache_read_tokens'])}")
+                parts.append(f"输出 {usage.format_tokens(u['output_tokens'])}")
+                detail = " · ".join(parts)
+            else:
+                detail = "尚无会话占用"
             lines.append(
                 f"- **{info['name']}**（`{info['model'] or '默认模型'}`）："
                 f"**{usage.format_tokens(u['used'])} / {usage.format_tokens(u['limit'])}**（{u['pct']}%，剩余 {usage.format_tokens(u['remaining'])}，{src}）· {detail}"

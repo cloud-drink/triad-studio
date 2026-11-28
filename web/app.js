@@ -157,6 +157,7 @@ function agentUsageInfo(id) {
     turns: Number(u.turns) || 0,
     input: Number(u.input_tokens) || 0,
     cached: Number(u.cache_read_tokens ?? u.cached_input_tokens) || 0,
+    cacheWrite: Number(u.cache_creation_tokens) || 0,
     output: Number(u.output_tokens) || 0,
     source: srcKey === "exact" ? "CLI 实测" : srcKey === "estimated" ? "字符估算" : "未开始",
   };
@@ -196,31 +197,45 @@ function renderContextInspector(agent = inspCtxAgent) {
   $("#insp-ctx-pct").textContent = `${Math.round(u.pct)}% 已用`;
   $("#insp-ctx-ratio").textContent = `${formatTokens(u.used)} / ${formatTokens(u.limit)}`;
 
-  let inTok = u.input, cacheTok = u.cached, outTok = u.output;
-  if (u.used > 0 && inTok + cacheTok + outTok === 0) inTok = u.used;
+  let inTok = u.input, cacheWriteTok = u.cacheWrite, cacheTok = u.cached, outTok = u.output;
+  if (u.used > 0 && inTok + cacheWriteTok + cacheTok + outTok === 0) inTok = u.used;
   const inPct = Math.min(100, (inTok / u.limit) * 100);
-  const cachePct = Math.min(100 - inPct, (cacheTok / u.limit) * 100);
-  const outPct = Math.min(100 - inPct - cachePct, (outTok / u.limit) * 100);
+  const cwPct = Math.min(100 - inPct, (cacheWriteTok / u.limit) * 100);
+  const cachePct = Math.min(100 - inPct - cwPct, (cacheTok / u.limit) * 100);
+  const outPct = Math.min(100 - inPct - cwPct - cachePct, (outTok / u.limit) * 100);
   $("#insp-seg-input").style.width = `${inPct.toFixed(2)}%`;
+  if ($("#insp-seg-cache-write")) $("#insp-seg-cache-write").style.width = `${cwPct.toFixed(2)}%`;
   $("#insp-seg-cache").style.width = `${cachePct.toFixed(2)}%`;
   $("#insp-seg-output").style.width = `${outPct.toFixed(2)}%`;
 
   const rowsBox = $("#insp-ctx-rows");
   rowsBox.replaceChildren();
-  const addRow = (dotCls, label, val, pctText) => {
+  const addRow = (dotCls, label, val, pctText, title = "") => {
     const r = el("div", "insp-ctx-row");
+    if (title) r.title = title;
     const left = el("span", "insp-ctx-label");
     left.append(el("span", "insp-ctx-dot " + dotCls), el("span", "", label));
     r.append(left, el("span", "insp-ctx-val", val), el("span", "insp-ctx-share", pctText));
     rowsBox.appendChild(r);
   };
   const pctOf = (v) => `${((v / u.limit) * 100).toFixed(1)}%`;
-  addRow("dot-input", "输入消息", formatTokens(inTok), pctOf(inTok));
-  addRow("dot-cache", "缓存读取", formatTokens(cacheTok), pctOf(cacheTok));
+  const totalInputTok = inTok + cacheWriteTok + cacheTok;
+  const hitRate = totalInputTok > 0 && cacheTok > 0 ? Math.round((cacheTok / totalInputTok) * 100) : null;
+  addRow("dot-input", "新增输入", formatTokens(inTok), pctOf(inTok), "未命中 Prompt Cache 的新增输入 token");
+  if (cacheWriteTok > 0) {
+    addRow("dot-cache-write", "缓存写入", formatTokens(cacheWriteTok), pctOf(cacheWriteTok), "本轮首次写入 Prompt Cache 的前缀 token");
+  }
+  addRow(
+    "dot-cache",
+    "缓存读取",
+    formatTokens(cacheTok),
+    pctOf(cacheTok),
+    hitRate != null ? `Prompt Cache 命中率约 ${hitRate}%（${formatTokens(cacheTok)} / ${formatTokens(totalInputTok)} 输入）` : "",
+  );
   addRow("dot-output", "模型输出", formatTokens(outTok), pctOf(outTok));
   rowsBox.appendChild(el("div", "insp-ctx-sep"));
   addRow("dot-free", "剩余空间", formatTokens(u.remaining), pctOf(u.remaining));
-  addRow("dot-src", "计量来源", u.source, `${u.turns} 轮`);
+  addRow("dot-src", "计量来源", u.source, hitRate != null ? `命中 ${hitRate}%` : `${u.turns} 轮`, `已累计 ${u.turns} 轮`);
 
   $("#insp-ctx-hint").textContent = u.pct >= 75
     ? "占用偏高，建议压缩"
@@ -533,9 +548,12 @@ function openContextPopover(anchor, focusAgent = null) {
     track.appendChild(bar);
 
     const grid = el("div", "prism-ctx-grid");
+    const cacheVal = u.cacheWrite > 0
+      ? `${formatTokens(u.cached)} / 写 ${formatTokens(u.cacheWrite)}`
+      : formatTokens(u.cached);
     [
       ["当前占用", `${formatTokens(u.used)} / ${formatTokens(u.limit)}`],
-      ["缓存读取", formatTokens(u.cached)],
+      [u.cacheWrite > 0 ? "缓存读 / 写" : "缓存读取", cacheVal],
       ["最近输出", formatTokens(u.output)],
       ["剩余空间", formatTokens(u.remaining)],
     ].forEach(([k, v]) => {

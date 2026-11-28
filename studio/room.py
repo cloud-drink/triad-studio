@@ -857,7 +857,10 @@ class RoomRuntime:
                     chunks.append(ev.text)
                     self.publish(type="delta", agent=agent, text=ev.text, message_id=slot)
                 elif ev.kind == "usage" and isinstance(ev.usage, dict):
-                    exact_usage = ev.usage
+                    prev_cw = exact_usage.get("context_window") if isinstance(exact_usage, dict) else None
+                    exact_usage = dict(ev.usage)
+                    if not exact_usage.get("context_window") and prev_cw:
+                        exact_usage["context_window"] = prev_cw
                 elif ev.kind == "tool":
                     if ev.text:
                         self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)

@@ -48,10 +48,53 @@ def parse_models(raw: list[dict]) -> list[ModelInfo]:
 
 
 def extract_usage(msg: dict) -> dict | None:
-    """从 Claude stream-json 的 assistant / result 消息提取精确 token 用量与上下文上限。"""
+    """从 Claude stream-json 的 stream_event / assistant / result 消息提取精确 token 用量与上下文上限。"""
     t = msg.get("type")
+    if t == "stream_event":
+        ev = msg.get("event") or {}
+        et = ev.get("type")
+        if et == "message_start":
+            m = ev.get("message") or {}
+            u = m.get("usage")
+            if not isinstance(u, dict):
+                return None
+            inp = int(u.get("input_tokens") or 0)
+            cr = int(u.get("cache_read_input_tokens") or 0)
+            cc = int(u.get("cache_creation_input_tokens") or 0)
+            out = int(u.get("output_tokens") or 0)
+            if not (inp or cr or cc or out):
+                return None
+            return {
+                "_stage": "message_start",
+                "_msg_id": m.get("id") or "",
+                "used": inp + cr + cc + out,
+                "input_tokens": inp,
+                "cache_read_tokens": cr,
+                "cache_creation_tokens": cc,
+                "output_tokens": out,
+            }
+        if et == "message_delta":
+            u = ev.get("usage")
+            if not isinstance(u, dict):
+                return None
+            inp = int(u.get("input_tokens") or 0)
+            cr = int(u.get("cache_read_input_tokens") or 0)
+            cc = int(u.get("cache_creation_input_tokens") or 0)
+            out = int(u.get("output_tokens") or 0)
+            if not (inp or cr or cc or out):
+                return None
+            return {
+                "_stage": "message_delta",
+                "used": inp + cr + cc + out,
+                "input_tokens": inp,
+                "cache_read_tokens": cr,
+                "cache_creation_tokens": cc,
+                "output_tokens": out,
+            }
+        return None
     if t == "assistant":
-        u = (msg.get("message") or {}).get("usage")
+        m = msg.get("message") or {}
+        u = m.get("usage")
         if not isinstance(u, dict):
             return None
         inp = int(u.get("input_tokens") or 0)
@@ -61,6 +104,8 @@ def extract_usage(msg: dict) -> dict | None:
         if not (inp or cr or cc or out):
             return None
         return {
+            "_stage": "assistant",
+            "_msg_id": m.get("id") or "",
             "used": inp + cr + cc + out,
             "input_tokens": inp,
             "cache_read_tokens": cr,
@@ -81,6 +126,7 @@ def extract_usage(msg: dict) -> dict | None:
         if not (inp or cr or cc or out or cw):
             return None
         return {
+            "_stage": "result",
             "used": inp + cr + cc + out,
             "input_tokens": inp,
             "cache_read_tokens": cr,
@@ -89,6 +135,125 @@ def extract_usage(msg: dict) -> dict | None:
             "context_window": cw or None,
         }
     return None
+
+
+class _ClaudeUsageTracker:
+    """聚合单回合多步流式事件，精准拿到最后一次 API 调用的上下文占用与最终 output_tokens。
+
+    --include-partial-messages 下，assistant 事件的 output_tokens 常停在起手时的 1，
+    真正的输出 token 数在 stream_event(message_delta) 中到达；而 result.usage 是回合内
+    多次工具调用的累加值，不能直接替代单次请求的 cache_read。
+    """
+
+    def __init__(self) -> None:
+        self.call_count = 0
+        self.last_msg_id = ""
+        self.last_call: dict | None = None
+        self.final_usage: dict | None = None
+
+    def feed(self, msg: dict) -> None:
+        u = extract_usage(msg)
+        if not u:
+            return
+        stage = u.get("_stage")
+        if stage == "message_start":
+            mid = u.get("_msg_id") or ""
+            if not mid or mid != self.last_msg_id:
+                self.call_count += 1
+                self.last_msg_id = mid
+            self.last_call = {
+                "input_tokens": u["input_tokens"],
+                "cache_read_tokens": u["cache_read_tokens"],
+                "cache_creation_tokens": u["cache_creation_tokens"],
+                "output_tokens": u["output_tokens"],
+            }
+            self.last_call["used"] = (
+                self.last_call["input_tokens"]
+                + self.last_call["cache_read_tokens"]
+                + self.last_call["cache_creation_tokens"]
+                + self.last_call["output_tokens"]
+            )
+            self.final_usage = dict(self.last_call)
+            return
+        if stage == "assistant":
+            mid = u.get("_msg_id") or ""
+            if self.last_call is None or (mid and mid != self.last_msg_id):
+                if not mid or mid != self.last_msg_id:
+                    self.call_count += 1
+                    self.last_msg_id = mid
+                self.last_call = {
+                    "input_tokens": u["input_tokens"],
+                    "cache_read_tokens": u["cache_read_tokens"],
+                    "cache_creation_tokens": u["cache_creation_tokens"],
+                    "output_tokens": u["output_tokens"],
+                }
+            else:
+                self.last_call["input_tokens"] = u["input_tokens"]
+                self.last_call["cache_read_tokens"] = u["cache_read_tokens"]
+                self.last_call["cache_creation_tokens"] = u["cache_creation_tokens"]
+                self.last_call["output_tokens"] = max(self.last_call["output_tokens"], u["output_tokens"])
+            self.last_call["used"] = (
+                self.last_call["input_tokens"]
+                + self.last_call["cache_read_tokens"]
+                + self.last_call["cache_creation_tokens"]
+                + self.last_call["output_tokens"]
+            )
+            self.final_usage = dict(self.last_call)
+            return
+        if stage == "message_delta":
+            if self.last_call is None:
+                self.last_call = {
+                    "input_tokens": u["input_tokens"],
+                    "cache_read_tokens": u["cache_read_tokens"],
+                    "cache_creation_tokens": u["cache_creation_tokens"],
+                    "output_tokens": u["output_tokens"],
+                }
+            else:
+                # 仅在 message_delta 显式带了非零输入/缓存值时更新；output_tokens 取最终较大值
+                if u["input_tokens"]:
+                    self.last_call["input_tokens"] = u["input_tokens"]
+                if u["cache_read_tokens"]:
+                    self.last_call["cache_read_tokens"] = u["cache_read_tokens"]
+                if u["cache_creation_tokens"]:
+                    self.last_call["cache_creation_tokens"] = u["cache_creation_tokens"]
+                if u["output_tokens"]:
+                    self.last_call["output_tokens"] = max(self.last_call["output_tokens"], u["output_tokens"])
+            self.last_call["used"] = (
+                self.last_call["input_tokens"]
+                + self.last_call["cache_read_tokens"]
+                + self.last_call["cache_creation_tokens"]
+                + self.last_call["output_tokens"]
+            )
+            self.final_usage = dict(self.last_call)
+            return
+        if stage == "result":
+            cw = u.get("context_window")
+            if self.last_call:
+                out_tok = self.last_call["output_tokens"]
+                # 若未收到 message_delta 且仅经历单次调用，用 result 的最终 output_tokens 兜底纠正 1-token 占位值
+                if out_tok <= 1 and u["output_tokens"] > out_tok and self.call_count <= 1:
+                    out_tok = u["output_tokens"]
+                inp = self.last_call["input_tokens"]
+                cr = self.last_call["cache_read_tokens"]
+                cc = self.last_call["cache_creation_tokens"]
+                used = inp + cr + cc + out_tok
+                self.final_usage = {
+                    "used": used,
+                    "input_tokens": inp,
+                    "cache_read_tokens": cr,
+                    "cache_creation_tokens": cc,
+                    "output_tokens": out_tok,
+                    "context_window": cw or None,
+                }
+            else:
+                self.final_usage = {
+                    "used": u["used"],
+                    "input_tokens": u["input_tokens"],
+                    "cache_read_tokens": u["cache_read_tokens"],
+                    "cache_creation_tokens": u["cache_creation_tokens"],
+                    "output_tokens": u["output_tokens"],
+                    "context_window": cw or None,
+                }
 
 
 def translate(msg: dict) -> AgentEvent | None:
@@ -184,32 +349,19 @@ class ClaudeAdapter(AgentAdapter):
         try:
             await write_json(self.proc, {"type": "user",
                                          "message": {"role": "user", "content": text}})
-            last_usage: dict | None = None
+            tracker = _ClaudeUsageTracker()
             while True:
                 msg = await self._next()
                 self._capture(msg)
-                u = extract_usage(msg)
-                if u:
-                    # 优先保留 assistant 精确的上下文占用，同时合并 result 里带来的 context_window
-                    if msg.get("type") == "result" and last_usage:
-                        merged = {**u}
-                        if last_usage.get("used"):
-                            merged["used"] = last_usage["used"]
-                            merged["input_tokens"] = last_usage["input_tokens"]
-                            merged["cache_read_tokens"] = last_usage["cache_read_tokens"]
-                            merged["cache_creation_tokens"] = last_usage["cache_creation_tokens"]
-                            merged["output_tokens"] = last_usage["output_tokens"]
-                        last_usage = merged
-                    else:
-                        last_usage = u
+                tracker.feed(msg)
                 for update in tool_updates(msg):
                     yield update
                 ev = translate(msg)
                 if ev:
                     if ev.kind == "error" and self._interrupted:
                         ev = AgentEvent("error", "已中断")
-                    if ev.kind == "done" and last_usage:
-                        yield AgentEvent("usage", usage=last_usage)
+                    if ev.kind == "done" and tracker.final_usage:
+                        yield AgentEvent("usage", usage=tracker.final_usage)
                     yield ev
                     if ev.kind in ("done", "error"):
                         return

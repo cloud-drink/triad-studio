@@ -1351,6 +1351,7 @@ main:not([data-view="chat"]) #room-details { display: none; }
   transition: width .32s cubic-bezier(.22, 1, .36, 1);
 }
 .insp-seg.seg-input { background: #3b82f6; }
+.insp-seg.seg-cache-write { background: #6366f1; }
 .insp-seg.seg-cache { background: #14b8a6; }
 .insp-seg.seg-output { background: #f59e0b; }
 
@@ -1376,6 +1377,7 @@ main:not([data-view="chat"]) #room-details { display: none; }
   flex: none;
 }
 .insp-ctx-dot.dot-input { background: #3b82f6; }
+.insp-ctx-dot.dot-cache-write { background: #6366f1; }
 .insp-ctx-dot.dot-cache { background: #14b8a6; }
 .insp-ctx-dot.dot-output { background: #f59e0b; }
 .insp-ctx-dot.dot-free { background: color-mix(in srgb, var(--subtle) 55%, transparent); }

@@ -16,7 +16,14 @@ from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
 from .config import AGENTS, DISPLAY, Paths
 from .hub import Hub
-from .memory import CROSS_ROOM_TYPES, MemoryStore, parse_tags
+from .memory import (
+    CROSS_ROOM_TYPES,
+    MemoryStore,
+    discover_native_memories,
+    format_native_memories,
+    parse_tags,
+    summarize_native_memories,
+)
 from .procman import ProcessManager
 from .router import HopCounter, ai_mentions, plan_recipients
 from .store import Store
@@ -718,6 +725,11 @@ class RoomRuntime:
                 self.id, a, session_id=None, last_seen=latest_id, mem_seen=0.0, usage_json="{}",
             )
             self.publish(type="usage", agent=a, usage=self.agent_usage(a))
+        nm = self.s.store.get_room_native_memory(self.id)
+        if nm["sent"]:
+            sent = {k: v for k, v in nm["sent"].items() if k not in picked}
+            if sent != nm["sent"]:
+                self.s.store.update_room_native_memory(self.id, sent=sent)
 
     def status(self) -> dict:
         return {"discussion": self.discussion is not None,
@@ -760,20 +772,73 @@ class RoomRuntime:
     def memory_index(self) -> str:
         return prompts.memory_index([m for a in AGENTS for m in self.s.memory.list(a)])
 
+    def native_memory_state(self) -> dict:
+        """返回当前讨论室的只读原生记忆发现列表与已选状态。"""
+        items = discover_native_memories(self.s.paths.workspace)
+        cfg = self.s.store.get_room_native_memory(self.id)
+        valid_ids = {it["id"] for it in items}
+        selected = [i for i in cfg["item_ids"] if i in valid_ids]
+        return {
+            "room_id": self.id,
+            "enabled": bool(cfg["enabled"]),
+            "item_ids": selected,
+            "active_count": len(selected) if cfg["enabled"] else 0,
+            "items": items,
+            "counts": summarize_native_memories(items),
+            "read_only": True,
+        }
+
+    def set_native_memory(self, enabled: bool, item_ids: list[str]) -> dict:
+        items = discover_native_memories(self.s.paths.workspace)
+        valid_ids = {it["id"] for it in items}
+        cleaned = [i for i in item_ids if isinstance(i, str) and i in valid_ids]
+        self.s.store.update_room_native_memory(self.id, enabled=bool(enabled), item_ids=cleaned)
+        st = self.native_memory_state()
+        self.publish(
+            type="room_native_memory",
+            enabled=st["enabled"],
+            item_ids=st["item_ids"],
+            active_count=st["active_count"],
+            counts=st["counts"],
+        )
+        return st
+
+    def _native_memory_payload(self) -> tuple[str, str, dict[str, str]]:
+        cfg = self.s.store.get_room_native_memory(self.id)
+        if not cfg["enabled"] or not cfg["item_ids"]:
+            return "", "", cfg["sent"]
+        by_id = {it["id"]: it for it in discover_native_memories(self.s.paths.workspace)}
+        picked = [by_id[i] for i in cfg["item_ids"] if i in by_id]
+        text, sig = format_native_memories(picked)
+        return text, sig, cfg["sent"]
+
     def build_input(self, agent: str, body: str | None, first: bool = False,
                     upto: int | None = None) -> str:
         """first=True：当作新会话的第一轮（如原会话无法恢复），重新带上开场说明。
         upto：增量只取到这条消息为止（讨论里同一轮的 AI 共用一个快照）。"""
+        text, _ = self._build_input_with_native(agent, body, first=first, upto=upto)
+        return text
+
+    def _build_input_with_native(self, agent: str, body: str | None, first: bool = False,
+                                 upto: int | None = None) -> tuple[str, str]:
         st = self.s.store.agent_state(self.id, agent)
+        native_text, native_sig, native_sent = self._native_memory_payload()
+        sent_sig = ""
         parts = []
         if first or not st["session_id"]:
             cfg = self.settings()
             parts.append(prompts.preamble(agent, self.name, self.memory_index(),
-                                          cfg["web_search"], cfg.get("permission_mode", "read-only")))
+                                          cfg["web_search"], cfg.get("permission_mode", "read-only"),
+                                          native_memory=native_text))
+            if native_sig:
+                sent_sig = native_sig
         else:
             fresh = [m for m in self.s.memory.changes_since(st["mem_seen"]) if m.get("agent") != agent]
             if fresh:
                 parts.append(prompts.new_memories(fresh))
+            if native_sig and native_sent.get(agent) != native_sig:
+                parts.append(prompts.native_memory_update(native_text))
+                sent_sig = native_sig
         if body is None:
             parts.append(prompts.wrap_delta(agent, self.chat_delta(agent, st["last_seen"], upto)))
         else:
@@ -785,7 +850,7 @@ class RoomRuntime:
             if pending:
                 parts.append(prompts.pending_chats(pending))
             parts.append(body)
-        return "\n\n".join(parts)
+        return "\n\n".join(parts), sent_sig
 
     def _take_context_reset(self, agent: str, adapter: AgentAdapter) -> bool:
         """适配器换了新会话（原会话无法恢复）时提示用户并清掉标记。"""
@@ -815,6 +880,7 @@ class RoomRuntime:
         adapter = None
         started_at = time.time()
         prompt_sent = ""
+        native_sig_sent = ""
         exact_usage: dict | None = None
         was_reset = False
         try:
@@ -833,7 +899,7 @@ class RoomRuntime:
             fs = self.s.store.first_streaming_id(self.id, exclude=slot)
             if fs is not None:
                 snap = min(snap, fs - 1)
-            text = self.build_input(agent, body, first=first, upto=snap)
+            text, native_sig_sent = self._build_input_with_native(agent, body, first=first, upto=snap)
             if self.cancelled:  # 启动期间被停止：不发送，也不推进 last_seen
                 raise _Stopped
             sent_upto = snap
@@ -925,6 +991,11 @@ class RoomRuntime:
                 self.s.store.update_agent_state(
                     self.id, agent, session_id=None if reset_mid else adapter.session_id,
                     **seen, **extra_usage)
+                if native_sig_sent and (finished or chunks) and not reset_mid:
+                    nm_cur = self.s.store.get_room_native_memory(self.id)
+                    if nm_cur["sent"].get(agent) != native_sig_sent:
+                        nm_cur["sent"][agent] = native_sig_sent
+                        self.s.store.update_room_native_memory(self.id, sent=nm_cur["sent"])
             memory = self.s.memory.apply(agent, ops, self.name, self.id)
         except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
             error = error or f"保存失败：{str(e) or type(e).__name__}"

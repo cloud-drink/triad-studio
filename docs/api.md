@@ -16,7 +16,9 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/state` | `{workspace, processes:[{pid,label,started}], settings, agents:[{id,name}]}` |
-| GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}`。讨论室与消息的 id 永不复用（删掉的 id 不会再分配） |
+| GET / POST | `/api/rooms` | 列出 / 新建（body `{name, native_memory?:{enabled, item_ids?}}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created,native_memory}`。讨论室与消息的 id 永不复用（删掉的 id 不会再分配） |
+| GET | `/api/native-memory` | 只读扫描三家 CLI 原生记忆目录（Claude 本项目 `~/.claude/projects/<编码>/memory/`、Codex `~/.codex/memories/`、Antigravity `~/.gemini/antigravity/knowledge/`），返回 `{items, counts, read_only:true}`；绝不写入原生目录，不触碰项目 `AGENTS.md` / `CLAUDE.md` |
+| GET / PUT | `/api/rooms/{id}/native-memory` | 读取或更新**当前讨论室**的原生记忆只读导入开关与勾选列表（PUT body `{enabled, item_ids, workspace?}`）；仅影响该讨论室上下文注入，绝不写回原生记忆目录 |
 | GET | `/api/rooms/{id}/delete-preview?name=&created=&workspace=&permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为回收站的大致路径，实际文件夹名按删除时的时间生成） |
 | DELETE | `/api/rooms/{id}?name=&created=&workspace=&permanent=false` | 删除讨论室，见下方「删除讨论室」 |
 | GET | `/api/rooms/{id}/messages?after=0&before=0&limit=1000` | 消息列表；支持 `after` 增量补拉、`before`+`limit` 向上分页、`limit<1000` 首屏拉最新 N 条（按 id 升序返回），含进行中回复的执行活动快照 |

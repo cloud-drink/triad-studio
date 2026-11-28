@@ -178,8 +178,13 @@
             </div>
           </section>
 
-          <!-- 4. Extensions / MCP Summary -->
-          <section class="insp-section insp-section-compact" id="insp-extensions" aria-label="扩展与工具">
+          <!-- 4. Extensions / MCP & Room Native Memory -->
+          <section class="insp-section insp-section-compact" id="insp-extensions" aria-label="扩展与原生记忆">
+            <button type="button" id="insp-native-mem-row" class="insp-nav-row" title="为当前讨论室手动选择只读导入外部原生记忆（不会写回原生记忆目录）">
+              <span class="insp-nav-label">原生记忆（只读）</span>
+              <span class="insp-nav-meta" id="insp-native-mem-meta">未导入</span>
+              <svg class="icon chevron-right" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+            </button>
             <button type="button" id="insp-ext-row" class="insp-nav-row">
               <span class="insp-nav-label">扩展与 MCP</span>
               <span class="insp-nav-meta" id="insp-ext-meta">加载中…</span>

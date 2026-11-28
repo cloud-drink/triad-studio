@@ -11,7 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, Web
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coding, commands, context, extensions, trash, workspaces, worktree
+from . import coding, commands, context, extensions, memory as memory_mod, trash, workspaces, worktree
 from .config import AGENTS, DISPLAY, PERMISSION_MODES, default_settings
 from .discussion import conclusion_info, read_conclusion
 from .room import RoomMismatch, Studio, WorkspaceLocked
@@ -201,8 +201,45 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @app.post("/api/rooms")
     def create_room(payload: dict = Body(...)):
+        s = cur()
         name = str(payload.get("name") or "").strip() or "新讨论室"
-        return cur().store.create_room(name)
+        nm_in = payload.get("native_memory")
+        nm_cfg = None
+        if isinstance(nm_in, dict) and nm_in.get("enabled"):
+            items = memory_mod.discover_native_memories(s.paths.workspace)
+            valid = {it["id"] for it in items}
+            raw_ids = nm_in.get("item_ids")
+            if isinstance(raw_ids, list):
+                picked = [i for i in raw_ids if isinstance(i, str) and i in valid]
+            else:
+                picked = [it["id"] for it in items if it.get("matches_workspace")]
+            nm_cfg = {"enabled": bool(picked), "item_ids": picked}
+        return s.store.create_room(name, native_memory=nm_cfg)
+
+    @app.get("/api/native-memory")
+    def native_memory_discover():
+        items = memory_mod.discover_native_memories(cur().paths.workspace)
+        return {
+            "items": items,
+            "counts": memory_mod.summarize_native_memories(items),
+            "read_only": True,
+        }
+
+    @app.get("/api/rooms/{room_id}/native-memory")
+    def room_native_memory_get(room_id: int):
+        return room_or_404(room_id).native_memory_state()
+
+    @app.put("/api/rooms/{room_id}/native-memory")
+    def room_native_memory_put(room_id: int, payload: dict = Body(...)):
+        s = cur()
+        if "workspace" in payload and payload.get("workspace") is not None:
+            check_workspace(s, str(payload.get("workspace")))
+        room = room_or_404(room_id, s)
+        enabled = bool(payload.get("enabled"))
+        item_ids = payload.get("item_ids")
+        if not isinstance(item_ids, list):
+            item_ids = []
+        return room.set_native_memory(enabled, item_ids)
 
     def check_workspace(s: Studio, workspace: str | None) -> None:
         """核对前端请求所指的工作区；已切换时直接返回 409。"""

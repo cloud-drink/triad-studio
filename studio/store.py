@@ -8,7 +8,7 @@ from pathlib import Path
 from .config import AGENTS, default_settings
 
 # AUTOINCREMENT：删掉的讨论室 / 消息 id 永不复用（否则前端拿旧 id 可能操作到新讨论室）
-ROOMS_COLS = "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created REAL NOT NULL"
+ROOMS_COLS = "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created REAL NOT NULL, native_memory_json TEXT NOT NULL DEFAULT '{}'"
 MESSAGES_COLS = """id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL, author TEXT NOT NULL,
   kind TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL,
   status TEXT NOT NULL DEFAULT 'done', meta TEXT NOT NULL DEFAULT '{}'"""
@@ -79,6 +79,7 @@ class Store:
             if col not in have:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
         for table, col, decl in (
+            ("rooms", "native_memory_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("agent_state", "usage_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("coding_tasks", "roles", "TEXT NOT NULL DEFAULT '{}'"),
             ("coding_tasks", "agent_prompts", "TEXT NOT NULL DEFAULT '{}'"),
@@ -110,19 +111,71 @@ class Store:
                 COMMIT;""")
 
     # 讨论室
-    def create_room(self, name: str) -> dict:
+    @staticmethod
+    def _parse_native_memory(raw) -> dict:
+        try:
+            data = json.loads(raw or "{}") if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        item_ids = [str(x) for x in (data.get("item_ids") or []) if isinstance(x, str) and x.strip()]
+        seen_ids: list[str] = []
+        for x in item_ids:
+            if x not in seen_ids:
+                seen_ids.append(x)
+        sent_raw = data.get("sent") if isinstance(data.get("sent"), dict) else {}
+        sent = {a: str(sent_raw[a]) for a in AGENTS if isinstance(sent_raw.get(a), str)}
+        return {"enabled": bool(data.get("enabled")), "item_ids": seen_ids, "sent": sent}
+
+    def _room_dict(self, row) -> dict:
+        d = dict(row)
+        nm = self._parse_native_memory(d.pop("native_memory_json", "{}"))
+        d["native_memory"] = {"enabled": nm["enabled"], "item_ids": nm["item_ids"]}
+        return d
+
+    def create_room(self, name: str, native_memory: dict | None = None) -> dict:
+        nm = self._parse_native_memory(native_memory)
         cur = self.db.execute(
-            "INSERT INTO rooms(name, created) VALUES(?, ?)", (name, time.time())
+            "INSERT INTO rooms(name, created, native_memory_json) VALUES(?, ?, ?)",
+            (name, time.time(), json.dumps(nm, ensure_ascii=False)),
         )
         self.db.commit()
         return self.get_room(cur.lastrowid)
 
     def get_room(self, room_id: int) -> dict | None:
         row = self.db.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
-        return dict(row) if row else None
+        return self._room_dict(row) if row else None
 
     def list_rooms(self) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
+        return [self._room_dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
+
+    def get_room_native_memory(self, room_id: int) -> dict:
+        row = self.db.execute("SELECT native_memory_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+        if not row:
+            return {"enabled": False, "item_ids": [], "sent": {}}
+        return self._parse_native_memory(row["native_memory_json"])
+
+    def update_room_native_memory(self, room_id: int, *, enabled: bool | None = None,
+                                  item_ids: list[str] | None = None,
+                                  sent: dict[str, str] | None = None) -> dict:
+        cur = self.get_room_native_memory(room_id)
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if item_ids is not None:
+            dedup: list[str] = []
+            for x in item_ids:
+                if isinstance(x, str) and x.strip() and x not in dedup:
+                    dedup.append(x)
+            cur["item_ids"] = dedup
+        if sent is not None:
+            cur["sent"] = {a: str(sent[a]) for a in AGENTS if isinstance(sent.get(a), str)}
+        self.db.execute(
+            "UPDATE rooms SET native_memory_json=? WHERE id=?",
+            (json.dumps(cur, ensure_ascii=False), room_id),
+        )
+        self.db.commit()
+        return cur
 
     def delete_room(self, room_id: int) -> int:
         """删掉讨论室及其消息、各 AI 会话状态与写代码临时会话记录，返回删掉的消息数。"""
@@ -147,8 +200,9 @@ class Store:
         created = room.get("created")
         created = float(created) if isinstance(created, (int, float)) else time.time()
         with self.db:  # 中途出错整体回滚，不留半个讨论室
-            rid = self.db.execute("INSERT INTO rooms(name, created) VALUES(?, ?)",
-                                  (name, created)).lastrowid
+            nm_json = json.dumps(self._parse_native_memory(room.get("native_memory")), ensure_ascii=False)
+            rid = self.db.execute("INSERT INTO rooms(name, created, native_memory_json) VALUES(?, ?, ?)",
+                                  (name, created, nm_json)).lastrowid
             id_map: list[tuple[int, int]] = []  # (旧 id, 新 id)，按旧 id 升序
             msgs = sorted(data.get("messages") or [], key=lambda m: int(m.get("id") or 0))
             for m in msgs:

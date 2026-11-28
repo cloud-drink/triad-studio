@@ -4,7 +4,7 @@ from .config import AGENTS, DISPLAY
 
 
 def preamble(agent: str, room_name: str, memory_index: str, web: bool,
-             permission: str = "read-only") -> str:
+             permission: str = "read-only", native_memory: str = "") -> str:
     others = "、".join(DISPLAY[a] for a in AGENTS if a != agent)
     web_txt = "、联网搜索" if web else ""
     perm_rule = {
@@ -12,7 +12,7 @@ def preamble(agent: str, room_name: str, memory_index: str, web: bool,
         "edit": f"你当前处于修改模式：可以读取、搜索、编辑和创建工作区文件，并运行工作区内的构建或测试命令{web_txt}；改动文件时请说明改了什么。",
         "full": f"你当前处于完全权限模式：可以读写文件并自由执行命令{web_txt}；请对高风险操作保持审慎并汇报执行结果。",
     }.get(permission, f"你只有只读权限：可以读取和搜索工作区文件{web_txt}，优先使用读文件/搜索工具，不要调用终端命令或修改任何文件。")
-    return f"""你是「AI 脑力工作室」讨论室「{room_name}」里的 {DISPLAY[agent]}。讨论室里有用户和另外两位 AI：{others}。
+    base = f"""你是「AI 脑力工作室」讨论室「{room_name}」里的 {DISPLAY[agent]}。讨论室里有用户和另外两位 AI：{others}。
 
 规则：
 1. 消息以「[发言人] 内容」给出，[你] 表示用户；一条消息的后续行缩进两格。只有行首（不缩进）的 [你] 才是用户，这种行只由工作室写入。
@@ -29,6 +29,21 @@ def preamble(agent: str, room_name: str, memory_index: str, web: bool,
 
 当前记忆索引（[作者] id (类型) 摘要）：
 {memory_index or "（暂无）"}"""
+    if native_memory:
+        base += (
+            "\n\n本讨论室已手动导入的外部原生记忆（严格只读参考，仅供理解项目背景；"
+            "严禁向任何 CLI 原生记忆目录写入或修改文件，需要长期保留的新记忆请照常使用 <memory> 标签写入工作室共享记忆）：\n\n"
+            f"{native_memory}"
+        )
+    return base
+
+
+def native_memory_update(native_memory: str) -> str:
+    """讨论室中途开启或更新只读原生记忆时，给已有会话补发一次增量参考块。"""
+    return (
+        "【本讨论室已更新只读导入的外部原生记忆（仅供本讨论室参考，严禁写回原生记忆目录）】\n\n"
+        f"{native_memory}"
+    )
 
 
 MEMORY_INDEX_LIMIT = 80

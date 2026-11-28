@@ -5063,6 +5063,187 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
   overflow-wrap: anywhere;
 }
 
+/* Native Memory Read-Only Drawer */
+#insp-native-mem-meta.is-active {
+  color: var(--accent-ink);
+  font-weight: 560;
+}
+.nm-drawer {
+  width: min(600px, calc(100vw - 24px));
+}
+.nm-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-strong) 82%, transparent);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.nm-banner svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent-ink);
+}
+.nm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.nm-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text);
+  cursor: pointer;
+}
+.nm-quick-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.nm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nm-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color .16s ease, background .16s ease;
+}
+.nm-card.is-checked {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface));
+}
+.nm-card.is-disabled {
+  opacity: .56;
+}
+.nm-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+.nm-card-head input[type="checkbox"] {
+  margin-top: 3px;
+  flex: none;
+}
+.nm-card-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nm-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.nm-card-title {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.nm-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 11px;
+  line-height: 1.5;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--panel);
+}
+.nm-badge.is-project {
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+}
+.nm-card-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.nm-preview {
+  margin-left: 22px;
+  font-size: 12px;
+}
+.nm-preview summary {
+  cursor: pointer;
+  color: var(--subtle);
+  user-select: none;
+  font-size: 11.5px;
+}
+.nm-preview summary:hover { color: var(--text); }
+.nm-preview pre {
+  margin: 6px 0 0;
+  padding: 10px 11px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--code-bg, var(--panel-strong));
+  font: 11.5px/1.55 ui-monospace, "SF Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.nm-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+.nm-foot-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+.nm-newroom-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-strong) 65%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+}
+.nm-newroom-check input {
+  margin-top: 2px;
+  flex: none;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .ext-drawer { animation: ext-drawer-in .2s cubic-bezier(.22, 1, .36, 1) both; }
   .ext-drawer-backdrop { animation: ext-fade-in .18s ease both; }

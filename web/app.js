@@ -319,8 +319,259 @@ function closeWorkspaceDiffDrawer() {
   d.layer.remove();
 }
 
+let activeNativeMemDrawer = null;
+function closeNativeMemoryDrawer() {
+  if (!activeNativeMemDrawer) return;
+  const d = activeNativeMemDrawer;
+  activeNativeMemDrawer = null;
+  document.removeEventListener("keydown", d.onKey);
+  d.layer.remove();
+}
+
+function updateNativeMemBadge(st) {
+  const meta = $("#insp-native-mem-meta");
+  if (!meta) return;
+  if (!currentRoom || !st) {
+    meta.textContent = "未选择讨论室";
+    meta.classList.remove("is-active");
+    return;
+  }
+  const active = Number(st.active_count || 0);
+  const total = Number(st.counts?.total || 0);
+  const proj = Number(st.counts?.project || 0);
+  if (st.enabled && active > 0) {
+    meta.textContent = `已导入 ${active} 条`;
+    meta.classList.add("is-active");
+  } else if (proj > 0) {
+    meta.textContent = `未导入 · 本项目 ${proj} 条`;
+    meta.classList.remove("is-active");
+  } else if (total > 0) {
+    meta.textContent = `未导入 · 发现 ${total} 条`;
+    meta.classList.remove("is-active");
+  } else {
+    meta.textContent = "未发现";
+    meta.classList.remove("is-active");
+  }
+}
+
+async function refreshRoomNativeMemory(tok = roomTok) {
+  if (!currentRoom) { updateNativeMemBadge(null); return; }
+  try {
+    const st = await api(`/api/rooms/${currentRoom}/native-memory`);
+    if (tok !== roomTok) return;
+    updateNativeMemBadge(st);
+  } catch {
+    // 忽略静默刷新失败
+  }
+}
+
+async function openNativeMemoryDrawer() {
+  if (!currentRoom) { showToast("请先打开或新建一个讨论室", "info"); return; }
+  closeNativeMemoryDrawer();
+  closeWorkspaceDiffDrawer();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
+
+  const roomObj = roomList.find((r) => r.id === currentRoom);
+  const roomName = roomObj ? roomObj.name : `#${currentRoom}`;
+  const rid = currentRoom;
+
+  const layer = el("div", "ext-drawer-layer");
+  const backdrop = el("div", "ext-drawer-backdrop");
+  const drawer = el("aside", "ext-drawer nm-drawer");
+  drawer.setAttribute("role", "dialog");
+  drawer.setAttribute("aria-modal", "true");
+  drawer.setAttribute("aria-label", "当前讨论室原生记忆（只读）");
+
+  const head = el("div", "ext-drawer-head");
+  const ident = el("div", "ext-drawer-ident");
+  const titleCol = el("div", "ext-drawer-title-col");
+  const title = el("h2", "ext-drawer-title", `原生记忆（只读）`);
+  const sub = el("div", "ext-drawer-badges");
+  sub.append(el("span", "nm-badge is-project", `讨论室：${roomName}`), el("span", "nm-badge", "只读 · 绝不回写"));
+  titleCol.append(title, sub);
+  ident.append(icon("lock"), titleCol);
+
+  const closeBtn = el("button", "icon-button ext-drawer-close");
+  closeBtn.type = "button";
+  closeBtn.title = "关闭";
+  closeBtn.setAttribute("aria-label", "关闭原生记忆抽屉");
+  closeBtn.appendChild(icon("close"));
+  closeBtn.onclick = closeNativeMemoryDrawer;
+  head.append(ident, closeBtn);
+
+  const body = el("div", "ext-drawer-body");
+  body.appendChild(el("p", "muted", "正在扫描三家 CLI 原生记忆目录（只读）…"));
+
+  const foot = el("div", "nm-drawer-foot");
+  const footHint = el("span", "nm-foot-hint", "仅对当前讨论室生效");
+  const saveBtn = el("button", "primary", "应用到当前讨论室");
+  saveBtn.type = "button";
+  saveBtn.disabled = true;
+  foot.append(footHint, saveBtn);
+
+  drawer.append(head, body, foot);
+  layer.append(backdrop, drawer);
+  document.body.appendChild(layer);
+
+  backdrop.onclick = closeNativeMemoryDrawer;
+  const onKey = (e) => {
+    if (e.key === "Escape" && !$("#confirm-dialog")?.open && !$("#studio-dropdown")) {
+      e.preventDefault();
+      closeNativeMemoryDrawer();
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  const state = { layer, onKey };
+  activeNativeMemDrawer = state;
+
+  try {
+    const data = await api(`/api/rooms/${rid}/native-memory`);
+    if (activeNativeMemDrawer !== state) return;
+    updateNativeMemBadge(data);
+
+    let enabled = Boolean(data.enabled);
+    const picked = new Set(data.item_ids || []);
+    const items = data.items || [];
+
+    body.replaceChildren();
+    const banner = el("div", "nm-banner");
+    banner.append(
+      icon("lock"),
+      el("span", "", "仅以只读方式将选中的原生记忆注入本讨论室上下文；绝不会写入或修改 Claude / Codex / Antigravity 原生记忆目录。项目内 AGENTS.md / CLAUDE.md 等规则文件保持原样。"),
+    );
+    body.appendChild(banner);
+
+    const toolbar = el("div", "nm-toolbar");
+    const toggleLabel = el("label", "nm-toggle");
+    const toggleCb = el("input");
+    toggleCb.type = "checkbox";
+    toggleCb.checked = enabled;
+    toggleLabel.append(toggleCb, el("span", "", "本讨论室启用原生记忆只读导入"));
+
+    const quick = el("div", "nm-quick-acts");
+    const pickProjBtn = el("button", "insp-action-btn", "选本项目");
+    pickProjBtn.type = "button";
+    const clearBtn = el("button", "insp-action-btn insp-action-ghost", "全不选");
+    clearBtn.type = "button";
+    quick.append(pickProjBtn, clearBtn);
+    toolbar.append(toggleLabel, quick);
+    body.appendChild(toolbar);
+
+    const listBox = el("div", "nm-list");
+    body.appendChild(listBox);
+
+    const syncUI = () => {
+      const activeCount = enabled ? picked.size : 0;
+      footHint.textContent = enabled
+        ? (picked.size ? `已选 ${picked.size} 条（仅本讨论室可读，下一条消息生效）` : "已开启但未勾选条目")
+        : "已关闭（本讨论室不注入外部原生记忆）";
+      saveBtn.disabled = false;
+      listBox.querySelectorAll(".nm-card").forEach((card) => {
+        const id = card.dataset.nmId;
+        const cb = card.querySelector('input[type="checkbox"]');
+        if (cb) {
+          cb.checked = picked.has(id);
+          cb.disabled = !enabled;
+        }
+        card.classList.toggle("is-checked", enabled && picked.has(id));
+        card.classList.toggle("is-disabled", !enabled);
+      });
+      pickProjBtn.disabled = !items.some((x) => x.matches_workspace);
+      clearBtn.disabled = picked.size === 0;
+      return activeCount;
+    };
+
+    if (!items.length) {
+      listBox.appendChild(el("p", "muted", "当前项目及本机未发现可导入的 Claude / Codex / Antigravity 原生记忆文件。"));
+      toggleCb.disabled = true;
+    } else {
+      items.forEach((it) => {
+        const card = el("div", "nm-card");
+        card.dataset.nmId = it.id;
+
+        const rowHead = el("label", "nm-card-head");
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = picked.has(it.id);
+        cb.onchange = () => {
+          if (cb.checked) {
+            picked.add(it.id);
+            if (!enabled) { enabled = true; toggleCb.checked = true; }
+          } else {
+            picked.delete(it.id);
+          }
+          syncUI();
+        };
+
+        const meta = el("div", "nm-card-meta");
+        const titleRow = el("div", "nm-card-title-row");
+        titleRow.append(
+          el("span", "nm-card-title", it.title),
+          el("span", "nm-badge", it.provider_name || it.provider),
+          el("span", "nm-badge" + (it.matches_workspace ? " is-project" : ""), it.matches_workspace ? "本项目" : "全局"),
+          el("span", "nm-badge", `${it.size} 字`),
+        );
+        meta.append(titleRow, el("div", "nm-card-desc", it.description || it.filename));
+        rowHead.append(cb, meta);
+        card.appendChild(rowHead);
+
+        const det = el("details", "nm-preview");
+        det.append(el("summary", "", `只读预览原文（${it.filename}）`), el("pre", "", it.content));
+        card.appendChild(det);
+        listBox.appendChild(card);
+      });
+    }
+
+    toggleCb.onchange = () => {
+      enabled = toggleCb.checked;
+      if (enabled && picked.size === 0) {
+        items.filter((x) => x.matches_workspace).forEach((x) => picked.add(x.id));
+      }
+      syncUI();
+    };
+    pickProjBtn.onclick = () => {
+      enabled = true;
+      toggleCb.checked = true;
+      picked.clear();
+      items.filter((x) => x.matches_workspace).forEach((x) => picked.add(x.id));
+      syncUI();
+    };
+    clearBtn.onclick = () => {
+      picked.clear();
+      syncUI();
+    };
+
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        const res = await api(`/api/rooms/${rid}/native-memory`, {
+          method: "PUT",
+          body: { enabled, item_ids: Array.from(picked), workspace },
+        });
+        updateNativeMemBadge(res);
+        showToast(
+          res.enabled && res.active_count
+            ? `已为当前讨论室只读导入 ${res.active_count} 条原生记忆（下轮对话生效）`
+            : "已关闭当前讨论室的原生记忆导入",
+          "success",
+        );
+        closeNativeMemoryDrawer();
+      } catch (err) {
+        saveBtn.disabled = false;
+        showToast("保存失败：" + err.message, "error");
+      }
+    };
+
+    syncUI();
+  } catch (err) {
+    if (activeNativeMemDrawer !== state) return;
+    body.replaceChildren(el("p", "error", "扫描原生记忆失败：" + err.message));
+  }
+}
+
 async function openWorkspaceDiffDrawer() {
   closeWorkspaceDiffDrawer();
+  closeNativeMemoryDrawer();
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
   const layer = el("div", "ext-drawer-layer");
   const backdrop = el("div", "ext-drawer-backdrop");
@@ -835,16 +1086,36 @@ async function loadRooms(autoOpen = true) {
   updateComposer();
 }
 async function newRoom() {
+  let nativeProjectIds = [];
+  try {
+    const nm = await api("/api/native-memory");
+    nativeProjectIds = (nm.items || []).filter((x) => x.matches_workspace).map((x) => x.id);
+  } catch {
+    nativeProjectIds = [];
+  }
   const name = el("input", "confirm-name");
   name.autocomplete = "off";
   name.placeholder = "新讨论室";
   name.autofocus = true;
+  let importNative = false;
   const ok = await confirmDialog("新建讨论室", [], "新建", {
     primary: true,
     setup(dialog, submit) {
+      const body = dialog.querySelector(".confirm-body");
       const label = el("label", "form-label", "讨论室名称");
       label.appendChild(name);
-      dialog.querySelector(".confirm-body").appendChild(label);
+      body.appendChild(label);
+      if (nativeProjectIds.length) {
+        const nmLabel = el("label", "nm-newroom-check");
+        const nmCb = el("input");
+        nmCb.type = "checkbox";
+        nmCb.onchange = () => { importNative = nmCb.checked; };
+        nmLabel.append(
+          nmCb,
+          el("span", "", `只读导入本项目原生记忆（发现 ${nativeProjectIds.length} 条，仅读不写）`),
+        );
+        body.appendChild(nmLabel);
+      }
       name.onkeydown = (e) => {
         if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
@@ -855,7 +1126,11 @@ async function newRoom() {
   });
   if (!ok) return;
   try {
-    const r = await api("/api/rooms", { method: "POST", body: { name: name.value.trim() } });
+    const body = { name: name.value.trim() };
+    if (importNative && nativeProjectIds.length) {
+      body.native_memory = { enabled: true, item_ids: nativeProjectIds };
+    }
+    const r = await api("/api/rooms", { method: "POST", body });
     await loadRooms(false);
     openRoom(r.id);
   } catch (err) { showToast("新建失败：" + err.message, "error"); }
@@ -867,7 +1142,9 @@ function closeRoom() {
   roomTok++;
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   currentRoom = null;
+  closeNativeMemoryDrawer();
   clearChat();
+  updateNativeMemBadge(null);
   updateHeading();
   updateNavigation();
   updateComposer();
@@ -1039,6 +1316,7 @@ async function openRoom(id) {
   if (ws) { ws.onclose = null; ws.close(); }
   connectWs(id, tok);  // 先连 WebSocket 再拉最近一屏历史，按消息 id 去重
   CodingUI.refreshBadgeAndRoomCard();
+  refreshRoomNativeMemory(tok);
   try { await catchUp(tok, { initial: true }); } catch (err) { if (tok === roomTok) $("#messages").appendChild(el("div", "sys", "加载失败：" + err.message)); }
 }
 
@@ -1454,6 +1732,8 @@ function onEvent(ev) {
   } else if (ev.type === "coding_update") {
     CodingUI.onTaskEvent(ev.task);
     refreshInspectorSummary();
+  } else if (ev.type === "room_native_memory") {
+    updateNativeMemBadge(ev);
   } else if (ev.type === "usage") {
     if (AGENT_IDS.includes(ev.agent)) {
       const prev = roomAgents.get(ev.agent) || { id: ev.agent, name: NAMES[ev.agent] };
@@ -1527,6 +1807,7 @@ $("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, 
 // 右侧 Inspector 快捷事件绑定
 if ($("#insp-settings-btn")) $("#insp-settings-btn").onclick = () => showView("settings");
 if ($("#insp-ws-row")) $("#insp-ws-row").onclick = () => $("#workspace")?.click();
+if ($("#insp-native-mem-row")) $("#insp-native-mem-row").onclick = () => openNativeMemoryDrawer();
 if ($("#insp-ext-row")) $("#insp-ext-row").onclick = () => showView("extensions");
 if ($("#insp-all-conclusions")) $("#insp-all-conclusions").onclick = () => showView("conclusions");
 if ($("#insp-code-btn")) $("#insp-code-btn").onclick = () => CodingUI.openModal("serial");
@@ -1710,6 +1991,7 @@ function showView(name) {
   Dropdown.close();
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
   closeWorkspaceDiffDrawer();
+  closeNativeMemoryDrawer();
   $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("main").dataset.view = name;
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));

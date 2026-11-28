@@ -739,6 +739,26 @@ function initSidebars() {
     side: "right", cssVar: "--right-width", storageKey: "studio-right-width", min: 230, max: 520,
   });
   syncButtons();
+
+  const layoutBtn = $("#layout-toggle");
+  const syncLayoutBtn = () => {
+    if (!layoutBtn) return;
+    const cols = root.dataset.chatLayout === "columns";
+    layoutBtn.setAttribute("aria-pressed", String(cols));
+    layoutBtn.title = cols ? "当前：三列并排布局（点击切回流式单列）" : "当前：流式单列布局（点击切换为三列并排）";
+  };
+  if (layoutBtn) {
+    layoutBtn.onclick = () => {
+      const next = root.dataset.chatLayout === "columns" ? "stream" : "columns";
+      if (next === "columns") root.dataset.chatLayout = "columns";
+      else delete root.dataset.chatLayout;
+      try { localStorage.setItem("studio-chat-layout", next); } catch {}
+      syncLayoutBtn();
+      syncChatLayout();
+      showToast(next === "columns" ? "已切换为三列并排布局（多位 AI 回复竖向并列）" : "已切换为流式单列布局", "info");
+    };
+    syncLayoutBtn();
+  }
 }
 initSidebars();
 
@@ -1268,7 +1288,8 @@ async function loadOlderMessages(tok) {
     if (batch.length < PAGE_SIZE) hasMoreHistory = false;
     if (batch.length) {
       oldestId = Math.min(oldestId, batch[0].id);
-      batch.forEach((message) => renderMessage(message, false, { preserveScroll: true }));
+      batch.forEach((message) => renderMessage(message, false, { preserveScroll: true, deferLayout: true }));
+      syncChatLayout();
       box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
     }
   } finally {
@@ -1288,7 +1309,8 @@ async function catchUp(tok, { initial = false } = {}) {
     if (batch.length) {
       oldestId = batch[0].id;
       hasMoreHistory = batch.length >= PAGE_SIZE;
-      batch.forEach((message) => renderMessage(message));
+      batch.forEach((message) => renderMessage(message, false, { deferLayout: true }));
+      syncChatLayout();
       syncHistoryBanner();
     }
     await Promise.all([loadAgents(tok), loadStatus(tok)]);
@@ -1299,10 +1321,11 @@ async function catchUp(tok, { initial = false } = {}) {
   for (;;) {
     const batch = await api(`/api/rooms/${currentRoom}/messages?after=${after}`);
     if (tok !== roomTok) return;
-    batch.forEach((message) => renderMessage(message));
+    batch.forEach((message) => renderMessage(message, false, { deferLayout: true }));
     if (batch.length < 1000) break;  // 一次最多 1000 条
     after = batch[batch.length - 1].id;
   }
+  syncChatLayout();
   await Promise.all([loadAgents(tok), loadStatus(tok)]);
 }
 
@@ -1425,15 +1448,36 @@ function undoLink(label, done, action) {
   return u;
 }
 
-// 一条记忆操作（{action, agent, id, content, old?}）及撤销 / 恢复按钮
+// 一条记忆操作（{action, agent, id, content, old?}）及展开 / 撤销 / 恢复按钮
 function memoryLine(r) {
   const verb = { add: "记住了", update: "更新了", delete: "删除了" }[r.action] || r.action;
-  const d = el("div", "mem"); d.appendChild(el("span", "", `${NAMES[r.agent] || r.agent} ${verb}：${r.content}`));
+  const d = el("div", "mem");
+  const main = el("div", "mem-main");
+  const tag = el("span", "mem-tag");
+  tag.append(icon("layers"), el("span", "", `${NAMES[r.agent] || r.agent} ${verb}`));
+  const text = String(r.content || "").trim();
+  const body = el("span", "mem-text", text);
+  main.append(tag, body);
+  d.appendChild(main);
+
+  const acts = el("div", "mem-actions");
+  if (text.length > 64 || text.includes("\n")) {
+    d.classList.add("is-clamped");
+    const toggle = el("button", "mem-toggle", "展开");
+    toggle.type = "button";
+    toggle.onclick = () => {
+      const open = !d.classList.contains("is-expanded");
+      d.classList.toggle("is-expanded", open);
+      toggle.textContent = open ? "收起" : "展开";
+    };
+    acts.appendChild(toggle);
+  }
   const path = `/api/memory/${r.agent}/${r.id}`;
-  if (r.action === "add") d.appendChild(undoLink("撤销", "已撤销", () => api(path, { method: "DELETE" })));
-  else if (r.action === "delete") d.appendChild(undoLink("恢复", "已恢复", () => api(path + "/restore", { method: "POST" })));
+  if (r.action === "add") acts.appendChild(undoLink("撤销", "已撤销", () => api(path, { method: "DELETE" })));
+  else if (r.action === "delete") acts.appendChild(undoLink("恢复", "已恢复", () => api(path + "/restore", { method: "POST" })));
   else if (r.action === "update" && typeof r.old === "string")
-    d.appendChild(undoLink("撤销", "已撤销", () => api(path, { method: "PUT", body: { content: r.old } })));
+    acts.appendChild(undoLink("撤销", "已撤销", () => api(path, { method: "PUT", body: { content: r.old } })));
+  if (acts.childNodes.length) d.appendChild(acts);
   return d;
 }
 
@@ -1604,6 +1648,11 @@ function buildMessage(m) {
       d.appendChild(agentAvatar(m.author));
     }
     const heading = el("div", "msg-heading");
+    if (isAgent) {
+      const colAv = agentAvatar(m.author);
+      colAv.classList.add("col-avatar");
+      heading.appendChild(colAv);
+    }
     heading.appendChild(el("span", "who", NAMES[m.author] || m.author));
     if (streaming) heading.appendChild(el("span", "reply-status", "等待模型响应"));
     else if (m.created) {
@@ -1665,8 +1714,92 @@ function buildMessage(m) {
   return d;
 }
 
+// 根据当前布局模式（stream 单列 / columns 三列并排）对连续多位不同 AI 回复分组或还原，保留原 DOM 与滚动状态
+function syncChatLayout() {
+  const box = $("#messages");
+  if (!box) return;
+  const stick = nearBottom(box);
+  const columns = document.documentElement.dataset.chatLayout === "columns";
+  const ordered = [...msgEls.entries()].sort((a, b) => a[0] - b[0]).map(([, node]) => node);
+  if (!ordered.length) {
+    box.querySelectorAll(".ai-columns-row").forEach((r) => r.remove());
+    return;
+  }
+
+  const plan = [];
+  if (!columns) {
+    ordered.forEach((node) => plan.push({ type: "single", node }));
+  } else {
+    let i = 0;
+    while (i < ordered.length) {
+      const cur = ordered[i];
+      if (cur.classList.contains("msg") && cur.classList.contains("ai") && cur.dataset.agent) {
+        const group = [cur];
+        const seen = new Set([cur.dataset.agent]);
+        let j = i + 1;
+        while (j < ordered.length && group.length < AGENT_IDS.length) {
+          const nxt = ordered[j];
+          if (nxt.classList.contains("msg") && nxt.classList.contains("ai") && nxt.dataset.agent && !seen.has(nxt.dataset.agent)) {
+            group.push(nxt);
+            seen.add(nxt.dataset.agent);
+            j++;
+          } else {
+            break;
+          }
+        }
+        if (group.length >= 2) {
+          group.sort((a, b) => AGENT_IDS.indexOf(a.dataset.agent) - AGENT_IDS.indexOf(b.dataset.agent));
+          plan.push({ type: "group", nodes: group });
+          i = j;
+          continue;
+        }
+      }
+      plan.push({ type: "single", node: cur });
+      i++;
+    }
+  }
+
+  const desiredTop = [];
+  const usedRows = new Set();
+  for (const item of plan) {
+    if (item.type === "single") {
+      desiredTop.push(item.node);
+    } else {
+      // 尽量复用已有包裹行，避免重排时闪烁或重置思考面板展开态
+      let row = item.nodes.map((n) => n.parentElement).find((p) => p && p.classList.contains("ai-columns-row") && !usedRows.has(p));
+      if (!row) row = el("div", "ai-columns-row");
+      usedRows.add(row);
+      row.dataset.cols = String(item.nodes.length);
+      row.style.setProperty("--ai-cols", String(item.nodes.length));
+      const sameKids = row.children.length === item.nodes.length
+        && item.nodes.every((n, idx) => row.children[idx] === n);
+      if (!sameKids) {
+        item.nodes.forEach((n) => row.appendChild(n));
+      }
+      desiredTop.push(row);
+    }
+  }
+
+  const loadBtn = $("#load-older-btn");
+  let cursor = loadBtn && loadBtn.parentElement === box ? loadBtn.nextSibling : box.firstChild;
+  for (const node of desiredTop) {
+    while (cursor && (cursor.classList?.contains("room-welcome") || cursor.id === "load-older-btn")) {
+      cursor = cursor.nextSibling;
+    }
+    if (cursor === node) {
+      cursor = cursor.nextSibling;
+    } else {
+      box.insertBefore(node, cursor);
+    }
+  }
+  box.querySelectorAll(".ai-columns-row").forEach((r) => {
+    if (!usedRows.has(r)) r.remove();
+  });
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
 // 新消息按 id 顺序插入；已有的预留行收到完成后的内容时原位替换
-function renderMessage(m, live = false, { preserveScroll = false } = {}) {
+function renderMessage(m, live = false, { preserveScroll = false, deferLayout = false } = {}) {
   const box = $("#messages"), stick = !preserveScroll && nearBottom(box);
   const old = msgEls.get(m.id);
   if (old) {
@@ -1694,10 +1827,12 @@ function renderMessage(m, live = false, { preserveScroll = false } = {}) {
     if (live && m.kind === "chat") d.classList.add("arriving");
     let next = null;
     if (m.id < lastId) for (const [id, e] of msgEls) if (id > m.id && (!next || id < +next.dataset.id)) next = e;
-    box.insertBefore(d, next);
+    const anchor = next && next.parentElement !== box ? next.parentElement : next;
+    box.insertBefore(d, anchor);
     msgEls.set(m.id, d);
     lastId = Math.max(lastId, m.id);
     trackDiscussion(m);
+    if (!deferLayout) syncChatLayout();
   }
   if (stick) box.scrollTop = box.scrollHeight;
 }

@@ -17,6 +17,7 @@
         if (rw >= 220 && rw <= 560) root.style.setProperty("--right-width", rw + "px");
         if (localStorage.getItem("studio-left-collapsed") === "1") root.dataset.leftCollapsed = "true";
         if (localStorage.getItem("studio-right-collapsed") === "1") root.dataset.rightCollapsed = "true";
+        if (localStorage.getItem("studio-chat-layout") === "columns") root.dataset.chatLayout = "columns";
       } catch {}
     })();
   </script>
@@ -87,6 +88,9 @@
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#shield"></use></svg>
             <span id="perm-label">只读</span>
             <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+          </button>
+          <button type="button" id="layout-toggle" class="icon-button rail-toggle-btn" title="切换三列并排 / 流式单列布局" aria-label="切换三列并排或流式单列布局" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#columns"></use></svg>
           </button>
           <button type="button" id="theme-toggle" class="icon-button theme-btn" title="切换主题配色" aria-label="切换主题配色">
             <svg class="icon icon-sun" aria-hidden="true"><use href="assets/icons.svg#sun"></use></svg>

@@ -900,10 +900,14 @@ function confirmDialog(title, lines, okLabel = "确定", { setup, primary = fals
   return new Promise((resolve) => {
     // Esc 走 cancel 事件而不是 close：close 事件是异步派发的，连续弹两个确认框时
     // 上一个的 close 会落到下一个身上把它直接取消
-    const done = (v) => { dlg.oncancel = null; if (dlg.open) dlg.close(); resolve(v); };
+    const done = (v) => { Dropdown.close(); dlg.oncancel = null; if (dlg.open) dlg.close(); resolve(v); };
     cancel.onclick = () => done(false);
     ok.onclick = () => done(true);
-    dlg.oncancel = (e) => { e.preventDefault(); done(false); };
+    dlg.oncancel = (e) => {
+      e.preventDefault();
+      if ($("#studio-dropdown")) { Dropdown.close(); return; }
+      done(false);
+    };
     dlg.showModal();
     (dlg.querySelector("[autofocus]") || cancel).focus();
   });

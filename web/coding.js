@@ -32,17 +32,17 @@ const CodingUI = (() => {
   };
 
   const SERIAL_ROLES = [
-    { id: "planner", label: "方案规划", short: "规划", done: "已规划", active: "规划中", defaultPerm: "read-only" },
-    { id: "coder", label: "代码编写", short: "编写", done: "已写入", active: "编写中", defaultPerm: "edit" },
-    { id: "tester", label: "测试验证", short: "测试", done: "已验证", active: "测试中", defaultPerm: "edit" },
-    { id: "reviewer", label: "代码评审", short: "评审", done: "已评审", active: "评审中", defaultPerm: "read-only" },
-    { id: "documenter", label: "文档整理", short: "文档", done: "已整理", active: "整理中", defaultPerm: "edit" },
-    { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only" },
+    { id: "planner", label: "方案规划", short: "规划", done: "已规划", active: "规划中", defaultPerm: "read-only", desc: "只读勘察代码并产出落地实施蓝图" },
+    { id: "coder", label: "代码编写", short: "编写", done: "已写入", active: "编写中", defaultPerm: "edit", desc: "按需求或方案直接编写并验证代码" },
+    { id: "tester", label: "测试验证", short: "测试", done: "已验证", active: "测试中", defaultPerm: "edit", desc: "补充测试用例并运行验证改动正确性" },
+    { id: "reviewer", label: "代码评审", short: "评审", done: "已评审", active: "评审中", defaultPerm: "read-only", desc: "只读审查 Diff、边界条件与潜在风险" },
+    { id: "documenter", label: "文档整理", short: "文档", done: "已整理", active: "整理中", defaultPerm: "edit", desc: "同步更新文档并输出最终变更总结" },
+    { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only", desc: "本次流水线不调用该 AI" },
   ];
   const LEADER_ROLES = [
-    { id: "leader", label: "总负责人", short: "老大", done: "已验收", active: "统筹中", defaultPerm: "read-only" },
-    { id: "worker", label: "执行成员", short: "成员", done: "已汇报", active: "执行中", defaultPerm: "edit" },
-    { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only" },
+    { id: "leader", label: "总负责人", short: "老大", done: "已验收", active: "统筹中", defaultPerm: "read-only", desc: "统筹拆解并 @ 成员派活，最后验收汇报" },
+    { id: "worker", label: "执行成员", short: "成员", done: "已汇报", active: "执行中", defaultPerm: "edit", desc: "按总负责人指令落地修改并 @老大 汇报" },
+    { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only", desc: "本次协作不调用该 AI" },
   ];
   const ROLE_BY_ID = Object.fromEntries([...SERIAL_ROLES, ...LEADER_ROLES].map((r) => [r.id, r]));
 
@@ -60,7 +60,54 @@ const CodingUI = (() => {
 
   let selectedTaskId = null;
   let selectedAgent = null;
+  let taskFilter = "all";
   let viewRenderRev = 0;
+
+  function fmtShortTime(sec) {
+    if (!sec) return "";
+    const d = new Date(sec * 1000);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+  }
+
+  function makeDot(tone) {
+    const dot = el("span", "coding-opt-dot");
+    if (tone) dot.dataset.tone = tone;
+    return dot;
+  }
+
+  function customSelect({ ariaLabel, value, options, onChange, cls = "", menuCls = "" }) {
+    const cur = options.find((o) => o.value === value) || options[0];
+    const btn = el("button", "coding-select-btn" + (cls ? " " + cls : ""));
+    btn.type = "button";
+    btn.setAttribute("aria-label", ariaLabel);
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    if (cur?.tone) btn.dataset.tone = cur.tone;
+    if (cur?.tone) btn.appendChild(makeDot(cur.tone));
+    btn.append(el("span", "coding-select-label", cur ? cur.label : ""), icon("chevron", "icon chevron"));
+    btn.onclick = () => {
+      const dd = Dropdown.open(btn, "coding-select-menu" + (menuCls ? " " + menuCls : ""));
+      if (!dd) return;
+      const list = el("div", "dropdown-options");
+      options.forEach((opt) => {
+        list.appendChild(Dropdown.item(opt.label, () => {
+          dd.close();
+          if (opt.value !== value) onChange(opt.value);
+        }, {
+          selected: opt.value === value,
+          detail: opt.desc || "",
+          leading: opt.tone ? makeDot(opt.tone) : null,
+        }));
+      });
+      dd.body.appendChild(list);
+      dd.reposition();
+    };
+    return btn;
+  }
 
   function statusPill(status, map = TASK_STATUS) {
     const span = el("span", "coding-status-pill", map[status] || status);
@@ -554,34 +601,32 @@ const CodingUI = (() => {
         }
 
         function buildPermSelect(agentId, currentPerm, defaultPerm, allowReadOnly) {
-          const wrap = el("div", "setting-select role-perm-select");
-          const sel = el("select");
-          sel.setAttribute("aria-label", `${NAMES[agentId]} 的权限级别`);
+          const eff = currentPerm || (allowReadOnly ? "default" : "edit");
           const opts = allowReadOnly
             ? [
-                { v: "default", t: `默认(${PERM_LABEL[defaultPerm] || "修改"})` },
-                { v: "read-only", t: "只读" },
-                { v: "edit", t: "修改" },
-                { v: "full", t: "完全" },
+                { value: "default", label: `默认(${PERM_LABEL[defaultPerm] || "修改"})`, tone: defaultPerm || "edit", desc: "遵循当前角色的推荐安全权限" },
+                { value: "read-only", label: "只读", tone: "read-only", desc: "仅读取与搜索代码，不改文件" },
+                { value: "edit", label: "修改", tone: "edit", desc: "可读写工作区文件与运行测试命令" },
+                { value: "full", label: "完全", tone: "full", desc: "完整文件读写与命令执行权限" },
               ]
             : [
-                { v: "edit", t: "修改权限" },
-                { v: "full", t: "完全权限" },
+                { value: "edit", label: "修改权限", tone: "edit", desc: "在独立 Worktree 内读写并测试" },
+                { value: "full", label: "完全权限", tone: "full", desc: "在独立 Worktree 内拥有完整命令权限" },
               ];
-          opts.forEach((o) => {
-            const op = el("option", "", o.t);
-            op.value = o.v;
-            sel.appendChild(op);
+          return customSelect({
+            ariaLabel: `${NAMES[agentId]} 的权限级别`,
+            value: eff,
+            options: opts,
+            cls: "coding-select-perm",
+            onChange: (next) => {
+              agentPerms[mode][agentId] = next;
+              renderDynamic();
+            },
           });
-          sel.value = currentPerm || (allowReadOnly ? "default" : "edit");
-          sel.onchange = () => {
-            agentPerms[mode][agentId] = sel.value;
-          };
-          wrap.append(sel, icon("chevron", "icon chevron"));
-          return wrap;
         }
 
         function renderDynamic() {
+          Dropdown.close();
           modeBtns.forEach(({ id, btn }) => btn.setAttribute("aria-pressed", String(mode === id)));
           syncIso();
 
@@ -589,7 +634,7 @@ const CodingUI = (() => {
             promptLabel.textContent = "协作任务目标";
             promptInput.placeholder = "描述要实现的功能、重构目标、测试范围或文档要求…";
             presetWrap.classList.remove("hidden");
-            presetTitle.textContent = "快速分工模板（下方可自由调整角色、权限与每个 AI 的额外提示）";
+            presetTitle.textContent = "快速分工模板";
             presetBar.replaceChildren();
             SERIAL_PRESETS.forEach((preset) => {
               const b = el("button", "preset-chip", preset.name);
@@ -633,96 +678,106 @@ const CodingUI = (() => {
           }
 
           agentCardsWrap.replaceChildren();
+          const rosterBox = el("div", "coding-roster-list");
+          const activeCount = mode === "serial"
+            ? AGENT_IDS.filter((a) => serialRoles[a] !== "skip").length
+            : mode === "leader"
+              ? AGENT_IDS.filter((a) => leaderRoles[a] !== "skip").length
+              : AGENT_IDS.filter((a) => parallelActive[a]).length;
+          const rosterHead = el("div", "coding-roster-head");
+          rosterHead.append(
+            el("span", "coding-roster-title", mode === "parallel" ? "并行分支与专属任务分配" : "成员角色与权限配置"),
+            el("span", "coding-roster-count", `${activeCount} / ${AGENT_IDS.length} 参与`),
+          );
+          rosterBox.appendChild(rosterHead);
+
           AGENT_IDS.forEach((id) => {
-            const card = el("div", "agent-config-card");
+            const row = el("div", "coding-roster-row");
             const top = el("div", "agent-config-head");
             const who = el("div", "role-agent");
-            who.append(agentAvatar(id), el("span", "", NAMES[id]));
+            const nameWrap = el("div", "role-agent-copy");
+            const modelInfo = typeof readAgentModel === "function" && typeof ModelMenu !== "undefined"
+              ? ModelMenu.describe(id, readAgentModel(id))
+              : { name: "默认模型", effort: "" };
+            nameWrap.append(
+              el("span", "role-agent-name", NAMES[id]),
+              el("span", "role-agent-model", [modelInfo.name, modelInfo.effort].filter(Boolean).join(" · ")),
+            );
+            who.append(agentAvatar(id), nameWrap);
             const controls = el("div", "agent-config-controls");
 
             let participating = true;
             if (mode === "serial") {
               const role = serialRoles[id];
               participating = role !== "skip";
-              const rWrap = el("div", "setting-select role-select");
-              const sel = el("select");
-              sel.setAttribute("aria-label", `${NAMES[id]} 的协作角色`);
-              SERIAL_ROLES.forEach((opt) => {
-                const o = el("option", "", opt.label);
-                o.value = opt.id;
-                sel.appendChild(o);
-              });
-              sel.value = role;
-              sel.onchange = () => {
-                serialRoles[id] = sel.value;
-                renderDynamic();
-              };
-              rWrap.append(sel, icon("chevron", "icon chevron"));
-              controls.appendChild(rWrap);
+              controls.appendChild(customSelect({
+                ariaLabel: `${NAMES[id]} 的协作角色`,
+                value: role,
+                options: SERIAL_ROLES.map((opt) => ({ value: opt.id, label: opt.label, tone: opt.id, desc: opt.desc })),
+                cls: "coding-select-role",
+                onChange: (next) => {
+                  serialRoles[id] = next;
+                  renderDynamic();
+                },
+              }));
               if (participating) {
                 controls.appendChild(buildPermSelect(id, agentPerms.serial[id], ROLE_BY_ID[role]?.defaultPerm || "edit", true));
               }
             } else if (mode === "leader") {
               const role = leaderRoles[id];
               participating = role !== "skip";
-              const rWrap = el("div", "setting-select role-select");
-              const sel = el("select");
-              sel.setAttribute("aria-label", `${NAMES[id]} 的领导模式身份`);
-              LEADER_ROLES.forEach((opt) => {
-                const o = el("option", "", opt.label);
-                o.value = opt.id;
-                sel.appendChild(o);
-              });
-              sel.value = role;
-              sel.onchange = () => {
-                const next = sel.value;
-                if (next === "leader") {
-                  AGENT_IDS.forEach((other) => {
-                    if (other !== id && leaderRoles[other] === "leader") leaderRoles[other] = "worker";
-                  });
-                }
-                leaderRoles[id] = next;
-                renderDynamic();
-              };
-              rWrap.append(sel, icon("chevron", "icon chevron"));
-              controls.appendChild(rWrap);
+              controls.appendChild(customSelect({
+                ariaLabel: `${NAMES[id]} 的领导模式身份`,
+                value: role,
+                options: LEADER_ROLES.map((opt) => ({ value: opt.id, label: opt.label, tone: opt.id, desc: opt.desc })),
+                cls: "coding-select-role",
+                onChange: (next) => {
+                  if (next === "leader") {
+                    AGENT_IDS.forEach((other) => {
+                      if (other !== id && leaderRoles[other] === "leader") leaderRoles[other] = "worker";
+                    });
+                  }
+                  leaderRoles[id] = next;
+                  renderDynamic();
+                },
+              }));
               if (participating) {
                 controls.appendChild(buildPermSelect(id, agentPerms.leader[id], ROLE_BY_ID[role]?.defaultPerm || "edit", true));
               }
             } else {
               participating = Boolean(parallelActive[id]);
-              const toggle = el("label", "parallel-check");
-              const cb = el("input");
-              cb.type = "checkbox";
-              cb.checked = participating;
-              cb.setAttribute("aria-label", `让 ${NAMES[id]} 参与并行开发`);
-              cb.onchange = () => {
-                parallelActive[id] = cb.checked;
+              const toggle = el("button", "parallel-pill-toggle");
+              toggle.type = "button";
+              toggle.setAttribute("aria-pressed", String(participating));
+              toggle.setAttribute("aria-label", `让 ${NAMES[id]} 参与并行开发`);
+              toggle.append(makeDot(participating ? "coder" : "skip"), el("span", "", participating ? "独立 Worktree" : "不参与"));
+              toggle.onclick = () => {
+                parallelActive[id] = !parallelActive[id];
                 renderDynamic();
               };
-              toggle.append(cb, el("span", "", participating ? "独立 Worktree" : "不参与"));
               controls.appendChild(toggle);
               if (participating) {
                 controls.appendChild(buildPermSelect(id, agentPerms.parallel[id], "edit", false));
               }
             }
 
-            card.classList.toggle("skipped", !participating);
-            if (mode === "leader" && leaderRoles[id] === "leader") card.classList.add("is-leader");
+            row.classList.toggle("skipped", !participating);
+            if (mode === "leader" && leaderRoles[id] === "leader") row.classList.add("is-leader");
             top.append(who, controls);
-            card.appendChild(top);
+            row.appendChild(top);
 
             if (participating) {
+              const noteWrap = el("div", "coding-roster-note");
               if (mode === "parallel") {
                 const ta = el("textarea", "agent-task-input");
                 ta.rows = 2;
                 ta.value = agentNotes.parallel[id];
-                ta.placeholder = `给 ${NAMES[id]} 的具体任务（将在专属分支隔离开发；留空则沿用上方总任务）…`;
+                ta.placeholder = `给 ${NAMES[id]} 的专属任务（将在独立分支开发；留空则沿用上方总任务）…`;
                 ta.oninput = () => {
                   agentNotes.parallel[id] = ta.value;
                   updateValidation();
                 };
-                card.appendChild(ta);
+                noteWrap.appendChild(ta);
               } else {
                 const noteInput = el("input", "agent-note-input");
                 noteInput.type = "text";
@@ -732,16 +787,18 @@ const CodingUI = (() => {
                     ? `给总负责人 ${NAMES[id]} 的统筹要求（可选，如：先拆接口契约、要求成员跑完测试再汇报）`
                     : `给成员 ${NAMES[id]} 的擅长方向或约束（可选，老大 @ 派活时会参考，如：负责前端与样式）`;
                 } else {
-                  noteInput.placeholder = `给 ${NAMES[id]}（${ROLE_BY_ID[serialRoles[id]]?.short || ""}）的额外提示需求（可选，如：保持向后兼容、重点检查边界条件）`;
+                  noteInput.placeholder = `给 ${NAMES[id]}（${ROLE_BY_ID[serialRoles[id]]?.short || ""}）的额外提示（可选，如：保持向后兼容、重点检查边界条件）`;
                 }
                 noteInput.oninput = () => {
                   agentNotes[mode][id] = noteInput.value;
                 };
-                card.appendChild(noteInput);
+                noteWrap.appendChild(noteInput);
               }
+              row.appendChild(noteWrap);
             }
-            agentCardsWrap.appendChild(card);
+            rosterBox.appendChild(row);
           });
+          agentCardsWrap.appendChild(rosterBox);
 
           updateValidation();
         }
@@ -886,37 +943,93 @@ const CodingUI = (() => {
       return;
     }
 
+    const filterSpecs = [
+      { id: "all", label: "全部", match: () => true },
+      { id: "running", label: "进行中", match: (t) => t.status === "running" },
+      { id: "review", label: "待合并", match: (t) => t.status === "awaiting_review" },
+      { id: "done", label: "已结束", match: (t) => ["completed", "failed", "cancelled"].includes(t.status) },
+    ];
+    const activeFilter = filterSpecs.find((f) => f.id === taskFilter) || filterSpecs[0];
+    const filteredTasks = tasks.filter(activeFilter.match);
+
     if (!selectedTaskId || !tasks.some((t) => t.id === selectedTaskId)) {
-      selectedTaskId = tasks[0].id;
+      selectedTaskId = (filteredTasks[0] || tasks[0]).id;
     }
 
     const layout = el("div", "coding-workspace");
     const listCol = el("div", "coding-task-list");
     const detailCol = el("div", "coding-detail");
 
-    tasks.forEach((t) => {
-      const item = el("button", "coding-task-item" + (t.id === selectedTaskId ? " active" : ""));
-      item.type = "button";
-      const top = el("div", "coding-task-top");
-      top.append(modePill(t.mode), statusPill(t.status));
-      const roster = (t.agents || []).map((a) => {
-        if (t.mode === "parallel") return NAMES[a] || a;
-        const r = t.roles?.[a];
-        const s = ROLE_BY_ID[r]?.short;
-        return s ? `${NAMES[a] || a}(${s})` : (NAMES[a] || a);
-      }).join(" · ");
-      item.append(
-        top,
-        el("div", "coding-task-prompt", t.prompt),
-        el("div", "card-meta", `${fmtTime(t.created)} · ${roster}`),
-      );
-      item.onclick = () => {
-        selectedTaskId = t.id;
-        selectedAgent = null;
+    const listHead = el("div", "coding-task-list-head");
+    listHead.append(
+      el("span", "coding-task-list-title", "协作任务"),
+      el("span", "coding-roster-count", `${filteredTasks.length} / ${tasks.length}`),
+    );
+    const filterBar = el("div", "coding-task-filters");
+    filterBar.setAttribute("role", "tablist");
+    filterSpecs.forEach((f) => {
+      const cnt = tasks.filter(f.match).length;
+      const b = el("button", "coding-filter-pill" + (f.id === activeFilter.id ? " active" : ""));
+      b.type = "button";
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(f.id === activeFilter.id));
+      b.append(el("span", "", f.label));
+      if (cnt > 0 && f.id !== "all") b.appendChild(el("span", "coding-filter-cnt", String(cnt)));
+      b.onclick = () => {
+        if (taskFilter === f.id) return;
+        taskFilter = f.id;
+        const nextList = tasks.filter(f.match);
+        if (nextList.length && !nextList.some((x) => x.id === selectedTaskId)) {
+          selectedTaskId = nextList[0].id;
+          selectedAgent = null;
+        }
         renderView(container).catch(() => {});
       };
-      listCol.appendChild(item);
+      filterBar.appendChild(b);
     });
+
+    const itemsBox = el("div", "coding-task-items");
+    if (!filteredTasks.length) {
+      itemsBox.appendChild(el("div", "coding-task-empty muted", `「${activeFilter.label}」下暂无协作任务`));
+    } else {
+      filteredTasks.forEach((t) => {
+        const item = el("button", "coding-task-item" + (t.id === selectedTaskId ? " active" : ""));
+        item.type = "button";
+        const top = el("div", "coding-task-top");
+        const topLeft = el("div", "coding-task-pills");
+        topLeft.append(modePill(t.mode), statusPill(t.status));
+        top.append(topLeft, el("span", "coding-task-time", fmtShortTime(t.created)));
+
+        const foot = el("div", "coding-task-foot");
+        const avStack = el("div", "coding-mini-avatars");
+        (t.agents || []).forEach((a) => {
+          const av = agentAvatar(a);
+          av.title = NAMES[a] || a;
+          avStack.appendChild(av);
+        });
+        const roster = (t.agents || []).map((a) => {
+          if (t.mode === "parallel") return NAMES[a] || a;
+          const r = t.roles?.[a];
+          const s = ROLE_BY_ID[r]?.short;
+          return s ? `${NAMES[a] || a}(${s})` : (NAMES[a] || a);
+        }).join(" · ");
+        foot.append(avStack, el("span", "coding-task-roster", roster));
+
+        item.append(
+          top,
+          el("div", "coding-task-prompt", t.prompt),
+          foot,
+        );
+        item.onclick = () => {
+          if (selectedTaskId === t.id) return;
+          selectedTaskId = t.id;
+          selectedAgent = null;
+          renderView(container).catch(() => {});
+        };
+        itemsBox.appendChild(item);
+      });
+    }
+    listCol.append(listHead, filterBar, itemsBox);
 
     detailCol.appendChild(el("p", "muted", "正在加载 Diff 与协作详情…"));
     layout.append(listCol, detailCol);

@@ -9,6 +9,7 @@ const Dropdown = (() => {
     d.closed = true;
     d.anchor.setAttribute("aria-expanded", "false");
     d.anchor.removeAttribute("aria-controls");
+    try { if (typeof d.root.hidePopover === "function" && d.root.matches(":popover-open")) d.root.hidePopover(); } catch {}
     d.root.remove();
     document.removeEventListener("mousedown", d.onDown, true);
     document.removeEventListener("keydown", d.onKey, true);
@@ -73,7 +74,14 @@ const Dropdown = (() => {
     document.addEventListener("focusin", d.onFocus, true);
     window.addEventListener("resize", d.onResize);
     window.addEventListener("scroll", d.onScroll, true);
-    document.body.appendChild(root);
+    // 挂在当前 showModal() <dialog> 内部（避免被模态对话框标为 inert 无法点选），
+    // 同时用 popover="manual" + showPopover() 升至 Top Layer（突破 dialog 的 overflow 裁切与坐标偏移）
+    if (typeof root.showPopover === "function") {
+      root.setAttribute("popover", "manual");
+    }
+    const host = anchor.closest("dialog[open]") || document.body;
+    host.appendChild(root);
+    try { if (typeof root.showPopover === "function") root.showPopover(); } catch {}
     current = d;
     anchor.setAttribute("aria-expanded", "true");
     anchor.setAttribute("aria-controls", root.id);

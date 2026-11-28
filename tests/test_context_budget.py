@@ -115,6 +115,7 @@ def test_ultra_long_serial_coding_context_budget(tmp_path):
             "prompt": "重构计算引擎并修复边界",
             "roles": {"claude": "planner", "codex": "coder", "antigravity": "reviewer"},
             "rounds": 2,
+            "isolated": False,
             "workspace": str(repo),
         })
         assert resp.status_code == 202
@@ -224,6 +225,7 @@ def test_ultra_long_leader_mode_context_budget(tmp_path):
             "prompt": "搭建大规模计算引擎并验收",
             "roles": {"claude": "leader", "codex": "worker", "antigravity": "worker"},
             "rounds": 3,
+            "isolated": False,
             "workspace": str(repo),
         })
         assert resp.status_code == 202
@@ -334,6 +336,7 @@ def test_coding_session_reset_falls_back_to_full_prompt(tmp_path):
             "prompt": "UNIQUE_FULL_GOAL_TOKEN",
             "roles": {"codex": "coder", "claude": "reviewer"},
             "rounds": 2,
+            "isolated": False,
             "workspace": str(repo),
         })
         tid = resp.json()["id"]

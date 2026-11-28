@@ -272,8 +272,10 @@ async def start_coding_task(room, mode: str, prompt: str, agents: list[str] | No
                             agent_prompts: dict[str, str] | None = None,
                             permissions: dict[str, str] | None = None,
                             leader: str | None = None,
+                            isolated: bool | None = None,
                             announce_user: bool = False) -> dict:
-    """校验参数、落库任务记录并在后台排入房间锁执行。返回任务摘要。"""
+    """校验参数、落库任务记录并在后台排入房间锁执行。返回任务摘要。
+    isolated：串行/领导模式下是否使用单任务隔离 worktree（None 时在干净 Git 仓库默认开启隔离，非 Git 或主工作区脏时回退直写）。"""
     if mode not in ("serial", "leader", "parallel"):
         raise ValueError("协作模式只支持 serial、leader 或 parallel")
     prompt = (prompt or "").strip()
@@ -299,9 +301,21 @@ async def start_coding_task(room, mode: str, prompt: str, agents: list[str] | No
     rounds = max(1, min(5, int(rounds)))
 
     info = await worktree.git_info(room.s.paths.workspace)
+    git_ready = bool(info["is_git"] and not info["error"])
     if mode == "parallel":
-        if not info["is_git"] or info["error"]:
+        if not git_ready:
             raise worktree.GitError(info["error"] or "并行写代码需要有效的 Git 仓库")
+        worktree_mode = "worktree"
+    else:
+        if isolated is True:
+            if not git_ready:
+                raise worktree.GitError(info["error"] or "隔离 Worktree 模式需要有效的 Git 仓库")
+            worktree_mode = "worktree"
+        elif isolated is False:
+            worktree_mode = "direct"
+        else:
+            # 干净的 Git 仓库默认单任务 Worktree 隔离，主工作区脏或非 Git 时回退直写
+            worktree_mode = "worktree" if (git_ready and not info["dirty"]) else "direct"
 
     if announce_user:
         if mode == "parallel":
@@ -314,10 +328,12 @@ async def start_coding_task(room, mode: str, prompt: str, agents: list[str] | No
         elif mode == "leader":
             lead = picked[0]
             workers = "、".join(DISPLAY[a] for a in picked[1:])
-            room.post("user", "chat", f"/领导写代码 {display_prompt}\n总负责人：{DISPLAY[lead]} ｜ 执行成员：{workers}")
+            tag = "隔离 Worktree" if worktree_mode == "worktree" else "直接写入主工作区"
+            room.post("user", "chat", f"/领导写代码 {display_prompt}\n总负责人：{DISPLAY[lead]} ｜ 执行成员：{workers} ｜ {tag}")
         else:
             roster = "、".join(f"{DISPLAY[a]}({ROLE_LABELS[role_map[a]]})" for a in picked)
-            room.post("user", "chat", f"/写代码 {display_prompt}\n角色分配：{roster}")
+            tag = "隔离 Worktree" if worktree_mode == "worktree" else "直接写入主工作区"
+            room.post("user", "chat", f"/写代码 {display_prompt}\n角色分配：{roster} ｜ {tag}")
 
     task_id = new_task_id()
     task = room.s.store.create_coding_task(
@@ -329,6 +345,7 @@ async def start_coding_task(room, mode: str, prompt: str, agents: list[str] | No
         roles=role_map,
         agent_prompts=clean_prompts,
         permissions=clean_perms,
+        worktree_mode=worktree_mode,
         rounds=rounds,
         base_ref=info.get("head"),
         base_branch=info.get("branch"),
@@ -396,6 +413,104 @@ async def _collect_round_diff(ws: Path, git_ok: bool, prev_tree: str | None) -> 
     return await worktree.collect_diff(ws), curr_tree or prev_tree
 
 
+async def _prepare_task_workdir(room, task: dict, owner_agent: str, owner_role: str) -> tuple[Path, Path | None, dict | None, str | None, bool]:
+    """串行/领导模式执行目录准备：worktree 隔离模式创建单任务 worktree，直写模式直接返回主工作区。"""
+    main_ws = room.s.paths.workspace
+    if task.get("worktree_mode") != "worktree":
+        git_ok = bool(task.get("base_ref"))
+        return main_ws, None, None, task.get("base_ref"), git_ok
+
+    info = await worktree.git_info(main_ws)
+    if not info["is_git"] or info["error"]:
+        raise worktree.GitError(info["error"] or "当前工作区不是有效的 Git 仓库")
+    repo_root = Path(info["root"])
+    base_ref = info["head"]
+    await worktree.ensure_studio_excluded(repo_root)
+    room.s.store.update_coding_task(task["id"], base_ref=base_ref, base_branch=info["branch"])
+    wt = await worktree.create_worktree(repo_root, room.s.paths.worktrees, task["id"], "task", base_ref)
+    room.s.store.upsert_coding_candidate(
+        task["id"], owner_agent, role=owner_role,
+        branch=wt["branch"], worktree_path=wt["path"], status="running",
+    )
+    _publish_task(room.s, room.id, task["id"])
+    return Path(wt["path"]), repo_root, wt, base_ref, True
+
+
+async def _finalize_task_workdir(room, task: dict, owner_agent: str, owner_role: str,
+                                 owner_summary: str, work_cwd: Path, repo_root: Path | None,
+                                 task_wt: dict | None, base_ref: str | None, git_ok: bool,
+                                 *, cancelled: bool, done_summary: str, mode_cn: str) -> None:
+    """串行/领导模式收尾：隔离模式自动提交并交由用户审阅合并（无改动则清理 worktree）；直写模式收集主工作区 Diff。"""
+    task_id = task["id"]
+    if task_wt is not None:
+        branch = task_wt["branch"]
+        await worktree.commit_worktree_changes(work_cwd, "task", task["prompt"])
+        cand_sha = await worktree.head_sha(work_cwd, branch)
+        diff = await worktree.collect_diff(work_cwd, base_ref=base_ref, target_ref=branch)
+        if diff.get("has_changes"):
+            room.s.store.upsert_coding_candidate(
+                task_id, owner_agent,
+                role=owner_role,
+                branch=branch,
+                worktree_path=task_wt["path"],
+                head_sha=cand_sha,
+                status="ready",
+                summary=owner_summary[:2500],
+                files=diff.get("files", []),
+                diff_stat=diff.get("stat", ""),
+                diff_text=diff.get("diff", ""),
+            )
+            if cancelled:
+                msg = f"{mode_cn}已停止，隔离分支中已有改动保留待你审阅或放弃"
+            else:
+                msg = f"{done_summary}（改动位于隔离分支 {branch}，等待你审阅 Diff 后确认合并）"
+            room.s.store.update_coding_task(task_id, status="awaiting_review", summary=msg)
+            room.post("system", "system", f"{msg}。请前往「代码协作」面板查看 Diff 并确认合并或放弃。")
+        else:
+            await worktree.remove_worktree(repo_root, work_cwd, branch, room.s.paths.worktrees)
+            room.s.store.upsert_coding_candidate(
+                task_id, owner_agent,
+                role=owner_role,
+                branch=None,
+                worktree_path=None,
+                head_sha=None,
+                status="cancelled" if cancelled else ("ready" if owner_summary else "no_changes"),
+                summary=owner_summary[:2500],
+                files=[], diff_stat="", diff_text="",
+            )
+            if cancelled:
+                room.s.store.update_coding_task(task_id, status="cancelled", error="已停止")
+                room.post("system", "system", f"{mode_cn}已停止，已自动清理空的临时 worktree。")
+            else:
+                room.s.store.update_coding_task(task_id, status="completed", summary=done_summary)
+                room.post("system", "system", f"{mode_cn}完成：{done_summary}（未产生代码文件改动，已清理临时 worktree）。")
+        _publish_task(room.s, room.id, task_id)
+        return
+
+    if cancelled:
+        room.s.store.update_coding_task(task_id, status="cancelled", error="已停止")
+        room.post("system", "system", f"{mode_cn}已停止。")
+        _publish_task(room.s, room.id, task_id)
+        return
+
+    final_diff = await worktree.collect_diff(work_cwd) if git_ok else {"has_changes": False, "files": [], "stat": "", "diff": ""}
+    room.s.store.upsert_coding_candidate(
+        task_id, owner_agent,
+        role=owner_role,
+        branch=None,
+        worktree_path=None,
+        head_sha=None,
+        status="ready" if final_diff.get("has_changes") or owner_summary else "no_changes",
+        summary=owner_summary[:2500],
+        files=final_diff.get("files", []),
+        diff_stat=final_diff.get("stat", ""),
+        diff_text=final_diff.get("diff", ""),
+    )
+    room.s.store.update_coding_task(task_id, status="completed", summary=done_summary)
+    room.post("system", "system", f"{mode_cn}完成：{done_summary}。可在「代码协作」面板查看详情与 Diff。")
+    _publish_task(room.s, room.id, task_id)
+
+
 async def _run_serial(room, task: dict, state: CodingRunState) -> None:
     """串行多角色协作：规划 → 编写 → 测试 → 评审（未通过退回修改）→ 文档收尾。
     任务内复用各 AI 会话、轮次间采用增量 Diff，超长文本与大块 Diff 自动归档转指针按需读取。"""
@@ -413,13 +528,16 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
     documenters = [a for a in agents if role_map[a] == "documenter"]
 
     max_rounds = task["rounds"]
-    ws = room.s.paths.workspace
-    git_ok = bool(task.get("base_ref"))
+    diff_owner = (coders or testers or documenters or agents)[0]
+    ws, repo_root, task_wt, base_ref, git_ok = await _prepare_task_workdir(
+        room, task, diff_owner, role_map[diff_owner]
+    )
     ctx_dir = room.s.paths.context / "coding" / task_id
     prev_tree = await worktree.snapshot_tree(ws) if git_ok else None
 
     roster_label = " → ".join(f"{DISPLAY[a]}({ROLE_LABELS[role_map[a]]})" for a in agents)
-    room.post("system", "round", f"串行流水线开始：{task['prompt']}（分工：{roster_label}）")
+    iso_label = f" ｜ 隔离分支 {task_wt['branch']}" if task_wt else " ｜ 直接写入工作区"
+    room.post("system", "round", f"串行流水线开始：{task['prompt']}（分工：{roster_label}{iso_label}）")
 
     # 阶段 1：规划架构
     plan_chunks: list[str] = []
@@ -675,35 +793,24 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                 room.s.store.upsert_coding_candidate(task_id, doc_agent, role="documenter", status="error", error="未输出文档总结")
             _publish_task(room.s, room.id, task_id)
 
-    if state.cancelled or room.cancelled:
-        room.s.store.update_coding_task(task_id, status="cancelled", error="已停止")
-        room.post("system", "system", "串行协作已停止。")
-        _publish_task(room.s, room.id, task_id)
-        return
-
-    final_diff = await worktree.collect_diff(ws) if git_ok else {"has_changes": False, "files": [], "stat": "", "diff": ""}
-    diff_owner = (coders or testers or documenters or agents)[0]
     owner_summary = last_coder_summaries.get(diff_owner) or (
         next((c["summary"] for c in (room.s.store.get_coding_task(task_id, False) or {}).get("candidates", [])
               if c["agent"] == diff_owner), "")
     )
-    room.s.store.upsert_coding_candidate(
-        task_id, diff_owner,
-        role=role_map[diff_owner],
-        branch=task.get("base_branch"),
-        status="ready" if final_diff.get("has_changes") or owner_summary else "no_changes",
-        summary=owner_summary[:2500],
-        files=final_diff.get("files", []),
-        diff_stat=final_diff.get("stat", ""),
-        diff_text=final_diff.get("diff", ""),
-    )
     if coders or testers or documenters:
-        summary_line = "审查通过，代码已写入工作区" if approved_all else "已达到审查轮数上限，代码已写入工作区（可查看审查意见）"
+        summary_line = (
+            ("审查通过" if approved_all else "已达到审查轮数上限（可查看审查意见）")
+            if task_wt
+            else ("审查通过，代码已写入工作区" if approved_all else "已达到审查轮数上限，代码已写入工作区（可查看审查意见）")
+        )
     else:
         summary_line = "规划与评审已完成"
-    room.s.store.update_coding_task(task_id, status="completed", summary=summary_line)
-    room.post("system", "system", f"串行协作完成：{summary_line}。可在「代码协作」面板查看详情与 Diff。")
-    _publish_task(room.s, room.id, task_id)
+    await _finalize_task_workdir(
+        room, task, diff_owner, role_map[diff_owner], owner_summary,
+        ws, repo_root, task_wt, base_ref, git_ok,
+        cancelled=bool(state.cancelled or room.cancelled),
+        done_summary=summary_line, mode_cn="串行协作",
+    )
 
 
 async def _run_leader(room, task: dict, state: CodingRunState) -> None:
@@ -719,15 +826,17 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
     leader = next((a for a in agents if role_map.get(a) == "leader"), agents[0])
     workers = [a for a in agents if a != leader]
     max_rounds = task["rounds"]
-    ws = room.s.paths.workspace
-    git_ok = bool(task.get("base_ref"))
+    ws, repo_root, task_wt, base_ref, git_ok = await _prepare_task_workdir(
+        room, task, leader, "leader"
+    )
     ctx_dir = room.s.paths.context / "coding" / task_id
     prev_tree = await worktree.snapshot_tree(ws) if git_ok else None
     leader_perm = _resolve_perm(leader, "leader", perms, global_perm)
     worker_notes = {w: extra_notes.get(w, "") for w in workers}
 
     worker_names = "、".join(DISPLAY[w] for w in workers)
-    room.post("system", "round", f"领导模式协作开始：{task['prompt']}（总负责人：{DISPLAY[leader]} ｜ 成员：{worker_names}）")
+    iso_label = f" ｜ 隔离分支 {task_wt['branch']}" if task_wt else " ｜ 直接写入工作区"
+    room.post("system", "round", f"领导模式协作开始：{task['prompt']}（总负责人：{DISPLAY[leader]} ｜ 成员：{worker_names}{iso_label}）")
 
     # 第 1 步：总负责人统筹拆解并 @ 派活
     room.post("system", "round", f"── 第 1 轮 · 总负责人统筹派活（{DISPLAY[leader]}）──")
@@ -742,12 +851,17 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
         phase_label="正在统筹规划并 @ 成员派活",
     )
     if state.cancelled or room.cancelled:
-        room.s.store.update_coding_task(task_id, status="cancelled", error="已停止")
-        room.post("system", "system", "领导模式协作已停止。")
-        _publish_task(room.s, room.id, task_id)
+        await _finalize_task_workdir(
+            room, task, leader, "leader", "",
+            ws, repo_root, task_wt, base_ref, git_ok,
+            cancelled=True, done_summary="", mode_cn="领导模式协作",
+        )
         return
     if not leader_reply:
-        room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="error", error="总负责人未返回统筹指令")
+        if task_wt is not None:
+            await worktree.remove_worktree(repo_root, ws, task_wt["branch"], room.s.paths.worktrees)
+        room.s.store.upsert_coding_candidate(task_id, leader, role="leader", branch=None, worktree_path=None,
+                                             status="error", error="总负责人未返回统筹指令")
         room.s.store.update_coding_task(task_id, status="failed", error=f"总负责人 {DISPLAY[leader]} 未返回统筹指令")
         room.post("system", "system", f"领导模式中止：总负责人 {DISPLAY[leader]} 未返回指令。")
         _publish_task(room.s, room.id, task_id)
@@ -897,31 +1011,17 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
         targets = "、".join(prompts.AGENT_MENTION[w] for w, _ in dispatches)
         room.post("system", "round", f"{DISPLAY[leader]} 继续向 {targets} 派发第 {round_no + 1} 轮任务")
 
-    if state.cancelled or room.cancelled:
-        room.s.store.update_coding_task(task_id, status="cancelled", error="已停止")
-        room.post("system", "system", "领导模式协作已停止。")
-        _publish_task(room.s, room.id, task_id)
-        return
-
-    final_diff = await worktree.collect_diff(ws) if git_ok else {"has_changes": False, "files": [], "stat": "", "diff": ""}
-    room.s.store.upsert_coding_candidate(
-        task_id, leader,
-        role="leader",
-        branch=task.get("base_branch"),
-        status="ready",
-        summary=final_leader_report[:2500],
-        files=final_diff.get("files", []),
-        diff_stat=final_diff.get("stat", ""),
-        diff_text=final_diff.get("diff", ""),
-    )
     summary_line = (
         f"总负责人 {DISPLAY[leader]} 统筹 {completed_rounds} 轮协作并完成验收汇报"
         if completed_rounds
         else f"总负责人 {DISPLAY[leader]} 已直接完成汇总汇报"
     )
-    room.s.store.update_coding_task(task_id, status="completed", summary=summary_line)
-    room.post("system", "system", f"领导模式协作完成：{summary_line}。可在「代码协作」面板查看最终汇报与 Diff。")
-    _publish_task(room.s, room.id, task_id)
+    await _finalize_task_workdir(
+        room, task, leader, "leader", final_leader_report,
+        ws, repo_root, task_wt, base_ref, git_ok,
+        cancelled=bool(state.cancelled or room.cancelled),
+        done_summary=summary_line, mode_cn="领导模式协作",
+    )
 
 
 async def _run_parallel(room, task: dict, state: CodingRunState) -> None:
@@ -983,11 +1083,13 @@ async def _run_parallel(room, task: dict, state: CodingRunState) -> None:
                 _publish_task(room.s, room.id, task_id)
                 return
             await worktree.commit_worktree_changes(wt_path, agent, my_task)
+            cand_sha = await worktree.head_sha(wt_path, branch)
             diff = await worktree.collect_diff(wt_path, base_ref=base_ref, target_ref=branch)
             status = "ready" if diff["has_changes"] else "no_changes"
             room.s.store.upsert_coding_candidate(
                 task_id, agent,
                 role="coder",
+                head_sha=cand_sha if diff["has_changes"] else None,
                 status=status,
                 summary=(reply or "")[:2500],
                 files=diff["files"],
@@ -1035,18 +1137,42 @@ async def _run_parallel(room, task: dict, state: CodingRunState) -> None:
     _publish_task(room.s, room.id, task_id)
 
 
-async def merge_candidate(studio, task_id: str, agent: str) -> dict:
-    """用户确认合并某位 AI 的并行 worktree 分支到主工作区当前分支。"""
+async def enrich_task_detail(studio, task: dict) -> dict:
+    """为任务详情补充当前主仓库基线（branch/head/dirty）与各待合并分支的只读冲突预检结果。"""
+    info = await worktree.git_info(studio.paths.workspace)
+    task["repo_branch"] = info.get("branch")
+    task["repo_head"] = info.get("head")
+    task["repo_dirty"] = bool(info.get("dirty"))
+    repo_root = Path(info["root"]) if info.get("is_git") and info.get("root") and not info.get("error") else None
+    for cand in task.get("candidates") or []:
+        if cand["status"] == "ready" and cand.get("branch") and repo_root is not None:
+            preview = await worktree.preflight_merge(repo_root, cand["branch"])
+            if preview.get("candidate_sha") and not cand.get("head_sha"):
+                cand["head_sha"] = preview["candidate_sha"]
+            cand["merge_preview"] = preview
+        else:
+            cand["merge_preview"] = None
+    return task
+
+
+async def merge_candidate(studio, task_id: str, agent: str, *,
+                          expected_branch: str | None = None,
+                          expected_base_head: str | None = None,
+                          expected_candidate_sha: str | None = None) -> dict:
+    """用户确认合并 worktree 分支到主工作区当前分支：
+    1) 强校验审阅时的目标分支、目标 HEAD 与候选提交 SHA；
+    2) 先用 git merge-tree 只读预检冲突；
+    3) 合并前先落库 status='merging'，合并成功后再落库 'merged' 并清理 worktree，崩溃重启可自动恢复。"""
     async with studio.coding_lock:
         task = studio.store.get_coding_task(task_id, include_diff=False)
         if not task:
             raise KeyError(task_id)
-        if task["mode"] != "parallel":
-            raise ValueError("只有并行写代码任务支持合并 worktree 分支")
         cand = next((c for c in task["candidates"] if c["agent"] == agent), None)
         if not cand:
             raise KeyError(agent)
-        if cand["status"] != "ready" or not cand.get("branch"):
+        if not cand.get("branch"):
+            raise ValueError("该任务没有可合并的隔离 worktree 分支")
+        if cand["status"] != "ready":
             raise ValueError(f"{DISPLAY.get(agent, agent)} 当前不可合并（状态：{cand['status']}）")
 
         info = await worktree.git_info(studio.paths.workspace)
@@ -1054,21 +1180,76 @@ async def merge_candidate(studio, task_id: str, agent: str) -> dict:
             raise worktree.GitError(info["error"] or "当前工作区不是有效的 Git 仓库")
         repo_root = Path(info["root"])
 
+        # 1. 强校验审阅版本，避免主分支或候选分支变化后盲合并
+        live_cand_sha = await worktree.head_sha(repo_root, cand["branch"])
+        if not live_cand_sha:
+            raise worktree.GitError(f"候选分支 {cand['branch']} 不存在，无法合并", stale=True)
+        if expected_branch is not None and expected_branch != info["branch"]:
+            raise worktree.GitError(
+                f"当前分支已从 {expected_branch} 切换为 {info['branch']}，请刷新 Diff 重新审阅后再合并",
+                stale=True,
+            )
+        if expected_base_head is not None and expected_base_head != info["head"]:
+            raise worktree.GitError(
+                "目标分支 HEAD 已更新（与审阅时不一致），请刷新 Diff 重新审阅后再合并",
+                stale=True,
+            )
+        if expected_candidate_sha is not None and expected_candidate_sha != live_cand_sha:
+            raise worktree.GitError(
+                "候选分支提交已变化，请刷新 Diff 重新审阅后再合并",
+                stale=True,
+            )
+
+        if info["dirty"]:
+            raise worktree.GitError("主工作区有未提交的改动，请先提交或暂存后再合并，以免覆盖本地文件", dirty=True)
+
+        # 2. 只读预检合并冲突（绝不触碰主工作区）
+        pre = await worktree.preflight_merge(repo_root, cand["branch"])
+        if pre.get("supported") and not pre.get("can_merge"):
+            conflicts = pre.get("conflicts") or []
+            if conflicts:
+                raise worktree.GitError(
+                    f"预检发现合并冲突（未改动主工作区）：{', '.join(conflicts)}",
+                    conflicts=conflicts,
+                )
+            raise worktree.GitError(pre.get("error") or "合并预检未通过")
+
+        # 3. 先落库 merging，再执行 git merge（崩溃后重启可依据 HEAD 祖先关系自动恢复）
+        studio.store.upsert_coding_candidate(
+            task_id, agent,
+            status="merging",
+            head_sha=live_cand_sha,
+            merge_base_head=info["head"],
+            error=None,
+        )
         my_task = (task.get("agent_prompts") or {}).get(agent) or task["prompt"]
         title = " ".join(my_task.splitlines())[:60]
-        res = await worktree.merge_branch(
-            repo_root,
-            cand["branch"],
-            message=f"Merge {DISPLAY[agent]} ({cand['branch']}): {title}",
+        try:
+            res = await worktree.merge_branch(
+                repo_root,
+                cand["branch"],
+                message=f"Merge {DISPLAY[agent]} ({cand['branch']}): {title}",
+            )
+        except Exception:
+            studio.store.upsert_coding_candidate(
+                task_id, agent, status="ready", merge_base_head=None,
+            )
+            raise
+
+        # 先更新数据库为 merged，再删 worktree 与临时分支
+        studio.store.upsert_coding_candidate(
+            task_id, agent,
+            status="merged",
+            worktree_path=None,
+            branch=None,
+            merge_base_head=None,
+            error=None,
         )
         await worktree.remove_worktree(
             repo_root,
             Path(cand["worktree_path"]) if cand.get("worktree_path") else None,
             cand["branch"],
             studio.paths.worktrees,
-        )
-        studio.store.upsert_coding_candidate(
-            task_id, agent, status="merged", worktree_path=None, branch=None, error=None
         )
         updated = studio.store.get_coding_task(task_id, include_diff=False)
         still_ready = any(c["status"] == "ready" and c.get("branch") for c in updated["candidates"])
@@ -1080,12 +1261,155 @@ async def merge_candidate(studio, task_id: str, agent: str) -> dict:
             )
         final = _publish_task(studio, task["room_id"], task_id)
         if task["room_id"] in studio.rooms or studio.store.get_room(task["room_id"]):
+            label = "隔离分支" if task["mode"] != "parallel" else f"{DISPLAY[agent]} 的并行修改"
             msg = studio.store.add_message(
                 task["room_id"], "system", "system",
-                f"已确认合并 {DISPLAY[agent]} 的并行修改到当前分支（提交 {res['commit']}）",
+                f"已确认合并{label}到当前分支（提交 {res['commit']}）",
             )
             studio.hub.publish(task["room_id"], {"type": "message", "message": msg})
         return {"merged": True, "commit": res["commit"], "task": final}
+
+
+async def reconcile_startup(studio) -> dict:
+    """拿到工作区实例锁后执行启动核对与清理：
+    1. 恢复崩溃在 merging 状态的候选（对照 HEAD 祖先关系自动补录 merged 或回退 ready，并清理残留 MERGE_HEAD）；
+    2. 对照 SQLite、磁盘 .studio/worktrees/ 与 git studio/code-* 分支：
+       - 无改动的崩溃残留 worktree 与空分支直接清理；
+       - 含未提交或已提交改动的崩溃 worktree 保留并转为待审阅，不丢失成果；
+       - 覆盖「worktree 已建但数据库未落盘就崩溃」的孤儿目录/分支场景。
+    3. 最后执行 git worktree prune 与空目录清理。
+    """
+    summary = {"recovered_merges": 0, "preserved": 0, "cleaned_worktrees": 0, "cleaned_branches": 0}
+    info = await worktree.git_info(studio.paths.workspace)
+    tasks = studio.store.list_coding_tasks(limit=200)
+    if not info["is_git"] or info["error"] or not info.get("root"):
+        for t in tasks:
+            for c in t["candidates"]:
+                if c["status"] == "merging":
+                    studio.store.upsert_coding_candidate(t["id"], c["agent"], status="ready", merge_base_head=None)
+        return summary
+
+    repo_root = Path(info["root"])
+    await worktree.abort_if_merging(repo_root)
+
+    known_paths: set[Path] = set()
+    known_branches: set[str] = set()
+
+    for t in tasks:
+        tid = t["id"]
+        base_ref = t.get("base_ref") or info["head"]
+        for c in t["candidates"]:
+            wt_p = Path(c["worktree_path"]) if c.get("worktree_path") else None
+            br = c.get("branch")
+            if wt_p:
+                known_paths.add(wt_p.resolve())
+            if br and worktree.SAFE_BRANCH_RE.match(br):
+                known_branches.add(br)
+
+            # 1) 崩溃在 merging 中途的恢复
+            if c["status"] == "merging":
+                sha = c.get("head_sha") or (await worktree.head_sha(repo_root, br) if br else None)
+                merged_already = bool(sha and await worktree.is_ancestor(repo_root, sha, "HEAD"))
+                if merged_already:
+                    if wt_p or br:
+                        await worktree.remove_worktree(repo_root, wt_p, br, studio.paths.worktrees)
+                    studio.store.upsert_coding_candidate(
+                        tid, c["agent"], status="merged",
+                        worktree_path=None, branch=None, merge_base_head=None, error=None,
+                    )
+                    summary["recovered_merges"] += 1
+                else:
+                    br_exists = bool(br and await worktree.head_sha(repo_root, br))
+                    studio.store.upsert_coding_candidate(
+                        tid, c["agent"],
+                        status="ready" if br_exists else "error",
+                        merge_base_head=None,
+                        error=None if br_exists else "上次合并中断且候选分支已不存在",
+                    )
+                    summary["recovered_merges"] += 1
+                refreshed = studio.store.get_coding_task(tid, include_diff=False)
+                if refreshed:
+                    still_ready = any(x["status"] == "ready" and x.get("branch") for x in refreshed["candidates"])
+                    if still_ready:
+                        studio.store.update_coding_task(tid, status="awaiting_review")
+                    elif any(x["status"] == "merged" for x in refreshed["candidates"]):
+                        studio.store.update_coding_task(tid, status="completed", summary="重启后已自动确认上次合并完成")
+                continue
+
+            if not (wt_p or (br and worktree.SAFE_BRANCH_RE.match(br))):
+                continue
+
+            # 2) 已待审阅候选：确认分支仍在
+            if c["status"] == "ready":
+                br_exists = bool(br and await worktree.head_sha(repo_root, br))
+                if not br_exists:
+                    if wt_p and wt_p.exists():
+                        await worktree.remove_worktree(repo_root, wt_p, br, studio.paths.worktrees)
+                        summary["cleaned_worktrees"] += 1
+                    studio.store.upsert_coding_candidate(
+                        tid, c["agent"], status="discarded", worktree_path=None, branch=None, head_sha=None,
+                    )
+                continue
+
+            # 3) 中断/失败/已合并/已放弃候选仍有残留 worktree 或分支
+            if c["status"] in ("merged", "discarded"):
+                await worktree.remove_worktree(repo_root, wt_p, br, studio.paths.worktrees)
+                studio.store.upsert_coding_candidate(tid, c["agent"], worktree_path=None, branch=None, head_sha=None)
+                summary["cleaned_worktrees"] += 1
+                continue
+
+            dirty_wt = bool(wt_p and await worktree.has_uncommitted_changes(wt_p))
+            ahead = bool(br and await worktree.has_commits_ahead(repo_root, base_ref, br))
+            if dirty_wt or ahead:
+                # 崩溃前已有真实改动：自动提交并保留给用户审阅或放弃，绝不静默丢数据
+                if dirty_wt and wt_p:
+                    await worktree.commit_worktree_changes(wt_p, c["agent"], t["prompt"])
+                cand_sha = await worktree.head_sha(repo_root, br) if br else None
+                diff = await worktree.collect_diff(wt_p or repo_root, base_ref=base_ref, target_ref=br) if br else {"files": [], "stat": "", "diff": ""}
+                studio.store.upsert_coding_candidate(
+                    tid, c["agent"],
+                    status="ready",
+                    head_sha=cand_sha,
+                    files=diff.get("files", []),
+                    diff_stat=diff.get("stat", ""),
+                    diff_text=diff.get("diff", ""),
+                )
+                studio.store.update_coding_task(
+                    tid, status="awaiting_review",
+                    summary="上次退出时任务中断，已保留隔离分支中的改动供审阅或放弃",
+                )
+                summary["preserved"] += 1
+            else:
+                await worktree.remove_worktree(repo_root, wt_p, br, studio.paths.worktrees)
+                studio.store.upsert_coding_candidate(tid, c["agent"], worktree_path=None, branch=None, head_sha=None)
+                summary["cleaned_worktrees"] += 1
+
+    # 4) 清理不在数据库里的孤儿 worktree（覆盖建完 worktree 未落库就崩溃的窗口）
+    for wt_dir in worktree.list_worktree_dirs(studio.paths.worktrees):
+        if wt_dir.resolve() in known_paths:
+            continue
+        tid_part, slot_part = wt_dir.parent.name, wt_dir.name
+        br = f"studio/code-{tid_part}-{slot_part}" if worktree.SAFE_ID_RE.match(tid_part) and slot_part in worktree.WORKTREE_SLOTS else None
+        if br:
+            known_branches.add(br)
+        dirty_wt = await worktree.has_uncommitted_changes(wt_dir)
+        ahead = bool(br and await worktree.has_commits_ahead(repo_root, info["head"], br))
+        if not dirty_wt and not ahead:
+            await worktree.remove_worktree(repo_root, wt_dir, br, studio.paths.worktrees)
+            summary["cleaned_worktrees"] += 1
+        else:
+            summary["preserved"] += 1
+
+    # 5) 清理不在数据库里且无额外提交的孤儿 studio/code-* 分支
+    for br in await worktree.list_studio_branches(repo_root):
+        if br in known_branches:
+            continue
+        if not await worktree.has_commits_ahead(repo_root, info["head"], br):
+            await worktree.remove_worktree(repo_root, None, br, studio.paths.worktrees)
+            summary["cleaned_branches"] += 1
+
+    await worktree.prune_worktrees(repo_root, studio.paths.worktrees)
+    return summary
 
 
 async def discard_candidate(studio, task_id: str, agent: str) -> dict:

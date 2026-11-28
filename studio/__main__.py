@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import webbrowser
 from pathlib import Path
 
 import uvicorn
 
+from .room import WorkspaceLocked
 from .server import create_app
 from .workspaces import load_recent
 
@@ -34,7 +36,11 @@ def main(argv: list[str] | None = None) -> None:
     workspace = Path(args.workspace or next(iter(load_recent()), ".")).expanduser().resolve()
     if not workspace.is_dir():
         p.error(f"工作区不存在：{workspace}")
-    app = create_app(workspace)
+    try:
+        app = create_app(workspace)
+    except WorkspaceLocked as e:
+        print(f"启动失败：{e}", file=sys.stderr)
+        sys.exit(2)
     url = f"http://127.0.0.1:{args.port}"
     print(f"AI 脑力工作室：{url}  工作区：{workspace}")
     print("关闭网页不会结束 AI 进程，请在终端按 Ctrl+C 退出（所有 AI 进程会一并结束）")

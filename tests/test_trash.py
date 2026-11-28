@@ -695,7 +695,7 @@ async def test_lock_shared_between_studio_instances(env):
 
     seed_records(home, ws)
     st1 = make(ws, home, archiver=Slow())
-    st2 = make(ws, home, archiver=Slow())
+    st2 = make(ws, home, archiver=Slow(), lock=False)
     rid = setup_room(st1)
     tid = trash_id(await st1.delete_room(rid))
     first = asyncio.create_task(st1.restore_room(tid))

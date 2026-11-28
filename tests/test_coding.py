@@ -205,6 +205,7 @@ def test_serial_coding_write_review_loop(tmp_path):
             "prompt": "增强 greet 函数",
             "agents": ["claude", "codex"],
             "rounds": 2,
+            "isolated": False,
             "workspace": str(repo),
         })
         assert resp.status_code == 202
@@ -419,6 +420,7 @@ def test_serial_multi_role_planner_coder_tester(tmp_path):
             },
             "permissions": {"codex": "full"},
             "rounds": 2,
+            "isolated": False,
             "workspace": str(repo),
         })
         assert resp.status_code == 202
@@ -555,6 +557,7 @@ def test_leader_mode_at_dispatch_report_and_final_summary(tmp_path):
                 "antigravity": "SPECIALTY_TESTS：负责测试用例",
             },
             "rounds": 3,
+            "isolated": False,
             "workspace": str(repo),
         })
         assert resp.status_code == 202

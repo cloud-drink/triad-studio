@@ -54,6 +54,16 @@ def translate(note: dict) -> AgentEvent | None:
                           state, "\n".join(paths)))
     if kind == "agent_thought_chunk":
         return AgentEvent("status", "正在分析")
+    if kind == "usage_update":
+        used = int(u.get("used") or 0)
+        size = int(u.get("size") or 0)
+        if used or size:
+            return AgentEvent("usage", usage={
+                "used": used,
+                "context_window": size or None,
+                "input_tokens": used,
+                "output_tokens": 0,
+            })
     return None
 
 
@@ -236,6 +246,22 @@ class AntigravityAdapter(AgentAdapter):
             except ConnectionError as e:
                 yield AgentEvent("error", str(e))
                 return
+            if isinstance(res, dict) and isinstance(res.get("usage"), dict):
+                ru = res["usage"]
+                inp = int(ru.get("inputTokens") or ru.get("promptTokenCount") or 0)
+                out = int(ru.get("outputTokens") or ru.get("candidatesTokenCount") or 0)
+                cached = int(ru.get("cachedReadTokens") or ru.get("cachedContentTokenCount") or 0)
+                total = int(ru.get("totalTokens") or ru.get("totalTokenCount") or 0) or (inp + out)
+                cw = ru.get("contextWindow") or ru.get("size")
+                if total or cw:
+                    yield AgentEvent("usage", usage={
+                        "used": total,
+                        "input_tokens": max(0, inp - cached),
+                        "cache_read_tokens": cached,
+                        "output_tokens": out,
+                        "total_tokens": total,
+                        "context_window": int(cw) if isinstance(cw, int) and cw > 0 else None,
+                    })
             reason = (res or {}).get("stopReason", "")
             yield AgentEvent("cancelled" if reason == "cancelled" else "done", reason)
         finally:

@@ -17,17 +17,21 @@ from pathlib import Path
 from .config import AGENTS
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-SAFE_BRANCH_RE = re.compile(r"^studio/code-[A-Za-z0-9][A-Za-z0-9_-]{0,63}-(?:claude|codex|antigravity)$")
+WORKTREE_SLOTS = (*AGENTS, "task")
+SAFE_BRANCH_RE = re.compile(r"^studio/code-[A-Za-z0-9][A-Za-z0-9_-]{0,63}-(?:claude|codex|antigravity|task)$")
+CONFLICT_FILE_RE = re.compile(r"(?:Merge conflict in|CONFLICT \([^)]+\):[^\n]*?\bin\s+)([^\n]+)$")
 DEFAULT_DIFF_LIMIT = 120_000
 
 
 class GitError(Exception):
-    """Git 操作失败（非仓库、无提交、工作区脏或合并冲突）。"""
+    """Git 操作失败（非仓库、无提交、工作区脏、审阅版本过期或合并冲突）。"""
 
-    def __init__(self, message: str, *, dirty: bool = False, conflicts: list[str] | None = None):
+    def __init__(self, message: str, *, dirty: bool = False,
+                 conflicts: list[str] | None = None, stale: bool = False):
         super().__init__(message)
         self.dirty = dirty
         self.conflicts = conflicts or []
+        self.stale = stale
 
 
 async def _run_git(cwd: Path, *args: str, timeout: float = 30.0,
@@ -114,18 +118,18 @@ async def ensure_studio_excluded(repo_root: Path) -> None:
         pass
 
 
-def branch_name(task_id: str, agent: str) -> str:
-    if not SAFE_ID_RE.match(task_id) or agent not in AGENTS:
-        raise GitError(f"非法的任务 ID 或 AI 名称：{task_id!r} / {agent!r}")
-    return f"studio/code-{task_id}-{agent}"
+def branch_name(task_id: str, slot: str) -> str:
+    if not SAFE_ID_RE.match(task_id) or slot not in WORKTREE_SLOTS:
+        raise GitError(f"非法的任务 ID 或工作树标识：{task_id!r} / {slot!r}")
+    return f"studio/code-{task_id}-{slot}"
 
 
-async def create_worktree(repo_root: Path, worktrees_root: Path, task_id: str, agent: str,
+async def create_worktree(repo_root: Path, worktrees_root: Path, task_id: str, slot: str,
                           base_ref: str) -> dict:
-    """为指定任务和 AI 创建独立分支与隔离 worktree 目录。"""
-    branch = branch_name(task_id, agent)
+    """为指定任务和 AI（或单任务隔离槽位 'task'）创建独立分支与隔离 worktree 目录。"""
+    branch = branch_name(task_id, slot)
     base_dir = worktrees_root.resolve()
-    wt_path = (base_dir / task_id / agent).resolve()
+    wt_path = (base_dir / task_id / slot).resolve()
     if not wt_path.is_relative_to(base_dir):
         raise GitError("worktree 路径越界")
     wt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,8 +137,8 @@ async def create_worktree(repo_root: Path, worktrees_root: Path, task_id: str, a
         await remove_worktree(repo_root, wt_path, branch, worktrees_root)
     rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch, str(wt_path), base_ref)
     if rc != 0:
-        raise GitError(f"创建 {agent} 的 git worktree 失败：{err.strip() or '未知错误'}")
-    return {"agent": agent, "branch": branch, "path": str(wt_path), "base_ref": base_ref}
+        raise GitError(f"创建 {slot} 的 git worktree 失败：{err.strip() or '未知错误'}")
+    return {"agent": slot, "branch": branch, "path": str(wt_path), "base_ref": base_ref}
 
 
 async def commit_worktree_changes(wt_path: Path, agent: str, task_prompt: str) -> bool:
@@ -233,8 +237,11 @@ async def collect_diff(repo_path: Path, base_ref: str | None = None, target_ref:
             text, line_count = "", 0
         files.append({"path": rel, "status": "A", "added": line_count, "deleted": 0})
         if text:
-            body = "\n".join("+" + ln for ln in text.splitlines()[:200])
-            extra_diffs.append(f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n{body}")
+            shown = text.splitlines()[:200]
+            body = "\n".join("+" + ln for ln in shown)
+            extra_diffs.append(
+                f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(shown)} @@\n{body}"
+            )
     if extra_diffs:
         diff = (diff.rstrip("\n") + "\n\n" + "\n\n".join(extra_diffs)).strip()
         stat_lines = [stat.strip()] if stat.strip() else []
@@ -336,3 +343,108 @@ async def remove_worktree(repo_root: Path | None, wt_path: Path | None, branch: 
         await _run_git(repo_root, "worktree", "prune")
         if branch and SAFE_BRANCH_RE.match(branch):
             await _run_git(repo_root, "branch", "-D", branch)
+
+
+async def head_sha(repo_path: Path, ref: str = "HEAD") -> str | None:
+    rc, out, _ = await _run_git(repo_path, "rev-parse", "--verify", ref)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+async def is_ancestor(repo_root: Path, ancestor_ref: str, descendant_ref: str = "HEAD") -> bool:
+    if not ancestor_ref:
+        return False
+    rc, _, _ = await _run_git(repo_root, "merge-base", "--is-ancestor", ancestor_ref, descendant_ref)
+    return rc == 0
+
+
+async def has_uncommitted_changes(wt_path: Path) -> bool:
+    if not wt_path.exists():
+        return False
+    rc, out, _ = await _run_git(wt_path, "status", "--porcelain")
+    return bool(_filter_porcelain(out)) if rc == 0 else False
+
+
+async def has_commits_ahead(repo_root: Path, base_ref: str, branch: str) -> bool:
+    if not base_ref or not branch:
+        return False
+    rc, out, _ = await _run_git(repo_root, "rev-list", "--count", f"{base_ref}..{branch}")
+    return rc == 0 and out.strip().isdigit() and int(out.strip()) > 0
+
+
+async def abort_if_merging(repo_root: Path) -> bool:
+    """若主仓库残留未完成的 MERGE_HEAD（上次合并中途崩溃），安全中止以恢复干净状态。"""
+    rc, _, _ = await _run_git(repo_root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    if rc != 0:
+        return False
+    await _run_git(repo_root, "merge", "--abort")
+    return True
+
+
+async def list_studio_branches(repo_root: Path) -> list[str]:
+    rc, out, _ = await _run_git(repo_root, "for-each-ref", "--format=%(refname:short)", "refs/heads/studio/code-*")
+    if rc != 0:
+        return []
+    return [ln.strip() for ln in out.splitlines() if SAFE_BRANCH_RE.match(ln.strip())]
+
+
+def list_worktree_dirs(worktrees_root: Path) -> list[Path]:
+    """列出 .studio/worktrees/<task_id>/<slot> 下真实存在的子目录。"""
+    if not worktrees_root.exists():
+        return []
+    out: list[Path] = []
+    for task_dir in sorted(worktrees_root.iterdir()):
+        if not task_dir.is_dir():
+            continue
+        for slot_dir in sorted(task_dir.iterdir()):
+            if slot_dir.is_dir():
+                out.append(slot_dir)
+    return out
+
+
+async def prune_worktrees(repo_root: Path | None, worktrees_root: Path) -> None:
+    if repo_root:
+        await _run_git(repo_root, "worktree", "prune")
+    if not worktrees_root.exists():
+        return
+    for task_dir in list(worktrees_root.iterdir()):
+        try:
+            if task_dir.is_dir() and not any(task_dir.iterdir()):
+                task_dir.rmdir()
+        except OSError:
+            pass
+
+
+async def preflight_merge(repo_root: Path, branch: str) -> dict:
+    """只读预检合并冲突（基于 git merge-tree --write-tree，绝不触碰主工作区）。"""
+    info = await git_info(repo_root)
+    if not info["is_git"] or info["error"]:
+        return {"supported": False, "can_merge": False, "conflicts": [],
+                "target_branch": info.get("branch"), "target_head": info.get("head"),
+                "candidate_sha": None, "error": info.get("error")}
+    cand_sha = await head_sha(repo_root, branch)
+    if not cand_sha:
+        return {"supported": True, "can_merge": False, "conflicts": [],
+                "target_branch": info["branch"], "target_head": info["head"],
+                "candidate_sha": None, "error": f"候选分支 {branch} 不存在"}
+    rc, out, err = await _run_git(repo_root, "merge-tree", "--write-tree", "HEAD", branch)
+    combined = (out + "\n" + err).strip()
+    if rc == 0:
+        return {"supported": True, "can_merge": True, "conflicts": [],
+                "target_branch": info["branch"], "target_head": info["head"],
+                "candidate_sha": cand_sha, "dirty": info["dirty"], "error": None}
+    # 兼容老版 git（< 2.38 不支持 --write-tree）：降级为 supported=False，由正式合并兜底
+    if "unknown option" in combined.lower() or "usage:" in combined.lower():
+        return {"supported": False, "can_merge": True, "conflicts": [],
+                "target_branch": info["branch"], "target_head": info["head"],
+                "candidate_sha": cand_sha, "dirty": info["dirty"], "error": None}
+    conflicts: list[str] = []
+    for ln in combined.splitlines():
+        m = CONFLICT_FILE_RE.search(ln.strip())
+        if m:
+            fp = m.group(1).strip()
+            if fp and fp not in conflicts:
+                conflicts.append(fp)
+    return {"supported": True, "can_merge": False, "conflicts": conflicts,
+            "target_branch": info["branch"], "target_head": info["head"],
+            "candidate_sha": cand_sha, "dirty": info["dirty"],
+            "error": f"存在合并冲突：{', '.join(conflicts)}" if conflicts else "合并预检未通过"}

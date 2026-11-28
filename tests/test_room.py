@@ -566,6 +566,7 @@ async def test_studio_start_finishes_stale_streaming(make_studio):
     st = make_studio(lambda a, t: "好")
     rid = st.store.create_room("r")["id"]
     st.store.add_message(rid, "claude", "chat", "", status="streaming")
+    await st.shutdown()
     st2 = make_studio(lambda a, t: "好")
     m = st2.store.messages(rid)[0]
     assert m["status"] == "done" and m["kind"] == "system"

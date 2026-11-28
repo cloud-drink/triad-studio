@@ -59,7 +59,8 @@ def mcp_off_flags(enabled_names: list[str], config: dict) -> list[str]:
 
 def parse_models(data: list[dict]) -> list[ModelInfo]:
     return [ModelInfo(m["id"], m.get("displayName") or m["id"],
-                      [e["reasoningEffort"] for e in m.get("supportedReasoningEfforts") or []])
+                      [e["reasoningEffort"] for e in m.get("supportedReasoningEfforts") or []],
+                      context_window=m.get("contextWindow") or m.get("context_window"))
             for m in data if not m.get("hidden")]
 
 
@@ -101,6 +102,27 @@ def tool_event(item: dict, completed: bool) -> AgentEvent:
 def translate(note: dict, commentary: set[str] | None = None) -> AgentEvent | None:
     method = note.get("method")
     p = note.get("params") or {}
+    if method == "thread/tokenUsage/updated":
+        tu = p.get("tokenUsage") or {}
+        last = tu.get("last") if isinstance(tu.get("last"), dict) else {}
+        total = tu.get("total") if isinstance(tu.get("total"), dict) else {}
+        cw = tu.get("modelContextWindow") or p.get("modelContextWindow")
+        inp = int(last.get("inputTokens") or 0)
+        cached = int(last.get("cachedInputTokens") or 0)
+        out = int(last.get("outputTokens") or 0) + int(last.get("reasoningOutputTokens") or 0)
+        used = int(last.get("totalTokens") or 0) or (inp + out)
+        tot = int(total.get("totalTokens") or 0) or used
+        if used or cw:
+            return AgentEvent("usage", usage={
+                "used": used,
+                "input_tokens": max(0, inp - cached),
+                "cache_read_tokens": cached,
+                "cache_creation_tokens": 0,
+                "output_tokens": out,
+                "total_tokens": tot,
+                "context_window": int(cw) if isinstance(cw, int) and cw > 0 else None,
+            })
+        return None
     if method == "item/agentMessage/delta":
         return AgentEvent("commentary" if commentary and p.get("itemId") in commentary else "delta",
                           p.get("delta", ""))

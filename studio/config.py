@@ -112,6 +112,10 @@ class Paths:
     def context(self) -> Path:
         return self.root / "context"
 
+    @property
+    def instance_lock(self) -> Path:
+        return self.root / ".instance.lock"
+
     def ensure(self) -> None:
         for p in (self.root, self.memory, self.conclusions, self.logs):
             p.mkdir(parents=True, exist_ok=True)

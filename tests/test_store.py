@@ -16,7 +16,7 @@ def test_agent_state_defaults_and_update(tmp_path):
     s = Store(tmp_path / "db.sqlite")
     r = s.create_room("x")
     st = s.agent_state(r["id"], "codex")
-    assert st == {"session_id": None, "last_seen": 0, "model": None, "effort": None, "mem_seen": 0.0}
+    assert st == {"session_id": None, "last_seen": 0, "model": None, "effort": None, "mem_seen": 0.0, "usage_json": "{}"}
     s.update_agent_state(r["id"], "codex", session_id="t1", last_seen=5)
     s.update_agent_state(r["id"], "codex", model="gpt-6.2-sol")
     st = s.agent_state(r["id"], "codex")

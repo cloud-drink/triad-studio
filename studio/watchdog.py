@@ -113,9 +113,12 @@ def main() -> None:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
+    started_at = time.monotonic()
     while True:
+        # 启动后前 3 秒高频扫描（0.15s），尽早捕获启动瞬间调用 setsid 脱离进程组的后代
+        poll = 0.15 if (time.monotonic() - started_at) < 3.0 else 1.0
         try:
-            code = child.wait(timeout=1)
+            code = child.wait(timeout=poll)
         except subprocess.TimeoutExpired:
             if os.getppid() != parent:
                 kill_group(child, tracked, root["start"])

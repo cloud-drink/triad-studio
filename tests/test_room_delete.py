@@ -44,9 +44,9 @@ class Archiver:
             raise RuntimeError(self.fail)
 
 
-def make(ws, home, registry=None, archiver=None):
+def make(ws, home, registry=None, archiver=None, *, lock: bool = True):
     return Studio(ws, adapter_factory=fake_factory(lambda a, t: f"{a} 回复", registry),
-                  trash_root=home / "trash", codex_thread_op=archiver or Archiver())
+                  trash_root=home / "trash", codex_thread_op=archiver or Archiver(), lock=lock)
 
 
 def seed_records(home, ws):

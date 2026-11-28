@@ -47,6 +47,50 @@ def parse_models(raw: list[dict]) -> list[ModelInfo]:
             for m in raw if m.get("value")]
 
 
+def extract_usage(msg: dict) -> dict | None:
+    """从 Claude stream-json 的 assistant / result 消息提取精确 token 用量与上下文上限。"""
+    t = msg.get("type")
+    if t == "assistant":
+        u = (msg.get("message") or {}).get("usage")
+        if not isinstance(u, dict):
+            return None
+        inp = int(u.get("input_tokens") or 0)
+        cr = int(u.get("cache_read_input_tokens") or 0)
+        cc = int(u.get("cache_creation_input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        if not (inp or cr or cc or out):
+            return None
+        return {
+            "used": inp + cr + cc + out,
+            "input_tokens": inp,
+            "cache_read_tokens": cr,
+            "cache_creation_tokens": cc,
+            "output_tokens": out,
+        }
+    if t == "result":
+        u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+        mu = msg.get("modelUsage") if isinstance(msg.get("modelUsage"), dict) else {}
+        cw = 0
+        for entry in mu.values():
+            if isinstance(entry, dict) and isinstance(entry.get("contextWindow"), int):
+                cw = max(cw, entry["contextWindow"])
+        inp = int(u.get("input_tokens") or 0)
+        cr = int(u.get("cache_read_input_tokens") or 0)
+        cc = int(u.get("cache_creation_input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        if not (inp or cr or cc or out or cw):
+            return None
+        return {
+            "used": inp + cr + cc + out,
+            "input_tokens": inp,
+            "cache_read_tokens": cr,
+            "cache_creation_tokens": cc,
+            "output_tokens": out,
+            "context_window": cw or None,
+        }
+    return None
+
+
 def translate(msg: dict) -> AgentEvent | None:
     t = msg.get("type")
     if t == "stream_event":
@@ -140,15 +184,32 @@ class ClaudeAdapter(AgentAdapter):
         try:
             await write_json(self.proc, {"type": "user",
                                          "message": {"role": "user", "content": text}})
+            last_usage: dict | None = None
             while True:
                 msg = await self._next()
                 self._capture(msg)
+                u = extract_usage(msg)
+                if u:
+                    # 优先保留 assistant 精确的上下文占用，同时合并 result 里带来的 context_window
+                    if msg.get("type") == "result" and last_usage:
+                        merged = {**u}
+                        if last_usage.get("used"):
+                            merged["used"] = last_usage["used"]
+                            merged["input_tokens"] = last_usage["input_tokens"]
+                            merged["cache_read_tokens"] = last_usage["cache_read_tokens"]
+                            merged["cache_creation_tokens"] = last_usage["cache_creation_tokens"]
+                            merged["output_tokens"] = last_usage["output_tokens"]
+                        last_usage = merged
+                    else:
+                        last_usage = u
                 for update in tool_updates(msg):
                     yield update
                 ev = translate(msg)
                 if ev:
                     if ev.kind == "error" and self._interrupted:
                         ev = AgentEvent("error", "已中断")
+                    if ev.kind == "done" and last_usage:
+                        yield AgentEvent("usage", usage=last_usage)
                     yield ev
                     if ev.kind in ("done", "error"):
                         return

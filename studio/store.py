@@ -19,12 +19,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
 CREATE TABLE IF NOT EXISTS agent_state(
   room_id INTEGER NOT NULL, agent TEXT NOT NULL, session_id TEXT,
   last_seen INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT,
-  mem_seen REAL NOT NULL DEFAULT 0, PRIMARY KEY(room_id, agent));
+  mem_seen REAL NOT NULL DEFAULT 0, usage_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(room_id, agent));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS coding_tasks(
   id TEXT PRIMARY KEY, room_id INTEGER NOT NULL, mode TEXT NOT NULL,
   prompt TEXT NOT NULL, agents TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '{}',
   agent_prompts TEXT NOT NULL DEFAULT '{}', permissions TEXT NOT NULL DEFAULT '{}',
+  worktree_mode TEXT NOT NULL DEFAULT 'direct',
   rounds INTEGER NOT NULL DEFAULT 2,
   status TEXT NOT NULL, base_ref TEXT, base_branch TEXT,
   summary TEXT NOT NULL DEFAULT '', error TEXT,
@@ -32,14 +34,14 @@ CREATE TABLE IF NOT EXISTS coding_tasks(
 CREATE INDEX IF NOT EXISTS idx_coding_tasks_room ON coding_tasks(room_id, created DESC);
 CREATE TABLE IF NOT EXISTS coding_candidates(
   task_id TEXT NOT NULL, agent TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coder',
-  branch TEXT, worktree_path TEXT,
+  branch TEXT, worktree_path TEXT, head_sha TEXT, merge_base_head TEXT,
   status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
   files_json TEXT NOT NULL DEFAULT '[]', diff_stat TEXT NOT NULL DEFAULT '',
   diff_text TEXT NOT NULL DEFAULT '', error TEXT, updated REAL NOT NULL,
   PRIMARY KEY(task_id, agent));
 """.replace("ROOMS_COLS", ROOMS_COLS).replace("MESSAGES_COLS", MESSAGES_COLS)
 
-STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen")
+STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen", "usage_json")
 MESSAGE_COLUMNS = {"status": "TEXT NOT NULL DEFAULT 'done'", "meta": "TEXT NOT NULL DEFAULT '{}'"}
 INTERRUPTED = "（回复中断）"
 
@@ -68,10 +70,14 @@ class Store:
             if col not in have:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
         for table, col, decl in (
+            ("agent_state", "usage_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("coding_tasks", "roles", "TEXT NOT NULL DEFAULT '{}'"),
             ("coding_tasks", "agent_prompts", "TEXT NOT NULL DEFAULT '{}'"),
             ("coding_tasks", "permissions", "TEXT NOT NULL DEFAULT '{}'"),
+            ("coding_tasks", "worktree_mode", "TEXT NOT NULL DEFAULT 'direct'"),
             ("coding_candidates", "role", "TEXT NOT NULL DEFAULT 'coder'"),
+            ("coding_candidates", "head_sha", "TEXT"),
+            ("coding_candidates", "merge_base_head", "TEXT"),
         ):
             cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if cols and col not in cols:
@@ -155,10 +161,10 @@ class Store:
                 old_seen = int(st.get("last_seen") or 0)
                 seen = max((new for old, new in id_map if old <= old_seen), default=0)
                 self.db.execute(
-                    "INSERT OR REPLACE INTO agent_state(room_id, agent, session_id, last_seen, model, effort, mem_seen)"
-                    " VALUES(?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO agent_state(room_id, agent, session_id, last_seen, model, effort, mem_seen, usage_json)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
                     (rid, agent, st.get("session_id"), seen, st.get("model"), st.get("effort"),
-                     float(st.get("mem_seen") or 0)))
+                     float(st.get("mem_seen") or 0), str(st.get("usage_json") or "{}")))
         return self.get_room(rid)
 
     def session_in_use(self, session_id: str) -> bool:
@@ -262,17 +268,18 @@ class Store:
         ).fetchone()
         if not row:
             return {"session_id": None, "last_seen": 0, "model": None,
-                    "effort": None, "mem_seen": 0.0}
-        return {k: row[k] for k in STATE_FIELDS}
+                    "effort": None, "mem_seen": 0.0, "usage_json": "{}"}
+        keys = set(row.keys())
+        return {k: (row[k] if k in keys else "{}") for k in STATE_FIELDS}
 
     def update_agent_state(self, room_id: int, agent: str, **fields) -> None:
         state = self.agent_state(room_id, agent)
         state.update({k: v for k, v in fields.items() if k in STATE_FIELDS})
         self.db.execute(
-            "INSERT OR REPLACE INTO agent_state(room_id, agent, session_id, last_seen, model, effort, mem_seen)"
-            " VALUES(?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO agent_state(room_id, agent, session_id, last_seen, model, effort, mem_seen, usage_json)"
+            " VALUES(?,?,?,?,?,?,?,?)",
             (room_id, agent, state["session_id"], state["last_seen"], state["model"],
-             state["effort"], state["mem_seen"]),
+             state["effort"], state["mem_seen"], state.get("usage_json") or "{}"),
         )
         self.db.commit()
 
@@ -295,14 +302,23 @@ class Store:
         self.db.commit()
         return self.get_settings()
 
+    def close(self) -> None:
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
     # 第二期：协作写代码任务与候选分支
     def _candidate_dict(self, row, include_diff: bool) -> dict:
+        keys = set(row.keys())
         d = {
             "task_id": row["task_id"],
             "agent": row["agent"],
             "role": row["role"] or "coder",
             "branch": row["branch"],
             "worktree_path": row["worktree_path"],
+            "head_sha": row["head_sha"] if "head_sha" in keys else None,
+            "merge_base_head": row["merge_base_head"] if "merge_base_head" in keys else None,
             "status": row["status"],
             "summary": row["summary"],
             "files": json.loads(row["files_json"] or "[]"),
@@ -319,10 +335,11 @@ class Store:
         cands = self.db.execute(
             "SELECT * FROM coding_candidates WHERE task_id=?", (row["id"],)
         ).fetchall()
+        keys = set(row.keys())
         agents = json.loads(row["agents"] or "[]")
         roles = json.loads(row["roles"] or "{}")
-        agent_prompts = json.loads(row["agent_prompts"] or "{}") if "agent_prompts" in row.keys() else {}
-        permissions = json.loads(row["permissions"] or "{}") if "permissions" in row.keys() else {}
+        agent_prompts = json.loads(row["agent_prompts"] or "{}") if "agent_prompts" in keys else {}
+        permissions = json.loads(row["permissions"] or "{}") if "permissions" in keys else {}
         rank = {a: i for i, a in enumerate(agents)}
         items = [self._candidate_dict(c, include_diff) for c in cands]
         for it in items:
@@ -333,6 +350,7 @@ class Store:
             "id": row["id"],
             "room_id": row["room_id"],
             "mode": row["mode"],
+            "worktree_mode": row["worktree_mode"] if "worktree_mode" in keys else "direct",
             "prompt": row["prompt"],
             "agents": agents,
             "roles": roles,
@@ -353,16 +371,18 @@ class Store:
                            agents: list[str], roles: dict[str, str] | None = None,
                            agent_prompts: dict[str, str] | None = None,
                            permissions: dict[str, str] | None = None,
+                           worktree_mode: str = "direct",
                            rounds: int = 2, base_ref: str | None = None,
                            base_branch: str | None = None) -> dict:
         now = time.time()
         self.db.execute(
-            "INSERT INTO coding_tasks(id, room_id, mode, prompt, agents, roles, agent_prompts, permissions, rounds, status, base_ref, base_branch, created, updated)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO coding_tasks(id, room_id, mode, prompt, agents, roles, agent_prompts, permissions, worktree_mode, rounds, status, base_ref, base_branch, created, updated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, room_id, mode, prompt, json.dumps(agents, ensure_ascii=False),
              json.dumps(roles or {}, ensure_ascii=False),
              json.dumps(agent_prompts or {}, ensure_ascii=False),
              json.dumps(permissions or {}, ensure_ascii=False),
+             worktree_mode,
              rounds, "running", base_ref, base_branch, now, now),
         )
         self.db.commit()
@@ -402,21 +422,25 @@ class Store:
         now = time.time()
         cur = dict(row) if row else {
             "task_id": task_id, "agent": agent, "role": "coder", "branch": None, "worktree_path": None,
+            "head_sha": None, "merge_base_head": None,
             "status": "pending", "summary": "", "files_json": "[]",
             "diff_stat": "", "diff_text": "", "error": None, "updated": now,
         }
+        cur.setdefault("head_sha", None)
+        cur.setdefault("merge_base_head", None)
         if "files" in fields:
             cur["files_json"] = json.dumps(fields.pop("files") or [], ensure_ascii=False)
-        for k in ("role", "branch", "worktree_path", "status", "summary", "diff_stat", "diff_text", "error"):
+        for k in ("role", "branch", "worktree_path", "head_sha", "merge_base_head",
+                  "status", "summary", "diff_stat", "diff_text", "error"):
             if k in fields:
                 cur[k] = fields[k]
         cur["updated"] = now
         self.db.execute(
             "INSERT OR REPLACE INTO coding_candidates"
-            "(task_id, agent, role, branch, worktree_path, status, summary, files_json, diff_stat, diff_text, error, updated)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, agent, cur["role"], cur["branch"], cur["worktree_path"], cur["status"], cur["summary"],
-             cur["files_json"], cur["diff_stat"], cur["diff_text"], cur["error"], cur["updated"]),
+            "(task_id, agent, role, branch, worktree_path, head_sha, merge_base_head, status, summary, files_json, diff_stat, diff_text, error, updated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, agent, cur["role"], cur["branch"], cur["worktree_path"], cur["head_sha"], cur["merge_base_head"],
+             cur["status"], cur["summary"], cur["files_json"], cur["diff_stat"], cur["diff_text"], cur["error"], cur["updated"]),
         )
         self.db.commit()
 

@@ -8,10 +8,10 @@ def preamble(agent: str, room_name: str, memory_index: str, web: bool,
     others = "、".join(DISPLAY[a] for a in AGENTS if a != agent)
     web_txt = "、联网搜索" if web else ""
     perm_rule = {
-        "read-only": f"你当前处于只读模式：可以读取和搜索工作区文件{web_txt}，不能修改文件或运行会改动东西的命令。",
+        "read-only": f"你当前处于只读模式：可以读取和搜索工作区文件{web_txt}，优先使用读文件/搜索工具，不要调用终端命令或修改任何文件。",
         "edit": f"你当前处于修改模式：可以读取、搜索、编辑和创建工作区文件，并运行工作区内的构建或测试命令{web_txt}；改动文件时请说明改了什么。",
         "full": f"你当前处于完全权限模式：可以读写文件并自由执行命令{web_txt}；请对高风险操作保持审慎并汇报执行结果。",
-    }.get(permission, f"你只有只读权限：可以读取和搜索工作区文件{web_txt}，不能修改文件或运行会改动东西的命令。")
+    }.get(permission, f"你只有只读权限：可以读取和搜索工作区文件{web_txt}，优先使用读文件/搜索工具，不要调用终端命令或修改任何文件。")
     return f"""你是「AI 脑力工作室」讨论室「{room_name}」里的 {DISPLAY[agent]}。讨论室里有用户和另外两位 AI：{others}。
 
 规则：

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import os
 import re
 import sqlite3
 import time
 from pathlib import Path
 
-from . import context, prompts, records, trash
+from . import commands, context, prompts, records, trash, usage
 from .adapters import make_adapter
 from .adapters.codex import CodexAdapter
 from .adapters.base import AgentAdapter
@@ -31,6 +33,63 @@ class RoomMismatch(Exception):
     """要删除的讨论室与调用方以为的不是同一个（名字或创建时间对不上）。"""
 
 
+class WorkspaceLocked(Exception):
+    """同一工作区已被另一个工作室实例占用。"""
+
+    def __init__(self, workspace: Path, holder_pid: int | None = None):
+        self.workspace = workspace
+        self.holder_pid = holder_pid
+        who = f"（PID {holder_pid}）" if holder_pid else ""
+        super().__init__(f"工作区正被另一个工作室实例占用{who}，请先关闭它再打开本工作区")
+
+
+class WorkspaceLock:
+    """基于 flock 的跨进程 / 跨实例工作区独占锁（.studio/.instance.lock）。"""
+
+    def __init__(self, lock_path: Path, workspace: Path):
+        self.lock_path = lock_path
+        self.workspace = workspace
+        self._fp = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fp = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder_pid = None
+            try:
+                fp.seek(0)
+                meta = json.loads(fp.read() or "{}")
+                if isinstance(meta, dict) and isinstance(meta.get("pid"), int):
+                    holder_pid = meta["pid"]
+            except Exception:
+                pass
+            fp.close()
+            raise WorkspaceLocked(self.workspace, holder_pid) from None
+        try:
+            fp.seek(0)
+            fp.truncate()
+            fp.write(json.dumps({"pid": os.getpid(), "started": time.time()}))
+            fp.flush()
+        except OSError:
+            pass
+        self._fp = fp
+
+    def release(self) -> None:
+        fp, self._fp = self._fp, None
+        if fp is None:
+            return
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fp.close()
+        except OSError:
+            pass
+
+
 FENCE_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.S | re.M)
 
 
@@ -44,17 +103,28 @@ class Studio:
     """应用级服务：一个工作区一个实例。"""
 
     def __init__(self, workspace: Path, adapter_factory=make_adapter,
-                 trash_root: Path | None = None, codex_thread_op=None):
+                 trash_root: Path | None = None, codex_thread_op=None, *, lock: bool = True):
         """trash_root：删除讨论室时各家聊天记录的回收站（默认 ~/.ai-studio/trash）。
-        codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / unarchive / delete（测试里替换成假的）。"""
+        codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / unarchive / delete（测试里替换成假的）。
+        lock：默认 True，先拿到工作区独占锁再清理残留进程与数据库，防止多开互相破坏。"""
         self.paths = Paths(Path(workspace))
         self.trash_root = trash_root
         self.codex_thread_op = codex_thread_op or self._codex_thread_op
         self.paths.ensure()
-        self.store = Store(self.paths.db)
-        self.store.finish_stale_streaming()  # 上次退出时还在回复的行（崩溃、被强杀）
-        self.memory = MemoryStore(self.paths.memory)
-        self.procman = ProcessManager(self.paths.pids, self.paths.logs)
+        self._lock: WorkspaceLock | None = None
+        if lock:
+            self._lock = WorkspaceLock(self.paths.instance_lock, self.paths.workspace)
+            self._lock.acquire()
+        try:
+            self.procman = ProcessManager(self.paths.pids, self.paths.logs)
+            if lock:
+                self.procman.cleanup_stale()  # 先清上次崩溃残留的进程，再动数据库
+            self.store = Store(self.paths.db)
+            self.store.finish_stale_streaming()  # 上次退出时还在回复的行（崩溃、被强杀）
+            self.memory = MemoryStore(self.paths.memory)
+        except Exception:
+            self.release_lock()
+            raise
         self.factory = adapter_factory
         self.hub = Hub()
         self.rooms: dict[int, RoomRuntime] = {}
@@ -62,7 +132,15 @@ class Studio:
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
         self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
-        self.coding_lock = asyncio.Lock()  # 串行化并行 worktree 的合并与清理
+        self.coding_lock = asyncio.Lock()  # 串行化 worktree 的合并与清理
+
+    def release_lock(self) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.release()
+
+    def __del__(self) -> None:
+        self.release_lock()
 
     def room(self, room_id: int) -> RoomRuntime:
         if self.closed or room_id in self.deleting:
@@ -432,7 +510,10 @@ class Studio:
             for r in list(self.rooms.values()):  # 期间可能有讨论室被删除：遍历快照
                 await r.close()
         finally:
-            await self.procman.shutdown_all()
+            try:
+                await self.procman.shutdown_all()
+            finally:
+                self.release_lock()
 
     async def reap_idle(self) -> None:
         minutes = self.store.get_settings()["idle_close_min"]
@@ -585,14 +666,40 @@ class RoomRuntime:
         if agent in self.adapters:
             self.adapters[agent].set_model(*self.desired(agent)[:2])  # 清空时退回默认
 
+    def agent_usage(self, agent: str) -> dict:
+        st = self.s.store.agent_state(self.id, agent)
+        model, _, _, _ = self.desired(agent)
+        try:
+            raw = json.loads(st.get("usage_json") or "{}")
+        except (TypeError, ValueError):
+            raw = {}
+        return usage.normalize_usage(agent, model, raw)
+
     def agent_info(self) -> list[dict]:
         out = []
         for a in AGENTS:
             model, effort, _, _ = self.desired(a)
             out.append({"id": a, "name": DISPLAY[a], "model": model, "effort": effort,
                         "running": a in self.adapters and self.adapters[a].running,
-                        "busy": a in self.active})
+                        "busy": a in self.active,
+                        "usage": self.agent_usage(a)})
         return out
+
+    async def reset_sessions(self, targets: list[str] | None = None) -> None:
+        """重置指定 AI（默认全部）在本讨论室的会话 ID、进程与上下文窗口计量，保留聊天历史。"""
+        picked = [a for a in (targets or list(AGENTS)) if a in AGENTS]
+        latest_id = self.s.store.last_message_id(self.id)
+        for a in picked:
+            ad = self.adapters.pop(a, None)
+            if ad is not None:
+                try:
+                    await ad.close()
+                except Exception:
+                    pass
+            self.s.store.update_agent_state(
+                self.id, a, session_id=None, last_seen=latest_id, mem_seen=0.0, usage_json="{}",
+            )
+            self.publish(type="usage", agent=a, usage=self.agent_usage(a))
 
     def status(self) -> dict:
         return {"discussion": self.discussion is not None,
@@ -689,6 +796,9 @@ class RoomRuntime:
         gen = None
         adapter = None
         started_at = time.time()
+        prompt_sent = ""
+        exact_usage: dict | None = None
+        was_reset = False
         try:
             adapter = self.adapter(agent)
             self._sync_settings(agent, adapter)
@@ -699,6 +809,7 @@ class RoomRuntime:
             except asyncio.TimeoutError:
                 raise RuntimeError(f"启动超过 {timeout} 秒没有完成") from None
             first = self._take_context_reset(agent, adapter)
+            was_reset = first
             snap = upto if upto is not None else self.s.store.last_message_id(self.id)
             # 别的 AI 还在回复的行不能被跳过：只看到它之前，等它完成后下一轮再送达
             fs = self.s.store.first_streaming_id(self.id, exclude=slot)
@@ -708,6 +819,7 @@ class RoomRuntime:
             if self.cancelled:  # 启动期间被停止：不发送，也不推进 last_seen
                 raise _Stopped
             sent_upto = snap
+            prompt_sent = text
             gen = adapter.send(text).__aiter__()
             self._record_activity(slot, agent, activity, "phase", "等待模型响应")
             while True:
@@ -726,6 +838,8 @@ class RoomRuntime:
                         self._record_activity(slot, agent, activity, "phase", "开始输出回复")
                     chunks.append(ev.text)
                     self.publish(type="delta", agent=agent, text=ev.text, message_id=slot)
+                elif ev.kind == "usage" and isinstance(ev.usage, dict):
+                    exact_usage = ev.usage
                 elif ev.kind == "tool":
                     if ev.text:
                         self.publish(type="tool", agent=agent, text=ev.text, message_id=slot)
@@ -772,8 +886,24 @@ class RoomRuntime:
                 # 回合中途换了新会话：新会话没见过开场说明，存 None 让下一轮重新带上
                 reset_mid = self._take_context_reset(agent, adapter)
                 seen = {"last_seen": sent_upto, "mem_seen": started_at} if finished or chunks else {}
+                extra_usage: dict = {}
+                if finished or chunks or exact_usage:
+                    model_cur = self.desired(agent)[0]
+                    st_cur = self.s.store.agent_state(self.id, agent)
+                    try:
+                        prev_u = json.loads(st_cur.get("usage_json") or "{}")
+                    except (TypeError, ValueError):
+                        prev_u = {}
+                    new_u = usage.merge_turn_usage(
+                        agent, model_cur, prev_u, exact_usage,
+                        prompt_text=prompt_sent, reply_text=clean,
+                        reset=(was_reset or reset_mid or not st_cur.get("session_id")),
+                    )
+                    extra_usage["usage_json"] = json.dumps(new_u, ensure_ascii=False)
+                    self.publish(type="usage", agent=agent, usage=new_u)
                 self.s.store.update_agent_state(
-                    self.id, agent, session_id=None if reset_mid else adapter.session_id, **seen)
+                    self.id, agent, session_id=None if reset_mid else adapter.session_id,
+                    **seen, **extra_usage)
             memory = self.s.memory.apply(agent, ops, self.name, self.id)
         except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
             error = error or f"保存失败：{str(e) or type(e).__name__}"
@@ -944,6 +1074,8 @@ class RoomRuntime:
                 await coding.start_coding_task(self, mode, body, agents, rounds)
             except (ValueError, worktree.GitError) as e:
                 self.post("system", "system", f"无法启动协作写代码：{e}")
+            return
+        if await commands.try_handle_command(self, text, gen):
             return
         self.post("user", "chat", text)
         async with self.lock:

@@ -11,10 +11,10 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, Web
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coding, trash, workspaces, worktree
+from . import coding, commands, extensions, trash, workspaces, worktree
 from .config import AGENTS, DISPLAY, PERMISSION_MODES, default_settings
 from .discussion import conclusion_info, read_conclusion
-from .room import RoomMismatch, Studio
+from .room import RoomMismatch, Studio, WorkspaceLocked
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 MODELS_TIMEOUT = 120
@@ -81,10 +81,11 @@ async def _reaper(cur) -> None:
             await cur().reap_idle()  # 每次取当前工作区，切换后自动跟上
 
 
-def _prepare(studio: Studio) -> None:
-    """打开一个工作区时做的清理：上次崩溃残留的进程、过期的回收区记忆。"""
+async def _prepare(studio: Studio) -> None:
+    """打开一个工作区时做的清理：上次崩溃残留的进程、过期的回收区记忆、worktree/分支核对恢复。"""
     studio.procman.cleanup_stale()
     studio.memory.purge_trash(30)
+    await coding.reconcile_startup(studio)
 
 
 def _remember(ws: Path, recent_file: Path | None) -> list[str]:
@@ -145,7 +146,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        _prepare(cur())
+        await _prepare(cur())
         _remember(cur().paths.workspace, recent_file)
         reaper = asyncio.create_task(_reaper(cur))
         try:
@@ -425,16 +426,88 @@ def create_app(workspace: Path, studio: Studio | None = None,
     async def coding_git():
         return await worktree.git_info(cur().paths.workspace)
 
+    @app.get("/api/workspace/diff")
+    async def workspace_diff():
+        """返回当前工作区的实时未提交代码改动（按文件列表与 Unified Diff 原文，供终端风格折叠查看）。"""
+        ws = cur().paths.workspace
+        git = await worktree.git_info(ws)
+        if not git.get("is_git") or git.get("error"):
+            return {
+                "is_git": bool(git.get("is_git")),
+                "branch": git.get("branch") or "",
+                "head": git.get("head") or "",
+                "error": git.get("error") or "当前目录不是 Git 仓库",
+                "has_changes": False,
+                "files": [],
+                "diff_stat": "",
+                "diff_text": "",
+            }
+        diff = await worktree.collect_diff(ws)
+        return {
+            "is_git": True,
+            "branch": git.get("branch") or "",
+            "head": git.get("head") or "",
+            "error": None,
+            "has_changes": bool(diff.get("has_changes")),
+            "files": diff.get("files") or [],
+            "diff_stat": diff.get("stat") or "",
+            "diff_text": diff.get("diff") or "",
+        }
+
+    @app.get("/api/workspace/summary")
+    async def workspace_summary():
+        """右侧工作区 Inspector 面板的一次性轻量汇总（Git 分支/改动统计、近期结论、扩展计数）。"""
+        s = cur()
+        ws = s.paths.workspace
+        git = await worktree.git_info(ws)
+        changes = {"files": 0, "added": 0, "deleted": 0, "top_files": []}
+        if git.get("is_git") and not git.get("error") and git.get("dirty"):
+            try:
+                diff = await worktree.collect_diff(ws)
+                files = diff.get("files") or []
+                changes = {
+                    "files": len(files),
+                    "added": sum(int(f.get("added") or 0) for f in files),
+                    "deleted": sum(int(f.get("deleted") or 0) for f in files),
+                    "top_files": [
+                        {"path": f.get("path", ""), "status": f.get("status", "M"),
+                         "added": int(f.get("added") or 0), "deleted": int(f.get("deleted") or 0)}
+                        for f in files[:6]
+                    ],
+                }
+            except Exception:
+                pass
+        concl_items = (conclusion_info(p) for p in s.paths.conclusions.glob("*.md"))
+        recent_conclusions = sorted((c for c in concl_items if c), key=lambda c: c["mtime"], reverse=True)[:5]
+        ext_counts = extensions.list_extensions(ws)["counts"]
+        home = Path.home()
+        try:
+            parent_disp = "~/" + ws.parent.resolve().relative_to(home.resolve()).as_posix()
+            if parent_disp == "~/":
+                parent_disp = "~"
+        except ValueError:
+            parent_disp = str(ws.parent)
+        return {
+            "workspace": str(ws),
+            "name": ws.name or str(ws),
+            "parent": parent_disp,
+            "git": git,
+            "changes": changes,
+            "conclusions": recent_conclusions,
+            "extensions": ext_counts,
+        }
+
     @app.get("/api/coding/tasks")
     def coding_tasks(room_id: int | None = None):
         return cur().store.list_coding_tasks(room_id=room_id)
 
     @app.get("/api/coding/tasks/{task_id}")
-    def coding_task_detail(task_id: str):
-        task = cur().store.get_coding_task(task_id, include_diff=True)
+    async def coding_task_detail(task_id: str):
+        s = cur()
+        task = s.store.get_coding_task(task_id, include_diff=True)
         if not task:
             raise HTTPException(404, "协作写代码任务不存在")
-        return task
+        return await coding.enrich_task_detail(s, task)
 
     @app.post("/api/coding/tasks", status_code=202)
     async def create_coding_task(payload: dict = Body(...)):
@@ -472,6 +545,9 @@ def create_app(workspace: Path, studio: Studio | None = None,
         leader = payload.get("leader")
         if leader is not None and not isinstance(leader, str):
             raise HTTPException(422, "leader 必须是 AI 名称字符串")
+        isolated = payload.get("isolated")
+        if isolated is not None and not isinstance(isolated, bool):
+            raise HTTPException(422, "isolated 必须是布尔值")
         rounds = payload.get("rounds", 3 if mode == "leader" else 2)
         if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1 or rounds > 5:
             raise HTTPException(422, "rounds 必须是 1 到 5 的整数")
@@ -479,7 +555,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
             return await coding.start_coding_task(
                 room, mode, prompt, agents, rounds,
                 roles=roles, agent_prompts=agent_prompts,
-                permissions=permissions, leader=leader, announce_user=True,
+                permissions=permissions, leader=leader,
+                isolated=isolated, announce_user=True,
             )
         except ValueError as e:
             raise HTTPException(422, str(e)) from None
@@ -487,12 +564,22 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(409, str(e)) from None
 
     @app.post("/api/coding/tasks/{task_id}/candidates/{agent}/merge")
-    async def coding_merge(task_id: str, agent: str, workspace: str | None = None):
+    async def coding_merge(task_id: str, agent: str, workspace: str | None = None,
+                           payload: dict | None = Body(default=None)):
         s = cur()
         check_workspace(s, workspace)
         agent_or_404(agent)
+        body = payload if isinstance(payload, dict) else {}
+        expected_branch = _opt_str(body, "expected_branch") if "expected_branch" in body else None
+        expected_base_head = _opt_str(body, "expected_base_head") if "expected_base_head" in body else None
+        expected_candidate_sha = _opt_str(body, "expected_candidate_sha") if "expected_candidate_sha" in body else None
         try:
-            return await coding.merge_candidate(s, task_id, agent)
+            return await coding.merge_candidate(
+                s, task_id, agent,
+                expected_branch=expected_branch,
+                expected_base_head=expected_base_head,
+                expected_candidate_sha=expected_candidate_sha,
+            )
         except KeyError:
             raise HTTPException(404, "任务或候选分支不存在") from None
         except ValueError as e:
@@ -519,6 +606,161 @@ def create_app(workspace: Path, studio: Studio | None = None,
         except KeyError:
             raise HTTPException(404, "任务不存在") from None
 
+    @app.get("/api/commands")
+    def list_commands():
+        s = cur()
+        ext = extensions.list_extensions(s.paths.workspace)
+        skill_cmds = [
+            {
+                "name": f"/技能 {sk['name']}",
+                "aliases": [f"/skill {sk['name']}"],
+                "category": "项目技能" if sk["scope"] == "project" else "全局技能",
+                "insert": f"/技能 {sk['name']} ",
+                "hint": "@ai 任务",
+                "desc": sk["description"][:64] or sk["title"],
+                "scope": sk["scope"],
+            }
+            for sk in ext["skills"][:40]
+        ]
+        return {"builtin": commands.BUILTIN_COMMANDS, "skills": skill_cmds}
+
+    @app.post("/api/rooms/{room_id}/reset")
+    async def reset_room_sessions(room_id: int, payload: dict | None = Body(default=None)):
+        room = room_or_404(room_id)
+        body = payload if isinstance(payload, dict) else {}
+        agents_list = body.get("agents")
+        if agents_list is not None and (not isinstance(agents_list, list) or not all(isinstance(a, str) for a in agents_list)):
+            raise HTTPException(422, "agents 必须是 AI 名称列表")
+        async with room.lock:
+            await room.reset_sessions(agents_list)
+        return {"ok": True, "agents": room.agent_info()}
+
+    # 扩展中心：Skill / Plugin / MCP 查看与严格项目级写入隔离
+    @app.get("/api/extensions")
+    def get_extensions():
+        return extensions.list_extensions(cur().paths.workspace)
+
+    @app.get("/api/extensions/detail")
+    def get_extension_detail(kind: str, scope: str, provider: str, name: str):
+        try:
+            return extensions.get_extension_detail(
+                cur().paths.workspace, kind=kind, scope=scope, provider=provider, name=name,
+            )
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except extensions.ExtensionNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.put("/api/extensions/skills/{name}")
+    def put_project_skill(name: str, payload: dict = Body(...)):
+        s = cur()
+        check_workspace(s, payload.get("workspace"))
+        try:
+            return extensions.save_project_skill(
+                s.paths.workspace,
+                name=name,
+                content=str(payload.get("content") or ""),
+                provider=str(payload.get("provider") or "shared"),
+                description=str(payload.get("description") or ""),
+                scope=str(payload.get("scope") or "project"),
+            )
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.delete("/api/extensions/skills/{name}")
+    def del_project_skill(name: str, scope: str = "project", provider: str = "shared",
+                          workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        try:
+            return extensions.delete_project_skill(
+                s.paths.workspace, name=name, provider=provider, scope=scope,
+            )
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except extensions.ExtensionNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.put("/api/extensions/plugins/{name}")
+    def put_project_plugin(name: str, payload: dict = Body(...)):
+        s = cur()
+        check_workspace(s, payload.get("workspace"))
+        try:
+            return extensions.save_project_plugin(
+                s.paths.workspace,
+                name=name,
+                provider=str(payload.get("provider") or "claude"),
+                display_name=str(payload.get("displayName") or payload.get("display_name") or name),
+                description=str(payload.get("description") or ""),
+                version=str(payload.get("version") or "0.1.0"),
+                enabled=bool(payload.get("enabled", True)),
+                scope=str(payload.get("scope") or "project"),
+            )
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.delete("/api/extensions/plugins/{name}")
+    def del_project_plugin(name: str, scope: str = "project", provider: str = "claude",
+                           workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        try:
+            return extensions.delete_project_plugin(
+                s.paths.workspace, name=name, provider=provider, scope=scope,
+            )
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except extensions.ExtensionNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.put("/api/extensions/mcps/{name}")
+    def put_project_mcp(name: str, payload: dict = Body(...)):
+        s = cur()
+        check_workspace(s, payload.get("workspace"))
+        raw_args = payload.get("args")
+        if raw_args is not None and not isinstance(raw_args, list):
+            raise HTTPException(422, "args 必须是字符串数组")
+        raw_env = payload.get("env")
+        if raw_env is not None and not isinstance(raw_env, dict):
+            raise HTTPException(422, "env 必须是键值对对象")
+        try:
+            return extensions.save_project_mcp(
+                s.paths.workspace,
+                name=name,
+                transport=str(payload.get("transport") or "stdio"),
+                command=str(payload.get("command") or ""),
+                args=raw_args,
+                url=str(payload.get("url") or ""),
+                env=raw_env,
+                enabled=bool(payload.get("enabled", True)),
+                scope=str(payload.get("scope") or "project"),
+            )
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.delete("/api/extensions/mcps/{name}")
+    def del_project_mcp(name: str, scope: str = "project", workspace: str | None = None):
+        s = cur()
+        check_workspace(s, workspace)
+        try:
+            return extensions.delete_project_mcp(s.paths.workspace, name=name, scope=scope)
+        except extensions.ExtensionPermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except extensions.ExtensionValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except extensions.ExtensionNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
     @app.get("/api/workspaces")
     def get_workspaces():
         return info()
@@ -540,10 +782,12 @@ def create_app(workspace: Path, studio: Studio | None = None,
             old = cur()
             if target == Path(old.paths.workspace).resolve():
                 return info()
-            # 先建好新的再关旧的：新工作区打不开时当前工作区原样保留
+            # 先建好新的再关旧的：新工作区打不开或被另一实例占用时当前工作区原样保留
             try:
                 new = studio_factory(target)
-                _prepare(new)
+                await _prepare(new)
+            except WorkspaceLocked as e:
+                raise HTTPException(409, str(e)) from None
             except Exception as e:
                 raise HTTPException(422, f"无法打开工作区：{e}") from None
             holder["studio"] = app.state.studio = new  # 从这一刻起新请求都走新工作区

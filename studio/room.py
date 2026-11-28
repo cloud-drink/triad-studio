@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -290,6 +291,23 @@ class Studio:
         from . import coding
         await coding.cleanup_room_worktrees(self, room_id)
         context.cleanup_dir(self.paths.context / f"room-{room_id}")
+
+        # 清理本讨论室写代码阶段产生的临时会话文件（仅处理未被其他讨论室或主会话引用的临时 ID）
+        main_sids = {self._session_id(room_id, a, live) for a in AGENTS}
+        for cs in self.store.list_coding_sessions(room_id):
+            ca, csid = cs["agent"], cs["session_id"]
+            if not csid or csid in main_sids or not records.valid_session_id(csid):
+                continue
+            if ca == "codex":
+                continue  # Codex 临时会话避免额外拉起 app-server 拖慢删房
+            for p in records.locate(ca, self.paths.workspace, csid):
+                try:
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         trash_dir = None if permanent else self._trash_dir(room_id)
         sessions = {a: sid for a in AGENTS
@@ -624,8 +642,8 @@ class RoomRuntime:
             activity[index] = item
         self.publish(type="activity", agent=agent, message_id=slot, index=index, **item)
 
-    def messages(self, after: int = 0) -> list[dict]:
-        messages = self.s.store.messages(self.id, after=after)
+    def messages(self, after: int = 0, before: int = 0, limit: int = 1000) -> list[dict]:
+        messages = self.s.store.messages(self.id, after=after, before=before, limit=limit)
         for message in messages:
             if message["status"] == "streaming" and (activity := self.live_activity.get(message["id"])):
                 message["meta"]["activity"] = [item.copy() for item in activity]
@@ -937,16 +955,36 @@ class RoomRuntime:
         streaming_answer = False
         gen = None
         adapter = None
+        pool_key = None
+        reused_proc = False
         try:
             model, effort, web, _ = self.desired(agent)
             timeout = self.settings()["turn_timeout_sec"]
-            adapter = self.s.factory(
-                agent, self.s.procman, cwd,
-                session_id=prev_sid, model=model, effort=effort, web=web,
-                writable=eff_perm != "read-only", permission=eff_perm,
-            )
+            pool_key = (agent, str(cwd.resolve()), model, effort, bool(web), eff_perm)
+            if state is not None and hasattr(state, "pool"):
+                pooled = state.pool.get(pool_key)
+                if pooled is not None and getattr(pooled, "running", False):
+                    adapter = pooled
+                    reused_proc = True
+                else:
+                    # 同一 AI 若配置变更（目录/权限不同），先关掉旧池中进程再新建
+                    for old_k in [k for k in list(state.pool) if k[0] == agent]:
+                        old_ad = state.pool.pop(old_k, None)
+                        if old_ad is not None:
+                            try:
+                                await old_ad.close()
+                            except Exception:
+                                pass
+            if adapter is None:
+                adapter = self.s.factory(
+                    agent, self.s.procman, cwd,
+                    session_id=prev_sid, model=model, effort=effort, web=web,
+                    writable=eff_perm != "read-only", permission=eff_perm,
+                )
             if state is not None:
                 state.adapters[agent] = adapter
+                if hasattr(state, "pool"):
+                    state.pool[pool_key] = adapter
             try:
                 await asyncio.wait_for(adapter.ensure_started(), timeout)
             except asyncio.TimeoutError:
@@ -956,6 +994,7 @@ class RoomRuntime:
             # 若期望续聊但 CLI 未能恢复原会话，自动回退到带完整上下文的 fallback_prompt
             active_prompt = prompt
             if prev_sid and getattr(adapter, "context_reset", False) and fallback_prompt:
+                adapter.context_reset = False
                 active_prompt = fallback_prompt
             gen = adapter.send(active_prompt).__aiter__()
             self._record_activity(
@@ -1001,6 +1040,17 @@ class RoomRuntime:
         except Exception as e:
             error = str(e) or type(e).__name__
         finally:
+            keep_pooled = (
+                state is not None and hasattr(state, "pool") and pool_key is not None
+                and adapter is not None and not stopped and not error
+                and not self.cancelled and not state.cancelled
+                and getattr(adapter, "running", False)
+            )
+            if adapter is not None and adapter.session_id and state is not None:
+                try:
+                    self.s.store.add_coding_session(self.id, state.task_id, agent, adapter.session_id)
+                except Exception:
+                    pass
             if (state is not None and hasattr(state, "sessions") and adapter is not None
                     and adapter.session_id and not stopped and not error
                     and not self.cancelled and not state.cancelled):
@@ -1012,7 +1062,10 @@ class RoomRuntime:
                     pass
             if state is not None:
                 state.adapters.pop(agent, None)
-            if adapter is not None:
+            if adapter is not None and not keep_pooled:
+                if state is not None and hasattr(state, "pool") and pool_key is not None:
+                    if state.pool.get(pool_key) is adapter:
+                        state.pool.pop(pool_key, None)
                 try:
                     await adapter.close()
                 except Exception:

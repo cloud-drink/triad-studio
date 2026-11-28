@@ -11,7 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, Web
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coding, commands, extensions, trash, workspaces, worktree
+from . import coding, commands, context, extensions, trash, workspaces, worktree
 from .config import AGENTS, DISPLAY, PERMISSION_MODES, default_settings
 from .discussion import conclusion_info, read_conclusion
 from .room import RoomMismatch, Studio, WorkspaceLocked
@@ -82,10 +82,16 @@ async def _reaper(cur) -> None:
 
 
 async def _prepare(studio: Studio) -> None:
-    """打开一个工作区时做的清理：上次崩溃残留的进程、过期的回收区记忆、worktree/分支核对恢复。"""
+    """打开一个工作区时做的清理：上次崩溃残留的进程、过期的回收区记忆、worktree/分支核对恢复与过期上下文归档回收。"""
     studio.procman.cleanup_stale()
     studio.memory.purge_trash(30)
     await coding.reconcile_startup(studio)
+    active_ids = {
+        t["id"]
+        for t in studio.store.list_coding_tasks()
+        if t.get("status") in ("running", "awaiting_review")
+    }
+    context.prune_expired(studio.paths.context, active_task_ids=active_ids)
 
 
 def _remember(ws: Path, recent_file: Path | None) -> list[str]:
@@ -232,8 +238,8 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(409, "讨论室已变化（名字或创建时间对不上），请刷新后再删除") from None
 
     @app.get("/api/rooms/{room_id}/messages")
-    async def messages(room_id: int, after: int = 0):
-        return room_or_404(room_id).messages(after=after)
+    async def messages(room_id: int, after: int = 0, before: int = 0, limit: int = 1000):
+        return room_or_404(room_id).messages(after=after, before=before, limit=limit)
 
     @app.post("/api/rooms/{room_id}/messages", status_code=202)
     async def send(room_id: int, payload: dict = Body(...)):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from pathlib import Path
 
 INLINE_TEXT_LIMIT = 1800
@@ -17,6 +18,8 @@ INLINE_DIFF_LIMIT = 1500
 CODE_BLOCK_MAX_LINES = 18
 CODE_BLOCK_MAX_CHARS = 700
 MAX_MANIFEST_FILES = 30
+DEFAULT_RETENTION_DAYS = 14
+DEFAULT_MAX_CACHE_BYTES = 50 * 1024 * 1024
 
 FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)\n([\s\S]*?)```")
 
@@ -130,3 +133,70 @@ def format_diff_context(diff_info: dict | None, *, archive_dir: Path, workspace:
 def cleanup_dir(path: Path) -> None:
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def prune_expired(context_root: Path, *, max_age_days: int = DEFAULT_RETENTION_DAYS,
+                  max_total_bytes: int = DEFAULT_MAX_CACHE_BYTES,
+                  active_task_ids: set[str] | None = None,
+                  now: float | None = None) -> dict:
+    """清理 .studio/context/ 下过期的临时归档（超过 max_age_days 或总体积超出上限时按最旧淘汰）。
+    保护正在进行/待审阅的写代码任务目录（coding/<task_id>），并自动裁剪空子目录。"""
+    if not context_root.is_dir():
+        return {"deleted_files": 0, "freed_bytes": 0}
+    protected = active_task_ids or set()
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - max(1, int(max_age_days)) * 86400
+    root_res = context_root.resolve()
+    coding_root = root_res / "coding"
+
+    deleted = 0
+    freed = 0
+    survivors: list[tuple[float, int, Path]] = []
+
+    for f in context_root.rglob("*"):
+        if not f.is_file() or f.is_symlink():
+            continue
+        f_res = f.resolve()
+        if not f_res.is_relative_to(root_res):
+            continue
+        if protected and f_res.is_relative_to(coding_root):
+            rel = f_res.relative_to(coding_root).parts
+            if rel and rel[0] in protected:
+                continue
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if st.st_mtime < cutoff:
+            try:
+                f.unlink()
+                deleted += 1
+                freed += st.st_size
+            except OSError:
+                pass
+        else:
+            survivors.append((st.st_mtime, st.st_size, f))
+
+    total = sum(sz for _, sz, _ in survivors)
+    if max_total_bytes > 0 and total > max_total_bytes:
+        survivors.sort(key=lambda item: item[0])
+        for _mtime, sz, f in survivors:
+            if total <= max_total_bytes:
+                break
+            try:
+                f.unlink()
+                deleted += 1
+                freed += sz
+                total -= sz
+            except OSError:
+                pass
+
+    # 自底向上移除空子目录（不删 context_root 本身）
+    dirs = sorted((d for d in context_root.rglob("*") if d.is_dir()), key=lambda p: len(p.parts), reverse=True)
+    for d in dirs:
+        try:
+            if not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
+            pass
+    return {"deleted_files": deleted, "freed_bytes": freed}

@@ -57,11 +57,27 @@ class CodingRunState:
     mode: str
     cancelled: bool = False
     adapters: dict[str, object] = field(default_factory=dict)
+    pool: dict[tuple[str, str, str | None, str | None, bool, str], object] = field(default_factory=dict)
     sessions: dict[str, tuple[str, Path, str]] = field(default_factory=dict)
 
     def can_resume(self, agent: str, cwd: Path, permission: str) -> bool:
         saved = self.sessions.get(agent)
         return bool(saved and saved[0] and saved[1] == cwd and saved[2] == permission)
+
+    async def close_pool(self) -> None:
+        """关闭本次写代码任务内复用的全部 AI 适配器进程，确保退出/取消/出错零残留。"""
+        seen: set[int] = set()
+        items = [*self.pool.values(), *self.adapters.values()]
+        self.pool.clear()
+        self.adapters.clear()
+        for ad in items:
+            if ad is None or id(ad) in seen:
+                continue
+            seen.add(id(ad))
+            try:
+                await ad.close()
+            except Exception:
+                pass
 
 
 def _clean_agent_prompts(raw: dict[str, str] | None) -> dict[str, str]:
@@ -387,6 +403,7 @@ async def _execute_coding_task(room, task_id: str) -> None:
             room.post("system", "system", f"协作写代码失败：{err}")
             _publish_task(room.s, room.id, task_id)
         finally:
+            await state.close_pool()
             if room.coding is state:
                 room.coding = None
 

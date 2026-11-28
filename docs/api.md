@@ -19,7 +19,7 @@
 | GET / POST | `/api/rooms` | 列出 / 新建（body `{name}`，空名为「新讨论室」）讨论室；讨论室对象 `{id,name,created}`。讨论室与消息的 id 永不复用（删掉的 id 不会再分配） |
 | GET | `/api/rooms/{id}/delete-preview?name=&created=&workspace=&permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为回收站的大致路径，实际文件夹名按删除时的时间生成） |
 | DELETE | `/api/rooms/{id}?name=&created=&workspace=&permanent=false` | 删除讨论室，见下方「删除讨论室」 |
-| GET | `/api/rooms/{id}/messages?after=0` | 消息列表（`after` 为消息 id，只返回其后的），含进行中回复的执行活动快照 |
+| GET | `/api/rooms/{id}/messages?after=0&before=0&limit=1000` | 消息列表；支持 `after` 增量补拉、`before`+`limit` 向上分页、`limit<1000` 首屏拉最新 N 条（按 id 升序返回），含进行中回复的执行活动快照 |
 | GET | `/api/workspace/image?workspace=…&path=…` | 同源页面内预览当前工作区的图片，支持相对路径及工作区内绝对路径 |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |

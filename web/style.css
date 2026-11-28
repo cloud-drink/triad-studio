@@ -1880,6 +1880,19 @@ main:not([data-view="chat"]) #room-details { display: none; }
 .sys-body { font-size: 13.5px; line-height: 1.65; }
 .sys-body table { font-size: 12.5px; }
 
+.load-older-btn {
+  align-self: center;
+  min-height: 28px;
+  padding: 3px 14px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+.load-older-btn:hover:not(:disabled) { color: var(--text); border-color: var(--edge); }
+
 .round {
   display: flex;
   align-items: center;

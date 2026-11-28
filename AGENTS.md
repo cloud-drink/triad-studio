@@ -52,15 +52,14 @@
   - `records.py`：按会话 ID 定位三家 AI 自己的聊天记录（删除讨论室时移入回收站或彻底删除）
   - `trash.py`：回收站（讨论室与结论的恢复、彻底删除）
   - `server.py`：FastAPI 接口与 WebSocket；`workspaces.py`：最近工作区列表与系统选文件夹
-- `web/`：工作室前端（接口见 `docs/api.md`）；`coding.js` 提供第二期协作写代码面板与 Diff 审阅合并，`extensions.js` 提供项目/全局权限隔离的扩展中心，`model-menu.js` 提供模型与推理档位菜单，`assets/` 存放本地图标，`markdown.js` 和 `vendor/` 提供离线 Markdown 渲染（markdown-it 15.0.3）
+- `web/`：工作室前端（接口见 `docs/api.md`）；`coding.js` 提供第二期协作写代码面板与终端风格按文件可折叠 Diff 审阅合并，`extensions.js` 提供项目/全局权限隔离的通栏目录扩展中心与玻璃详情抽屉，`model-menu.js` 提供模型与推理档位菜单，`assets/` 存放本地图标，`markdown.js` 和 `vendor/` 提供离线 Markdown 渲染（markdown-it 15.0.3）
+- `desktop/`：macOS 原生桌面壳（`StudioApp.swift`，AppKit + WKWebView，无第三方 GUI 依赖，关窗即清光全部 AI 子进程）；构建脚本见 `scripts/build_mac_app.py`（产物 `dist/AI 脑力工作室.app` / `/Applications/AI 脑力工作室.app`）
 - `tests/`：pytest（不调用真实 AI）；`scripts/smoke.py`：真实连通测试（耗少量额度）
 - `docs/`：调研、设计、计划、协议笔记、接口文档
 
 ## 待办
 
-- [ ] 阶段 2（P1）：写代码任务内复用进程（先实测冷启动耗时）、`coding.py`/`worktree.py` 去重重构、写代码临时会话 ID 清理与日志/上下文归档轮转回收、只读提示词补强
-- [ ] 阶段 3（P2）：长会话分页与重连握手补拉、大 Diff 按文件折叠、结论页转写代码入口与前端错误日志查看
-- [ ] 阶段 4（P3）：三家真实 CLI 端到端验收 → 第三期轻量桌面打包（关窗即清全部进程、不常驻后台）
+- [ ] 后续可选增强：`coding.py`/`worktree.py` 进一步去重重构、结论页一键转写代码入口、前端错误日志查看器
 
 ## 进度记录
 
@@ -88,3 +87,4 @@
 | 2026-11-27 | 上下文瘦身与任务内续聊 | 新增 `studio/context.py` 与工作区无提交树快照增量 Diff（`worktree.snapshot_tree`）；实现大 Diff 转文件清单+`.patch` 归档指针、超长回复折叠代码块保留头尾结论、同任务内复用 AI `session_id` 续聊（含 `context_reset` 自动回退完整上下文）及群聊超长消息归档清理；通过超长上下文压力测试与全量 pytest（315 项） | Gemini |
 | 2026-11-27 | 阶段 1（P0）可靠性加固 | 完成阶段 0 分模块提交；实现工作区 `flock` 实例锁（`.studio/.instance.lock`，拒双开与切工作区 409）、启动核对清理（清无改动残留与未入库孤儿 worktree/分支，保留含改动崩溃 worktree）、串行/领导模式默认单任务 Worktree 隔离与可选直写、合并版本强校验 + `git merge-tree` 只读冲突预检 + `merging` 崩溃恢复状态机、看门脚本启动前 3 秒 `0.15s` 高频扫描与快速 `setsid` 脱离进程组三场景故障回归；全量 pytest 320 项通过 | Gemini |
 | 2026-11-27 | 多 CLI 命令、扩展隔离与 Obsidian Prism 界面 | 融合三家 CLI 新增 16 条中英文 `/` 命令（`/compact` `/clear` `/context` `/status` `/perm` `/diff` `/review` `/plan` `/memory` `/skills` `/skill` `/help` 等）与动态项目 Skill 补全；新增扩展中心统一查看三家项目/全局 Skill、Plugin、MCP（全局严格只读 403 + 防路径穿越/符号链接越界 + 敏感凭据脱敏，仅允许修改本项目扩展）；实现三家真实上下文窗口限额与 Token 用量采集/估算与 SQLite 持久化；参考 Obsidian Prism 升级 4 主题（暖白画册/白昼冷晶/哑光石墨/深空黑曜）、输入栏上下文液位瓶与遥测浮层及右侧卡片光学计量条；通过 325 项 pytest 与桌面/移动端浏览器端到端验收 | Gemini |
+| 2026-11-27 | 三项收尾优化、三家真实 CLI 验收与 macOS 原生桌面打包 | 完成 `.studio/logs/` 5MB 日志轮转与 `.studio/context/` 14 天/50MB 过期自动回收（保护活跃任务）、写代码任务内同配置 AI 进程复用与临时会话 ID 落库及删房清理、长会话 `before/limit` 向上分页与 WebSocket `onopen` 握手后补拉；新增原生 Swift + AppKit + WKWebView 桌面壳（`desktop/StudioApp.swift` 与 `scripts/build_mac_app.py`），编译安装 1.1MB 原生 arm64 `/Applications/AI 脑力工作室.app`（自带 `.icns` 图标、Finder PATH 注入、关窗优雅清理全部 AI 进程无常驻）；通过 329 项全量 pytest、三家真实 CLI 连通与精确 usage 验收及 `.app` 启动/退出零残留实测 | Gemini |

@@ -13,6 +13,26 @@ from .config import STRIP_ENV
 
 WATCHDOG = Path(__file__).with_name("watchdog.py")
 WATCHDOG_GRACE = 3.0  # 与 watchdog.GRACE 一致
+LOG_MAX_BYTES = 5 * 1024 * 1024  # 单个日志超过 5MB 时自动轮转
+LOG_MAX_BACKUPS = 3
+
+
+def rotate_log_file(path: Path, max_bytes: int = LOG_MAX_BYTES, backups: int = LOG_MAX_BACKUPS) -> bool:
+    """按大小轮转日志文件（agent.log → agent.log.1 → ... → agent.log.N），避免长期使用无限膨胀。"""
+    try:
+        if not path.is_file() or path.stat().st_size < max_bytes:
+            return False
+    except OSError:
+        return False
+    for idx in range(backups, 0, -1):
+        src = path if idx == 1 else path.with_name(f"{path.name}.{idx - 1}")
+        dst = path.with_name(f"{path.name}.{idx}")
+        try:
+            if src.exists():
+                os.replace(src, dst)
+        except OSError:
+            pass
+    return True
 
 
 class ProcessManager:
@@ -37,7 +57,9 @@ class ProcessManager:
                     label: str = "agent") -> asyncio.subprocess.Process:
         if self.closed:
             raise RuntimeError("工作室已关闭，不再启动 AI 进程")
-        log = open(self.logs_dir / f"{label}.log", "ab")
+        log_path = self.logs_dir / f"{label}.log"
+        rotate_log_file(log_path)
+        log = open(log_path, "ab")
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-I", str(WATCHDOG), str(os.getpid()), *cmd,

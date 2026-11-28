@@ -7,7 +7,9 @@ const $ = (s) => document.querySelector(s);
 // viewTok：每次切换 / 重画页面 +1，作用相同
 let currentRoom = null, roomTok = 0, viewTok = 0, ws = null;
 // msgEls：消息 id → 页面元素（含正在输出的预留行），按 id 原位更新
-let msgEls = new Map(), lastId = 0, discussing = false, settings = {}, roomList = [], workspace = null, resetFor = null;
+const PAGE_SIZE = 120;
+let msgEls = new Map(), lastId = 0, oldestId = 0, hasMoreHistory = false, loadingOlder = false;
+let discussing = false, settings = {}, roomList = [], workspace = null, resetFor = null;
 let workspaceVersion = 0;
 let discussionStart = null, discussionRound = null, discussionEnd = 0, summaryId = 0;
 let displayedRound = "", agentRequest = 0, roomsRequest = 0;
@@ -773,7 +775,7 @@ function resetWorkspace(newWs) {
 }
 
 function clearChat() {
-  msgEls = new Map(); lastId = 0; discussing = false;
+  msgEls = new Map(); lastId = 0; oldestId = 0; hasMoreHistory = false; loadingOlder = false; discussing = false;
   roomAgents.clear();
   modelWrites.clear();
   composerAgent = "antigravity";
@@ -917,9 +919,12 @@ async function deleteRoom(r) {
     : `讨论室「${r.name}」已移入回收站，可在左侧「回收站」恢复。`, "success");
 }
 
-function connectWs(id, tok) {
+function connectWs(id, tok, { onOpen } = {}) {
   const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/rooms/${id}`);
   ws = sock;
+  if (onOpen) {
+    sock.onopen = () => { if (tok === roomTok && ws === sock) onOpen(); };
+  }
   sock.onmessage = (e) => { if (tok === roomTok) onEvent(JSON.parse(e.data)); };
   sock.onclose = (e) => {
     if (tok !== roomTok || ws !== sock) return;  // 已切换讨论室：不重连
@@ -928,15 +933,72 @@ function connectWs(id, tok) {
     $("#procs").dataset.state = "offline";
     setTimeout(() => {
       if (tok !== roomTok || ws !== sock) return;
-      connectWs(id, tok);  // 先连上再补消息，两者之间的消息按 id 去重
-      catchUp(tok).then(refreshState, () => {});
+      // 等 WebSocket 握手成功后，再从断线前的位置补拉，避免握手前的空窗漏消息
+      connectWs(id, tok, {
+        onOpen: () => { catchUp(tok).then(refreshState, () => {}); },
+      });
     }, 1000);
   };
 }
 
-// 补消息（首次打开、重新同步、断线重连都走这里）：
+function syncHistoryBanner() {
+  const box = $("#messages");
+  if (!box) return;
+  let btn = $("#load-older-btn");
+  if (!hasMoreHistory) {
+    btn?.remove();
+    return;
+  }
+  if (!btn) {
+    btn = el("button", "load-older-btn", "加载更早消息");
+    btn.id = "load-older-btn";
+    btn.type = "button";
+    btn.onclick = () => loadOlderMessages(roomTok).catch(() => {});
+    box.prepend(btn);
+  }
+  btn.disabled = loadingOlder;
+  btn.textContent = loadingOlder ? "正在加载更早消息…" : "加载更早消息";
+}
+
+async function loadOlderMessages(tok) {
+  if (!currentRoom || !hasMoreHistory || loadingOlder || !oldestId) return;
+  loadingOlder = true;
+  syncHistoryBanner();
+  const box = $("#messages");
+  const prevHeight = box.scrollHeight;
+  const prevTop = box.scrollTop;
+  try {
+    const batch = await api(`/api/rooms/${currentRoom}/messages?before=${oldestId}&limit=${PAGE_SIZE}`);
+    if (tok !== roomTok) return;
+    if (batch.length < PAGE_SIZE) hasMoreHistory = false;
+    if (batch.length) {
+      oldestId = Math.min(oldestId, batch[0].id);
+      batch.forEach((message) => renderMessage(message, false, { preserveScroll: true }));
+      box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+    }
+  } finally {
+    if (tok === roomTok) {
+      loadingOlder = false;
+      syncHistoryBanner();
+    }
+  }
+}
+
+// 补消息（首次打开分页拉最近一屏；重新同步与断线重连从断线点增量补拉）：
 // 从「最早仍在输出的行」之前开始拉，这样断线期间完成的回复也能原位刷新
-async function catchUp(tok) {
+async function catchUp(tok, { initial = false } = {}) {
+  if (initial && lastId === 0) {
+    const batch = await api(`/api/rooms/${currentRoom}/messages?limit=${PAGE_SIZE}`);
+    if (tok !== roomTok) return;
+    if (batch.length) {
+      oldestId = batch[0].id;
+      hasMoreHistory = batch.length >= PAGE_SIZE;
+      batch.forEach((message) => renderMessage(message));
+      syncHistoryBanner();
+    }
+    await Promise.all([loadAgents(tok), loadStatus(tok)]);
+    return;
+  }
   let after = lastId;
   msgEls.forEach((d, id) => { if (d.classList.contains("streaming")) after = Math.min(after, id - 1); });
   for (;;) {
@@ -957,9 +1019,9 @@ async function openRoom(id) {
   clearChat();
   showView("chat");
   if (ws) { ws.onclose = null; ws.close(); }
-  connectWs(id, tok);  // 先连 WebSocket 再拉历史，按消息 id 去重
+  connectWs(id, tok);  // 先连 WebSocket 再拉最近一屏历史，按消息 id 去重
   CodingUI.refreshBadgeAndRoomCard();
-  try { await catchUp(tok); } catch (err) { if (tok === roomTok) $("#messages").appendChild(el("div", "sys", "加载失败：" + err.message)); }
+  try { await catchUp(tok, { initial: true }); } catch (err) { if (tok === roomTok) $("#messages").appendChild(el("div", "sys", "加载失败：" + err.message)); }
 }
 
 async function loadStatus(tok = roomTok) {
@@ -1308,8 +1370,8 @@ function buildMessage(m) {
 }
 
 // 新消息按 id 顺序插入；已有的预留行收到完成后的内容时原位替换
-function renderMessage(m, live = false) {
-  const box = $("#messages"), stick = nearBottom(box);
+function renderMessage(m, live = false, { preserveScroll = false } = {}) {
+  const box = $("#messages"), stick = !preserveScroll && nearBottom(box);
   const old = msgEls.get(m.id);
   if (old) {
     // 已完成的行不会再变；仍在输出的行只接受完成后的版本（避免补拉的空行盖掉已收到的增量）
@@ -1387,7 +1449,11 @@ function onEvent(ev) {
 }
 
 function syncScrollButton() {
-  $("#jump-latest").classList.toggle("hidden", !currentRoom || nearBottom($("#messages")));
+  const box = $("#messages");
+  $("#jump-latest").classList.toggle("hidden", !currentRoom || nearBottom(box));
+  if (currentRoom && hasMoreHistory && !loadingOlder && box.scrollTop < 100) {
+    loadOlderMessages(roomTok).catch(() => {});
+  }
 }
 $("#messages").addEventListener("scroll", syncScrollButton, { passive: true });
 new ResizeObserver(syncScrollButton).observe($("#messages"));

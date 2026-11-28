@@ -316,8 +316,13 @@ def test_coding_session_reset_falls_back_to_full_prompt(tmp_path):
         async def send(self, text: str):
             if self.name == "codex":
                 codex_prompts.append(text)
-            async for ev in super().send(text):
-                yield ev
+            try:
+                async for ev in super().send(text):
+                    yield ev
+            finally:
+                # 模拟第 1 轮后进程意外退出，第 2 轮需要用 session_id 重建进程并触发 context_reset
+                if self.name == "codex" and not self._requested_sid:
+                    self._up = False
 
     rev_calls = {"n": 0}
 

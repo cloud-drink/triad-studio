@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS coding_candidates(
   files_json TEXT NOT NULL DEFAULT '[]', diff_stat TEXT NOT NULL DEFAULT '',
   diff_text TEXT NOT NULL DEFAULT '', error TEXT, updated REAL NOT NULL,
   PRIMARY KEY(task_id, agent));
+CREATE TABLE IF NOT EXISTS coding_sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  created REAL NOT NULL,
+  UNIQUE(room_id, agent, session_id));
+CREATE INDEX IF NOT EXISTS idx_coding_sessions_room ON coding_sessions(room_id);
 """.replace("ROOMS_COLS", ROOMS_COLS).replace("MESSAGES_COLS", MESSAGES_COLS)
 
 STATE_FIELDS = ("session_id", "last_seen", "model", "effort", "mem_seen", "usage_json")
@@ -116,9 +125,10 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
 
     def delete_room(self, room_id: int) -> int:
-        """删掉讨论室及其消息、各 AI 会话状态，返回删掉的消息数。"""
+        """删掉讨论室及其消息、各 AI 会话状态与写代码临时会话记录，返回删掉的消息数。"""
         n = self.db.execute("DELETE FROM messages WHERE room_id=?", (room_id,)).rowcount
         self.db.execute("DELETE FROM agent_state WHERE room_id=?", (room_id,))
+        self.db.execute("DELETE FROM coding_sessions WHERE room_id=?", (room_id,))
         self.db.execute("DELETE FROM rooms WHERE id=?", (room_id,))
         self.db.commit()
         return n
@@ -167,9 +177,29 @@ class Store:
                      float(st.get("mem_seen") or 0), str(st.get("usage_json") or "{}")))
         return self.get_room(rid)
 
+    def add_coding_session(self, room_id: int, task_id: str, agent: str, session_id: str) -> None:
+        if not session_id:
+            return
+        self.db.execute(
+            "INSERT OR IGNORE INTO coding_sessions(room_id, task_id, agent, session_id, created)"
+            " VALUES(?,?,?,?,?)",
+            (room_id, task_id, agent, session_id, time.time()),
+        )
+        self.db.commit()
+
+    def list_coding_sessions(self, room_id: int) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT room_id, task_id, agent, session_id, created FROM coding_sessions WHERE room_id=? ORDER BY id",
+            (room_id,),
+        )
+        return [dict(r) for r in rows]
+
     def session_in_use(self, session_id: str) -> bool:
-        """有讨论室的某个 AI 正在用这个会话 ID。"""
-        return self.db.execute("SELECT 1 FROM agent_state WHERE session_id=? LIMIT 1",
+        """有讨论室的某个 AI（或写代码临时会话）正在用这个会话 ID。"""
+        if self.db.execute("SELECT 1 FROM agent_state WHERE session_id=? LIMIT 1",
+                           (session_id,)).fetchone() is not None:
+            return True
+        return self.db.execute("SELECT 1 FROM coding_sessions WHERE session_id=? LIMIT 1",
                                (session_id,)).fetchone() is not None
 
     def count_messages(self, room_id: int) -> int:
@@ -237,10 +267,23 @@ class Store:
         self.db.commit()
         return n
 
-    def messages(self, room_id: int, after: int = 0, limit: int = 1000) -> list[dict]:
+    def messages(self, room_id: int, after: int = 0, limit: int = 1000, before: int = 0) -> list[dict]:
+        lim = max(1, min(1000, int(limit or 1000)))
+        if before > 0:
+            rows = self.db.execute(
+                "SELECT * FROM messages WHERE room_id=? AND id<? ORDER BY id DESC LIMIT ?",
+                (room_id, before, lim),
+            ).fetchall()
+            return [_msg(r) for r in reversed(rows)]
+        if after == 0 and lim < 1000:
+            rows = self.db.execute(
+                "SELECT * FROM messages WHERE room_id=? ORDER BY id DESC LIMIT ?",
+                (room_id, lim),
+            ).fetchall()
+            return [_msg(r) for r in reversed(rows)]
         rows = self.db.execute(
             "SELECT * FROM messages WHERE room_id=? AND id>? ORDER BY id LIMIT ?",
-            (room_id, after, limit),
+            (room_id, after, lim),
         )
         return [_msg(r) for r in rows]
 

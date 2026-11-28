@@ -11,7 +11,7 @@
 **设计文档:** `docs/superpowers/specs/2026-11-26-discussion-room-design.md`
 
 **约定:**
-- 所有命令在项目根目录 `/Users/yehaowei/my-project/ai脑力工作室` 运行，`PY=/opt/homebrew/anaconda3/envs/ai-using/bin/python`。
+- 所有命令在项目根目录 `/path/to/your-workspace` 运行，`PY=/path/to/python`。
 - 依赖（fastapi、uvicorn、httpx、pytest、pytest-asyncio）环境里已装好，无需安装。
 - 内部统一用 agent key：`claude` / `codex` / `antigravity`；`@agy`、`@gemini` 是 `antigravity` 的别名。
 
@@ -3622,7 +3622,7 @@ refreshState(); loadRooms(); updateHint();
 
 - [ ] **Step 4: 手动验证（用假数据之外的真实启动）**
 
-Run: `$PY -m studio --workspace "/Users/yehaowei/my-project/ai脑力工作室" --no-browser`
+Run: `$PY -m studio --workspace "/path/to/your-workspace" --no-browser`
 然后用内置浏览器打开 `http://127.0.0.1:8765`：新建讨论室 → 页面正常渲染、三个模型标签显示、设置页可保存、记忆面板与结论页可打开（此步不发消息，不耗额度）。`Ctrl+C` 退出后运行 `pgrep -fl watchdog.py`，Expected: 无输出。
 
 - [ ] **Step 5: Commit**
@@ -3716,7 +3716,7 @@ git commit -m "docs: 接口文档与进度记录"
 
 ### Task 16: 端到端验收（真实 AI，征得同意后进行）
 
-- [ ] **Step 1:** 启动 `$PY -m studio --workspace "/Users/yehaowei/my-project/ai脑力工作室"`，在网页里依次验证（每项消息尽量短，节省额度）：
+- [ ] **Step 1:** 启动 `$PY -m studio --workspace "/path/to/your-workspace"`，在网页里依次验证（每项消息尽量短，节省额度）：
   1. `@codex 用一句话介绍你自己` → 只有 Codex 回复，流式显示
   2. `@claude 你觉得 Codex 说得对吗` → Claude 回复中引用 Codex 的话（验证增量上下文）
   3. 不带 @ 发一句 → 出现「随机选中：…」并按顺序接力

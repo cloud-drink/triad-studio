@@ -80,8 +80,8 @@ def setup_room(st, name="架构"):
 
 
 def test_encode_claude_project_matches_cli_naming():
-    assert records.encode_claude_project(Path("/Users/yehaowei/my-project/ai脑力工作室")) \
-        == "-Users-yehaowei-my-project-ai-----"
+    assert records.encode_claude_project(Path("/Users/alice/my-project/ai脑力工作室")) \
+        == "-Users-alice-my-project-ai-----"
 
 
 def test_claude_root_respects_config_dir(env, monkeypatch, tmp_path):

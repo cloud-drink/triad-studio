@@ -55,7 +55,7 @@ def test_adapter_writable_flags(tmp_path):
     pm = ProcessManager(tmp_path / "pids.json", tmp_path / "logs")
     c_ro = ClaudeAdapter(pm, tmp_path, writable=False)
     cmd_ro = c_ro.build_cmd()
-    assert "plan" in cmd_ro and "--disallowedTools" in cmd_ro
+    assert "dontAsk" in cmd_ro and "--disallowedTools" in cmd_ro
 
     c_rw = ClaudeAdapter(pm, tmp_path, writable=True)
     cmd_rw = c_rw.build_cmd()

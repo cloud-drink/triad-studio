@@ -124,9 +124,19 @@ async def try_handle_command(room, text: str, gen: tuple[int, int]) -> bool:
                 + (f"（{info['effort']}）" if info["effort"] else "")
                 + f" · 上下文 {usage.format_tokens(u['used'])}/{usage.format_tokens(u['limit'])} ({u['pct']}%)"
             )
+        rules_info = context.inspect_rule_files(room.s.paths.workspace, room.s.paths.backups)
+        if rules_info["over_limit"]:
+            rules_txt = "超限：" + "、".join(f"`{f['rel_path']}` ({f['kb']} KB)" for f in rules_info["over_limit"])
+        elif rules_info["warn_files"]:
+            rules_txt = "偏大：" + "、".join(f"`{f['rel_path']}` ({f['kb']} KB)" for f in rules_info["warn_files"])
+        elif rules_info["files"]:
+            rules_txt = "正常（" + "、".join(f"`{f['rel_path']}` {f['kb']} KB" for f in rules_info["files"]) + "）"
+        else:
+            rules_txt = "无规则文件"
         body = (
             f"**讨论室状态**：`{room.name}`\n"
             f"- 工作区：`{room.s.paths.workspace}`（{git_txt}）\n"
+            f"- 规则文件体检：{rules_txt}（自动拆分：{'开' if cfg.get('auto_split_rules', True) else '关'}）\n"
             f"- 对话权限：**{PERM_CN.get(cfg.get('permission_mode', 'read-only'), '只读')}** · 联网：{'开' if cfg.get('web_search') else '关'}\n"
             f"- 活跃 AI 进程：{len(room.s.procman.running())}\n"
             + "\n".join(agents_lines)

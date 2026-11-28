@@ -1172,6 +1172,32 @@ main:not([data-view="chat"]) #room-details { display: none; }
 }
 .insp-git-dot[data-state="clean"] { color: var(--ok); }
 .insp-git-dot[data-state="dirty"] { color: var(--warn); }
+.insp-rules-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 560;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.insp-rules-badge[data-state="over"] {
+  color: var(--danger);
+  border-color: var(--danger-edge);
+  background: var(--danger-hover);
+}
+.insp-rules-badge[data-state="warn"] {
+  color: var(--warn);
+  border-color: var(--warn-edge);
+  background: var(--warn-soft);
+}
+.insp-rules-badge[data-state="ok"] {
+  color: var(--ok);
+  border-color: var(--ok-edge, var(--line));
+  background: var(--ok-soft, var(--surface-subtle));
+}
 .insp-switch-row { cursor: pointer; }
 .insp-switch-row:hover { background: var(--hover); }
 .insp-switch-row #web-toggle { margin-left: auto; }

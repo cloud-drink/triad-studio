@@ -191,13 +191,13 @@ class AntigravityAdapter(AgentAdapter):
         if models:  # 加载结果里没带模型：保留之前拿到的
             self._models = models
         self.rpc.drain()  # 丢掉 session/load 回放的历史
-        if self.writable:
-            try:
-                await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "code"})
-            except JsonRpcError:
-                pass  # 部分 ACP 版本默认即开发模式，不认 code 时沿用默认模式
-        else:
-            await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": "plan"})
+        # 对应 agy acp 真实模式：只读用 default（写/命令一律询问并由 _on_request 拒绝，避免 plan 每轮重复注入 ~800 token）；
+        # 修改用 accept-edits，完全用 auto。兼容不认这些 modeId 的旧版 ACP。
+        target_mode = {"read-only": "default", "edit": "accept-edits", "full": "auto"}.get(self.permission, "default")
+        try:
+            await self.rpc.request("session/set_mode", {"sessionId": self.session_id, "modeId": target_mode})
+        except JsonRpcError:
+            pass
         if self.model:
             await self._apply_model()
 

@@ -34,7 +34,7 @@
 | 参数 | 目的 |
 |---|---|
 | `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` | 长连接流式；partial 才有 `text_delta` |
-| `--permission-mode plan` | 只读（计划模式） |
+| `--permission-mode dontAsk` | 只读（配合白/黑名单自动放行只读、硬拒写操作，且不注入 Plan Mode 提示） |
 | `--allowedTools Read,Glob,Grep[,WebSearch,WebFetch]` | 只读白名单；联网开关 `web` 决定后两项 |
 | `--disallowedTools Edit,Write,NotebookEdit,Bash` | 明确禁写与命令 |
 | `--setting-sources project,local` | 不加载用户级插件/钩子（省上下文）；项目规则 CLAUDE.md 照常 |
@@ -111,9 +111,9 @@
 
 **协议**：`agy acp`，ACP（Agent Client Protocol），JSON-RPC 2.0 over stdio。命令行无其他参数。
 
-**握手**：`initialize {protocolVersion:1, clientCapabilities:{fs:{readTextFile:false,writeTextFile:false}, terminal:false}}`；结果 `agentCapabilities.loadSession` 决定能否恢复会话。然后 `session/load`（有会话 ID 且支持，超时 180s）或 `session/new`（参数 `{cwd, mcpServers:[]}`），结果 `sessionId`；`session/load` 回放的历史通知用 `drain()` 丢掉；再 `session/set_mode {modeId:"plan"}`；若指定了模型再 `session/set_model {sessionId, modelId}`。
+**握手**：`initialize {protocolVersion:1, clientCapabilities:{fs:{readTextFile:false,writeTextFile:false}, terminal:false}}`；结果 `agentCapabilities.loadSession` 决定能否恢复会话。然后 `session/load`（有会话 ID 且支持，超时 180s）或 `session/new`（参数 `{cwd, mcpServers:[]}`），结果 `sessionId`；`session/load` 回放的历史通知用 `drain()` 丢掉；再按权限 `session/set_mode`（只读 `default` / 修改 `accept-edits` / 完全 `auto`）；若指定了模型再 `session/set_model {sessionId, modelId}`。
 
-**只读**：`plan` 模式 + `session/request_permission` 一律选 `kind` 以 `reject` 开头的选项（没有则 `cancelled`）+ 声明无 fs / terminal 客户端能力。
+**只读**：`default` 模式（写文件与执行命令前一律询问，避免 `plan` 每轮重复注入 ~800 token 计划指令）+ `session/request_permission` 一律选 `kind` 以 `reject` 开头的选项（没有则 `cancelled`）+ 声明无 fs / terminal 客户端能力。
 
 **发消息**：`session/prompt {sessionId, prompt:[{"type":"text","text":...}]}`（无独立超时，沿用工作室回合超时）；请求返回后先消费此前的通知，再处理结果。换模型：下一条消息前 `session/set_model`，失败则退回上一个生效的模型并在下一轮报一次“切换模型失败”。
 

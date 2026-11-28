@@ -92,6 +92,9 @@ async def _prepare(studio: Studio) -> None:
         if t.get("status") in ("running", "awaiting_review")
     }
     context.prune_expired(studio.paths.context, active_task_ids=active_ids)
+    if studio.store.get_settings().get("auto_split_rules", True):
+        with contextlib.suppress(Exception):
+            context.auto_split_oversized_rules(studio.paths.workspace, studio.paths.backups)
 
 
 def _remember(ws: Path, recent_file: Path | None) -> list[str]:
@@ -538,6 +541,51 @@ def create_app(workspace: Path, studio: Studio | None = None,
             "changes": changes,
             "conclusions": recent_conclusions,
             "extensions": ext_counts,
+            "rules": context.inspect_rule_files(ws, s.paths.backups),
+        }
+
+    @app.get("/api/workspace/rules")
+    def workspace_rules():
+        s = cur()
+        return {
+            **context.inspect_rule_files(s.paths.workspace, s.paths.backups),
+            "auto_split_rules": bool(s.store.get_settings().get("auto_split_rules", True)),
+        }
+
+    @app.post("/api/workspace/rules/split")
+    def workspace_rules_split(payload: dict = Body(default={})):
+        s = cur()
+        if "workspace" in payload and payload.get("workspace") is not None:
+            check_workspace(s, str(payload.get("workspace")))
+        rel = payload.get("rel_path")
+        force = bool(payload.get("force", False))
+        if isinstance(rel, str) and rel.strip():
+            res = context.split_rule_file(s.paths.workspace, s.paths.backups, rel.strip(), force=force)
+            splits = [res] if res else []
+        else:
+            splits = context.auto_split_oversized_rules(s.paths.workspace, s.paths.backups)
+        return {
+            "splits": splits,
+            "rules": context.inspect_rule_files(s.paths.workspace, s.paths.backups),
+        }
+
+    @app.post("/api/workspace/rules/restore")
+    def workspace_rules_restore(payload: dict = Body(...)):
+        s = cur()
+        if "workspace" in payload and payload.get("workspace") is not None:
+            check_workspace(s, str(payload.get("workspace")))
+        bid = str(payload.get("backup_id") or "").strip()
+        if not bid:
+            raise HTTPException(422, "缺少 backup_id")
+        try:
+            res = context.restore_rule_backup(s.paths.workspace, s.paths.backups, bid)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(403, str(e)) from None
+        return {
+            **res,
+            "rules": context.inspect_rule_files(s.paths.workspace, s.paths.backups),
         }
 
     @app.get("/api/coding/tasks")

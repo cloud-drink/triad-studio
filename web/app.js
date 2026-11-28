@@ -264,6 +264,31 @@ async function refreshInspectorSummary() {
     if ($("#insp-ext-meta") && s.extensions) {
       $("#insp-ext-meta").textContent = `项目 ${s.extensions.project || 0} · 全局 ${s.extensions.global || 0}`;
     }
+    const rulesRow = $("#insp-rules-row");
+    if (rulesRow && s.rules) {
+      const over = s.rules.over_limit || [];
+      const warn = s.rules.warn_files || [];
+      const baks = s.rules.backups || [];
+      const show = over.length > 0 || warn.length > 0 || baks.length > 0;
+      rulesRow.classList.toggle("hidden", !show);
+      if (show) {
+        const lbl = $("#insp-rules-label");
+        const badge = $("#insp-rules-badge");
+        if (over.length) {
+          lbl.textContent = `${over[0].rel_path} 超限`;
+          badge.textContent = `${over[0].kb} KB`;
+          badge.dataset.state = "over";
+        } else if (warn.length) {
+          lbl.textContent = `${warn[0].rel_path} 偏大`;
+          badge.textContent = `${warn[0].kb} KB`;
+          badge.dataset.state = "warn";
+        } else {
+          lbl.textContent = "规则已自动拆分";
+          badge.textContent = `${baks.length} 份备份`;
+          badge.dataset.state = "ok";
+        }
+      }
+    }
     const conclBox = $("#insp-conclusions");
     if (conclBox) {
       conclBox.replaceChildren();
@@ -326,6 +351,178 @@ function closeNativeMemoryDrawer() {
   activeNativeMemDrawer = null;
   document.removeEventListener("keydown", d.onKey);
   d.layer.remove();
+}
+
+let activeRulesDrawer = null;
+function closeRulesDrawer() {
+  if (!activeRulesDrawer) return;
+  const d = activeRulesDrawer;
+  activeRulesDrawer = null;
+  document.removeEventListener("keydown", d.onKey);
+  d.layer.remove();
+}
+
+async function openRulesDrawer() {
+  closeRulesDrawer();
+  closeNativeMemoryDrawer();
+  closeWorkspaceDiffDrawer();
+  if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
+
+  const layer = el("div", "ext-drawer-layer");
+  const backdrop = el("div", "ext-drawer-backdrop");
+  const drawer = el("aside", "ext-drawer nm-drawer");
+  drawer.setAttribute("role", "dialog");
+  drawer.setAttribute("aria-modal", "true");
+  drawer.setAttribute("aria-label", "规则文件体积体检与自动拆分备份");
+
+  const head = el("div", "ext-drawer-head");
+  const ident = el("div", "ext-drawer-ident");
+  const titleCol = el("div", "ext-drawer-title-col");
+  const badges = el("div", "ext-drawer-badges");
+  badges.append(el("span", "nm-badge is-project", "阈值 20 KB"), el("span", "nm-badge", "无损拆分 · 保留备份"));
+  titleCol.append(el("h2", "ext-drawer-title", "规则文件体检与备份"), badges);
+  ident.append(icon("file"), titleCol);
+
+  const closeBtn = el("button", "icon-button ext-drawer-close");
+  closeBtn.type = "button";
+  closeBtn.title = "关闭";
+  closeBtn.appendChild(icon("close"));
+  closeBtn.onclick = closeRulesDrawer;
+  head.append(ident, closeBtn);
+
+  const body = el("div", "ext-drawer-body");
+  body.appendChild(el("p", "muted", "正在检查项目规则文件…"));
+  drawer.append(head, body);
+  layer.append(backdrop, drawer);
+  document.body.appendChild(layer);
+
+  backdrop.onclick = closeRulesDrawer;
+  const onKey = (e) => {
+    if (e.key === "Escape" && !$("#confirm-dialog")?.open && !$("#studio-dropdown")) {
+      e.preventDefault();
+      closeRulesDrawer();
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  const state = { layer, onKey };
+  activeRulesDrawer = state;
+
+  async function renderRulesBody() {
+    try {
+      const data = await api("/api/workspace/rules");
+      if (activeRulesDrawer !== state) return;
+      body.replaceChildren();
+
+      const banner = el("div", "nm-banner");
+      banner.append(
+        icon("shield"),
+        el("span", "", `Antigravity 在 ~22KB 截断、Codex 在 32KiB 截断、Claude 每次改动都会整份重追加。开启自动拆分后，规则文件超 ${data.threshold_kb} KB 会自动无损拆分为精简主文件 + docs/*-status.md + docs/*-history.md，原文完整备份在 .studio/backups/ 可一键还原。`),
+      );
+      body.appendChild(banner);
+
+      const listTitle = el("div", "nm-toolbar");
+      listTitle.append(
+        el("span", "coding-roster-title", `当前工作区规则文件（${(data.files || []).length} 个）`),
+        el("span", "nm-badge", data.auto_split_rules ? "自动拆分：已开启" : "自动拆分：已关闭"),
+      );
+      body.appendChild(listTitle);
+
+      const fileList = el("div", "nm-list");
+      if (!(data.files || []).length) {
+        fileList.appendChild(el("p", "muted", "当前项目未发现 AGENTS.md / CLAUDE.md / GEMINI.md。"));
+      } else {
+        data.files.forEach((f) => {
+          const card = el("div", "nm-card");
+          const top = el("div", "nm-card-title-row");
+          const stBadge = el("span", "nm-badge" + (f.level === "ok" ? "" : " is-project"),
+            f.level === "over" ? `超限 · ${f.kb} KB` : f.level === "warn" ? `偏大 · ${f.kb} KB` : `正常 · ${f.kb} KB`);
+          top.append(el("span", "nm-card-title", f.rel_path), stBadge);
+          if (f.level !== "ok") {
+            const splitBtn = el("button", "insp-action-btn", "立即拆分");
+            splitBtn.type = "button";
+            splitBtn.style.marginLeft = "auto";
+            splitBtn.onclick = async () => {
+              splitBtn.disabled = true;
+              try {
+                const res = await api("/api/workspace/rules/split", {
+                  method: "POST",
+                  body: { rel_path: f.rel_path, force: true, workspace },
+                });
+                const sp = (res.splits || [])[0];
+                if (sp) {
+                  showToast(`已拆分 ${sp.rel_path}（${(sp.orig_bytes / 1024).toFixed(1)}KB → ${(sp.new_bytes / 1024).toFixed(1)}KB）`, "success");
+                } else {
+                  showToast("文件无需进一步拆分", "info");
+                }
+                refreshInspectorSummary();
+                renderRulesBody();
+              } catch (err) {
+                splitBtn.disabled = false;
+                showToast("拆分失败：" + err.message, "error");
+              }
+            };
+            top.appendChild(splitBtn);
+          }
+          card.appendChild(top);
+          if (f.impacts?.length) {
+            card.appendChild(el("div", "nm-card-desc", "影响：" + f.impacts.join(" · ")));
+          }
+          fileList.appendChild(card);
+        });
+      }
+      body.appendChild(fileList);
+
+      const baks = data.backups || [];
+      if (baks.length) {
+        const bakHead = el("div", "nm-toolbar");
+        bakHead.append(
+          el("span", "coding-roster-title", `自动拆分备份记录（${baks.length} 份）`),
+          el("span", "nm-badge", ".studio/backups/"),
+        );
+        body.appendChild(bakHead);
+
+        const bakList = el("div", "nm-list");
+        baks.forEach((b) => {
+          const card = el("div", "nm-card");
+          const top = el("div", "nm-card-title-row");
+          top.append(
+            el("span", "nm-card-title", b.rel_path),
+            el("span", "nm-badge", `${(b.orig_bytes / 1024).toFixed(1)}KB → ${(b.new_bytes / 1024).toFixed(1)}KB`),
+            el("span", "nm-badge", `迁出 ${b.moved_count} 节`),
+          );
+          const restoreBtn = el("button", "insp-action-btn", "一键还原");
+          restoreBtn.type = "button";
+          restoreBtn.style.marginLeft = "auto";
+          restoreBtn.onclick = async () => {
+            const ok = await confirmDialog(`还原 ${b.rel_path}？`, [
+              `将从备份 ${b.backup_name} 恢复完整原文件（${(b.orig_bytes / 1024).toFixed(1)} KB）。`,
+              "注意：若「自动拆分超 20KB 规则文件」仍开启，下次发消息时可能再次触发拆分，可先在设置中关闭。",
+            ], "确认还原");
+            if (!ok) return;
+            try {
+              await api("/api/workspace/rules/restore", {
+                method: "POST",
+                body: { backup_id: b.id || b.backup_name, workspace },
+              });
+              showToast(`已从备份还原 ${b.rel_path}`, "success");
+              refreshInspectorSummary();
+              renderRulesBody();
+            } catch (err) {
+              showToast("还原失败：" + err.message, "error");
+            }
+          };
+          top.appendChild(restoreBtn);
+          card.append(top, el("div", "nm-card-desc", `${fmtTime(b.created)} · 归档：${b.history_path} / ${b.status_path}`));
+          bakList.appendChild(card);
+        });
+        body.appendChild(bakList);
+      }
+    } catch (err) {
+      if (activeRulesDrawer !== state) return;
+      body.replaceChildren(el("p", "error", "加载规则体检失败：" + err.message));
+    }
+  }
+  renderRulesBody();
 }
 
 function updateNativeMemBadge(st) {
@@ -1946,6 +2143,7 @@ $("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, 
 // 右侧 Inspector 快捷事件绑定
 if ($("#insp-settings-btn")) $("#insp-settings-btn").onclick = () => showView("settings");
 if ($("#insp-ws-row")) $("#insp-ws-row").onclick = () => $("#workspace")?.click();
+if ($("#insp-rules-row")) $("#insp-rules-row").onclick = () => openRulesDrawer();
 if ($("#insp-native-mem-row")) $("#insp-native-mem-row").onclick = () => openNativeMemoryDrawer();
 if ($("#insp-ext-row")) $("#insp-ext-row").onclick = () => showView("extensions");
 if ($("#insp-all-conclusions")) $("#insp-all-conclusions").onclick = () => showView("conclusions");
@@ -2131,6 +2329,7 @@ function showView(name) {
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.closeDrawer();
   closeWorkspaceDiffDrawer();
   closeNativeMemoryDrawer();
+  closeRulesDrawer();
   $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("main").dataset.view = name;
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
@@ -2527,6 +2726,7 @@ async function renderSettings() {
       const labels = {
         multi: "随机 1–3 位", single: "只随机 1 位",
         "read-only": "只读（仅读写排查外禁止修改）", edit: "修改（工作区可写 + 隔离 MCP）", full: "完全（无沙箱限制）",
+        true: "开启（推荐 · 自动留备份）", false: "关闭（仅预警不自动改）",
       };
       opts.forEach((o) => {
         const op = el("option", "", NAMES[o] || labels[o] || o);
@@ -2540,7 +2740,13 @@ async function renderSettings() {
       input.step = "1";
       input.inputMode = "numeric";
     }
-    return { label, input, read: () => s[key], patch: (x) => ({ [key]: type === "number" ? +x : x }) };
+    const isBool = typeof s[key] === "boolean";
+    return {
+      label,
+      input,
+      read: () => (isBool ? String(Boolean(s[key])) : s[key]),
+      patch: (x) => ({ [key]: type === "number" ? +x : (isBool ? x === "true" : x) }),
+    };
   };
 
   const groups = [
@@ -2548,6 +2754,7 @@ async function renderSettings() {
       title: "讨论与权限",
       rows: [
         ["permission_mode", "对话默认权限级别", "select", ["read-only", "edit", "full"]],
+        ["auto_split_rules", "规则文件超 20KB 自动无损拆分", "select", ["true", "false"]],
         ["summarizer", "整理结论的 AI", "select", AGENT_IDS],
         ["discussion_rounds", "讨论轮数上限", "number"],
         ["max_ai_hops", "AI 互相 @ 上限", "number"],

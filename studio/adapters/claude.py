@@ -304,7 +304,7 @@ class ClaudeAdapter(AgentAdapter):
                     "--strict-mcp-config"]
         else:
             tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else [])
-            cmd += ["--permission-mode", "plan",
+            cmd += ["--permission-mode", "dontAsk",
                     "--allowedTools", ",".join(tools),
                     "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
                     # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效

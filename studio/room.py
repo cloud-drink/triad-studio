@@ -576,6 +576,7 @@ class RoomRuntime:
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
         self.coding = None  # 进行中的 CodingRunState
+        self.pending_mem_deletes: dict[str, list[str]] = {}  # 待向作者回执的已删记忆 ID
         self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
         self.deleted = False
 
@@ -833,9 +834,16 @@ class RoomRuntime:
             if native_sig:
                 sent_sig = native_sig
         else:
-            fresh = [m for m in self.s.memory.changes_since(st["mem_seen"]) if m.get("agent") != agent]
-            if fresh:
-                parts.append(prompts.new_memories(fresh))
+            changed = self.s.memory.changes_since(st["mem_seen"])
+            mine = [m for m in changed if m.get("agent") == agent]
+            others = [m for m in changed if m.get("agent") != agent]
+            dels = list(self.pending_mem_deletes.get(agent) or ())
+            if mine or dels:
+                receipt = prompts.own_memory_receipt(mine, dels)
+                if receipt:
+                    parts.append(receipt)
+            if others:
+                parts.append(prompts.new_memories(others))
             if native_sig and native_sent.get(agent) != native_sig:
                 parts.append(prompts.native_memory_update(native_text))
                 sent_sig = native_sig
@@ -884,6 +892,15 @@ class RoomRuntime:
         exact_usage: dict | None = None
         was_reset = False
         try:
+            if self.settings().get("auto_split_rules", True):
+                splits = context.auto_split_oversized_rules(self.s.paths.workspace, self.s.paths.backups)
+                for sp in splits:
+                    self.post(
+                        "system", "system",
+                        f"规则文件 `{sp['rel_path']}` 超过 20 KB（{sp['orig_bytes'] / 1024:.1f} KB），"
+                        f"已自动无损拆分为精简主文件（{sp['new_bytes'] / 1024:.1f} KB）+ `{sp['status_path']}` + `{sp['history_path']}`，"
+                        f"原文件已备份至 `.studio/backups/{sp['backup_name']}`（可在右侧面板一键还原）。",
+                    )
             adapter = self.adapter(agent)
             self._sync_settings(agent, adapter)
             timeout = self.settings()["turn_timeout_sec"]
@@ -904,6 +921,7 @@ class RoomRuntime:
                 raise _Stopped
             sent_upto = snap
             prompt_sent = text
+            consumed_dels = list(self.pending_mem_deletes.get(agent) or ())
             gen = adapter.send(text).__aiter__()
             self._record_activity(slot, agent, activity, "phase", "等待模型响应")
             while True:
@@ -996,7 +1014,18 @@ class RoomRuntime:
                     if nm_cur["sent"].get(agent) != native_sig_sent:
                         nm_cur["sent"][agent] = native_sig_sent
                         self.s.store.update_room_native_memory(self.id, sent=nm_cur["sent"])
+                if (finished or chunks) and consumed_dels:
+                    cur_dels = self.pending_mem_deletes.get(agent) or []
+                    rem = [x for x in cur_dels if x not in consumed_dels]
+                    if rem:
+                        self.pending_mem_deletes[agent] = rem
+                    else:
+                        self.pending_mem_deletes.pop(agent, None)
             memory = self.s.memory.apply(agent, ops, self.name, self.id)
+            if memory:
+                new_dels = [r["id"] for r in memory if r.get("action") == "delete" and r.get("id")]
+                if new_dels:
+                    self.pending_mem_deletes.setdefault(agent, []).extend(new_dels)
         except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
             error = error or f"保存失败：{str(e) or type(e).__name__}"
         finally:  # 预留行无论如何都要收尾，不能停在 streaming

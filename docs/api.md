@@ -54,7 +54,10 @@
 | POST | `/api/workspace` | body `{path}` 切换工作区，返回 `{current, recent}`。路径不存在 / 不是文件夹 / 打不开为 422，当前工作区不受影响；与当前相同则直接返回。切换会取消旧工作区的所有回复、结束它的全部 AI 进程；多个切换请求排队执行 |
 | POST | `/api/workspace/pick` | 弹出系统「选择文件夹」对话框，返回 `{path}`（用户取消为 `null`）；只返回路径，不切换。同一时间只能开一个，已有对话框打开时为 409 |
 | GET | `/api/coding/git` | `{is_git, root, branch, head, dirty, error}`：检测当前工作区是否具备并行 git worktree 条件 |
-| GET | `/api/workspace/summary` | `{workspace, name, parent, git, changes:{files,added,deleted,top_files}, conclusions:[...], extensions:{...}}`：右侧工作区 Inspector 面板的一次性轻量汇总 |
+| GET | `/api/workspace/summary` | `{workspace, name, parent, git, changes:{files,added,deleted,top_files}, conclusions:[...], extensions:{...}, rules:{files,over_limit,warn_files,backups,threshold_kb}}`：右侧工作区 Inspector 面板的一次性轻量汇总 |
+| GET | `/api/workspace/rules` | 体检工作区自动加载规则文件（`AGENTS.md` / `CLAUDE.md` / `GEMINI.md`）体积与截断风险，返回 `{files, over_limit, warn_files, backups, threshold_kb, auto_split_rules}` |
+| POST | `/api/workspace/rules/split` | 可选 body `{rel_path?, force?, workspace?}`；触发超 20KB 规则文件无损三层拆分（自动备份到 `.studio/backups/`） |
+| POST | `/api/workspace/rules/restore` | body `{backup_id, workspace?}`；从 `.studio/backups/` 一键无损还原拆分前的原规则文件 |
 | GET | `/api/workspace/diff` | `{is_git, branch, head, error, has_changes, files, diff_stat, diff_text}`：返回当前工作区实时未提交改动的按文件列表与 Unified Diff 原文（供终端风格可折叠查看） |
 | GET | `/api/coding/tasks?room_id=` | 列出协作写代码任务（按时间倒序，含候选分支摘要） |
 | GET | `/api/coding/tasks/{task_id}` | 协作写代码任务详情（含各候选分支的改动文件清单、`diff_stat`、`diff_text`、主仓库基线 `repo_branch`/`repo_head`/`repo_dirty` 及待合并分支的 `merge_preview` 只读冲突预检） |

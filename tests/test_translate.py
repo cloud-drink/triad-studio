@@ -132,7 +132,7 @@ def test_activity_does_not_expose_raw_thoughts():
 def test_claude_cmd_readonly_and_resume():
     a = make_adapter("claude", None, Path("/w"), session_id="s1", model="opus", effort="high", web=False)
     cmd = a.build_cmd()
-    assert cmd[cmd.index("--permission-mode") + 1] == "plan"
+    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
     assert cmd[cmd.index("--allowedTools") + 1] == "Read,Glob,Grep"
     assert "Bash" in cmd[cmd.index("--disallowedTools") + 1]
     assert cmd[cmd.index("--resume") + 1] == "s1"

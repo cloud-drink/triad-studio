@@ -61,6 +61,7 @@ DEFAULT_SETTINGS: dict = {
     "random_mode": "multi",  # multi：随机 1-3 个；single：只随机 1 个
     "web_search": True,
     "permission_mode": "read-only",  # read-only（只读）| edit（修改）| full（完全）
+    "auto_split_rules": True,  # 规则文件（AGENTS.md / CLAUDE.md）超 20KB 时自动无损拆分并留备份
     "turn_timeout_sec": 300,
     "idle_close_min": 15,
     "default_models": {"claude": None, "codex": None, "antigravity": None},
@@ -111,6 +112,10 @@ class Paths:
     @property
     def context(self) -> Path:
         return self.root / "context"
+
+    @property
+    def backups(self) -> Path:
+        return self.root / "backups"
 
     @property
     def instance_lock(self) -> Path:

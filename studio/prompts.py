@@ -73,6 +73,18 @@ def new_memories(items: list[dict]) -> str:
     return "新增或更新的记忆：\n" + "\n".join(lines)
 
 
+def own_memory_receipt(saved: list[dict], deleted_ids: list[str] | None = None) -> str:
+    """作者写入或删除记忆后的极简落盘回执（只返 id 与类型，不回吐全文，约 15 token）。"""
+    parts: list[str] = []
+    if saved:
+        parts.append("已保存 " + "、".join(f"{m['id']} ({m.get('type', 'project')})" for m in saved))
+    if deleted_ids:
+        parts.append("已删除 " + "、".join(deleted_ids))
+    if not parts:
+        return ""
+    return "你的记忆操作已落盘（后续更新或删除请引用对应 id）：" + "；".join(parts)
+
+
 def pending_chats(lines: list[str]) -> str:
     """讨论回合前附带的、该 AI 还没看过的群聊消息。"""
     return "（讨论开始前讨论室里你还没看过的消息）\n\n" + "\n\n".join(lines)

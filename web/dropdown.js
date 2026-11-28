@@ -7,39 +7,76 @@ const Dropdown = (() => {
     if (!current) return;
     const d = current; current = null;
     d.closed = true;
+    d.anchor.setAttribute("aria-expanded", "false");
+    d.anchor.removeAttribute("aria-controls");
     d.root.remove();
     document.removeEventListener("mousedown", d.onDown, true);
     document.removeEventListener("keydown", d.onKey, true);
+    document.removeEventListener("focusin", d.onFocus, true);
     window.removeEventListener("resize", d.onResize);
-    if (d.onClose) d.onClose();
+    window.removeEventListener("scroll", d.onScroll, true);
   }
 
   function place(d) {
     const r = d.anchor.getBoundingClientRect();
     const root = d.root;
-    root.style.top = r.bottom + 4 + "px";
-    root.style.left = "0px";
+    if (!r.width || r.bottom <= 0 || r.top >= window.innerHeight) { close(); return; }
+    root.style.removeProperty("--dropdown-available");
+    const below = window.innerHeight - r.bottom - 12, above = r.top - 12;
+    const flip = (d.preferAbove || root.offsetHeight > below) && above > below;
+    root.style.setProperty("--dropdown-available", Math.max(48, flip ? above : below) + "px");
     const w = root.offsetWidth;
+    root.dataset.side = flip ? "top" : "bottom";
     root.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
+    root.style.top = Math.max(8, flip ? r.top - root.offsetHeight - 4 : r.bottom + 4) + "px";
   }
 
-  function open(anchor, extraClass) {
+  function open(anchor, extraClass, { preferAbove = false } = {}) {
     const wasSame = current && current.anchor === anchor;
     close();
     if (wasSame) return null;  // 再点一次同一个按钮 = 关闭
     const root = document.createElement("div");
     root.className = "dropdown" + (extraClass ? " " + extraClass : "");
-    root.style.position = "fixed";
-    const d = { anchor, root, body: root, closed: false, close, onClose: null };
+    root.id = "studio-dropdown";
+    root.tabIndex = -1;
+    const d = { anchor, root, body: root, closed: false, close, preferAbove };
     d.onDown = (e) => { if (!root.contains(e.target) && !anchor.contains(e.target)) close(); };
-    d.onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+    d.onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        anchor.focus({ preventScroll: true });
+        return;
+      }
+      if (e.target.matches?.("input, select, textarea")) return;
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      if (!root.contains(e.target) && e.target !== anchor) return;
+      const options = [...root.querySelectorAll("button:not(:disabled)")];
+      if (!options.length) return;
+      e.preventDefault();
+      const currentIndex = options.indexOf(document.activeElement);
+      const last = options.length - 1;
+      const next = ({
+        Home: 0, End: last, ArrowDown: currentIndex === last ? 0 : currentIndex + 1,
+        ArrowUp: currentIndex <= 0 ? last : currentIndex - 1,
+      })[e.key];
+      options[next].focus();
+    };
+    d.onFocus = (e) => { if (!root.contains(e.target) && e.target !== anchor) close(); };
     d.onResize = () => place(d);
+    d.onScroll = (e) => { if (e.target === window || !root.contains(e.target)) place(d); };
     document.addEventListener("mousedown", d.onDown, true);
     document.addEventListener("keydown", d.onKey, true);
+    document.addEventListener("focusin", d.onFocus, true);
     window.addEventListener("resize", d.onResize);
+    window.addEventListener("scroll", d.onScroll, true);
     document.body.appendChild(root);
     current = d;
+    anchor.setAttribute("aria-expanded", "true");
+    anchor.setAttribute("aria-controls", root.id);
     place(d);
+    root.focus({ preventScroll: true });
     d.reposition = () => { if (!d.closed) place(d); };
     return d;
   }
@@ -49,7 +86,15 @@ const Dropdown = (() => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "dropdown-item" + (opts.selected ? " selected" : "") + (opts.cls ? " " + opts.cls : "");
-    b.textContent = label;
+    const copy = el("span", "dropdown-copy");
+    copy.appendChild(el("span", "dropdown-text", label));
+    if (opts.detail) copy.appendChild(el("span", "dropdown-detail", opts.detail));
+    if (opts.leading) b.appendChild(opts.leading);
+    b.appendChild(copy);
+    if (opts.selected) {
+      b.appendChild(icon("check", "icon dropdown-check"));
+      b.setAttribute("aria-current", "true");
+    }
     if (opts.title) b.title = opts.title;
     if (opts.disabled) b.disabled = true;
     b.onclick = (e) => { e.preventDefault(); onPick(); };

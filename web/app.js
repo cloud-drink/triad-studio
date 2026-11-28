@@ -1,11 +1,20 @@
 const NAMES = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", user: "你", system: "系统" };
 const AGENT_IDS = ["claude", "codex", "antigravity"];
+const VIEW_NAMES = { chat: "讨论室", coding: "代码协作", memory: "记忆面板", conclusions: "讨论结论", trash: "回收站", settings: "设置" };
+const SVG_NS = "http://www.w3.org/2000/svg";
 const $ = (s) => document.querySelector(s);
 // roomTok：每次切换讨论室 +1，await 之后发现它变了就放弃（防止旧讨论室的结果画到新讨论室里）
 // viewTok：每次切换 / 重画页面 +1，作用相同
 let currentRoom = null, roomTok = 0, viewTok = 0, ws = null;
 // msgEls：消息 id → 页面元素（含正在输出的预留行），按 id 原位更新
 let msgEls = new Map(), lastId = 0, discussing = false, settings = {}, roomList = [], workspace = null, resetFor = null;
+let workspaceVersion = 0;
+let discussionStart = null, discussionRound = null, discussionEnd = 0, summaryId = 0;
+let displayedRound = "", agentRequest = 0, roomsRequest = 0;
+const replyBuffers = new WeakMap();
+const roomAgents = new Map(), modelWrites = new Map();
+const MENTION_AGENTS = { claude: "claude", codex: "codex", agy: "antigravity", gemini: "antigravity", antigravity: "antigravity" };
+let composerAgent = "antigravity";
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Studio": "1" },
@@ -17,18 +26,84 @@ async function api(path, opts = {}) {
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function nearBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 80; }
 
+function icon(name, cls = "icon") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", cls);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", "assets/icons.svg#" + name);
+  svg.appendChild(use);
+  return svg;
+}
+
+function agentAvatar(agent) {
+  const image = el("img", "agent-avatar");
+  image.src = `assets/${agent}.png`;
+  image.alt = "";
+  return image;
+}
+
+// 轻量悬浮通知（替代阻塞式的 alert）
+function showToast(message, kind = "info") {
+  const region = $("#toast-region");
+  if (!region) { alert(message); return; }
+  const toast = el("div", "toast");
+  toast.dataset.kind = kind;
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
+  const body = el("div", "toast-body", message);
+  const close = el("button", "toast-close");
+  close.type = "button";
+  close.title = "关闭";
+  close.setAttribute("aria-label", "关闭提示");
+  close.appendChild(icon("close"));
+  const dismiss = () => toast.remove();
+  close.onclick = dismiss;
+  toast.append(body, close);
+  region.appendChild(toast);
+  while (region.children.length > 4) region.firstElementChild.remove();
+  setTimeout(dismiss, kind === "error" ? 6500 : 4200);
+}
+
+// 主题切换（浅色 / 深色）
+function currentTheme() {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "light" || explicit === "dark") return explicit;
+  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+function syncThemeButton() {
+  const btn = $("#theme-toggle");
+  if (!btn) return;
+  const dark = currentTheme() === "dark";
+  const label = dark ? "切换到浅色主题" : "切换到深色主题";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+}
+if ($("#theme-toggle")) {
+  $("#theme-toggle").onclick = () => {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("studio-theme", next); } catch {}
+    syncThemeButton();
+  };
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeButton);
+  syncThemeButton();
+}
+
 // 通用确认框：lines 为若干行文字；setup(body, ok) 可往正文里加控件（如复选框）并控制确定按钮。返回 Promise<boolean>
-function confirmDialog(title, lines, okLabel = "确定", setup = null) {
+function confirmDialog(title, lines, okLabel = "确定", { setup, primary = false, wide = false } = {}) {
   const dlg = $("#confirm-dialog");
   if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(confirm([title, ...lines].join("\n")));
   dlg.textContent = "";
-  dlg.classList.remove("permanent");
-  dlg.appendChild(el("h4", "confirm-title", title));
+  dlg.classList.remove("permanent", "wide");
+  if (wide) dlg.classList.add("wide");
+  const heading = el("h2", "confirm-title", title);
+  heading.id = "confirm-title";
+  dlg.appendChild(heading);
   const body = el("div", "confirm-body");
   lines.forEach((l) => body.appendChild(el("p", "confirm-line", l)));
   dlg.appendChild(body);
   const row = el("div", "confirm-actions");
-  const cancel = el("button", "", "取消"), ok = el("button", "danger", okLabel);
+  const cancel = el("button", "", "取消"), ok = el("button", primary ? "primary" : "danger", okLabel);
   cancel.type = ok.type = "button";
   row.append(cancel, ok);
   if (setup) setup(dlg, ok);
@@ -41,8 +116,12 @@ function confirmDialog(title, lines, okLabel = "确定", setup = null) {
     ok.onclick = () => done(true);
     dlg.oncancel = (e) => { e.preventDefault(); done(false); };
     dlg.showModal();
-    cancel.focus();
+    (dlg.querySelector("[autofocus]") || cancel).focus();
   });
+}
+
+function workspaceName(path) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 }
 
 // 顶栏
@@ -51,22 +130,85 @@ async function refreshState() {
     const s = await api("/api/state");
     if (workspace && s.workspace !== workspace) { resetWorkspace(s.workspace); return; }  // 别处切换了工作区
     workspace = s.workspace;
-    $("#workspace").textContent = "工作区：" + s.workspace + " ▾";
-    $("#procs").textContent = "运行中 " + s.processes.length;
+    $("#workspace-name").textContent = workspaceName(s.workspace);
+    $("#workspace").title = `切换工作区：${s.workspace}`;
+    const procs = $("#procs");
+    const processLabel = "运行中 " + s.processes.length;
+    procs.dataset.state = s.processes.length ? "active" : "idle";
+    if (procs.textContent !== processLabel) {
+      procs.textContent = processLabel;
+      loadAgents().catch(() => {});
+    }
     settings = s.settings;
     $("#web-toggle").checked = !!s.settings.web_search;
+    syncPermissionPill(s.settings.permission_mode);
     updateHint();
   } catch {
     $("#procs").textContent = "已断开";
+    $("#procs").dataset.state = "offline";
   }
+}
+
+const PERMISSION_META = {
+  "read-only": { label: "只读", title: "只读模式", desc: "仅读取与搜索代码，禁止修改文件与运行写命令" },
+  edit: { label: "修改", title: "修改模式", desc: "允许编辑工作区文件与运行测试命令（隔离外部 MCP）" },
+  full: { label: "完全", title: "完全权限", desc: "无沙箱限制执行文件改动与系统命令（高自主模式）" },
+};
+
+function syncPermissionPill(mode) {
+  const perm = Object.hasOwn(PERMISSION_META, mode) ? mode : "read-only";
+  const btn = $("#perm-btn");
+  if (!btn) return;
+  btn.dataset.permission = perm;
+  $("#perm-label").textContent = PERMISSION_META[perm].label;
+  btn.title = `对话权限：${PERMISSION_META[perm].title}（点击切换）`;
+  btn.setAttribute("aria-label", `对话权限：${PERMISSION_META[perm].title}`);
+}
+
+if ($("#perm-btn")) {
+  $("#perm-btn").onclick = () => {
+    const btn = $("#perm-btn");
+    const dd = Dropdown.open(btn, "perm-menu");
+    if (!dd) return;
+    dd.body.appendChild(el("div", "dropdown-label", "对话权限级别"));
+    const list = el("div", "dropdown-options");
+    const cur = settings.permission_mode || "read-only";
+    for (const [key, meta] of Object.entries(PERMISSION_META)) {
+      list.appendChild(Dropdown.item(meta.title, async () => {
+        dd.close();
+        if (key === cur) return;
+        if (key === "full") {
+          const ok = await confirmDialog("切换为「完全权限」？", [
+            "完全权限下，AI 可以无沙箱限制地修改文件并执行系统命令。",
+            "仅建议在可信的本地仓库中临时开启；随时可从顶栏切回「只读」或「修改」。",
+          ], "开启完全权限");
+          if (!ok) return;
+        }
+        try {
+          settings = await api("/api/settings", { method: "PUT", body: { permission_mode: key } });
+          syncPermissionPill(settings.permission_mode);
+          showToast(`已切换为「${meta.title}」，下一条消息起生效`, "success");
+          if ($("main").dataset.view === "settings") renderSettings().catch(() => {});
+        } catch (err) {
+          showToast("切换权限失败：" + err.message, "error");
+        }
+      }, { selected: key === cur, detail: meta.desc, leading: icon("shield") }));
+    }
+    dd.body.appendChild(list);
+    dd.reposition();
+  };
 }
 $("#web-toggle").onchange = async (e) => {
   try { settings = await api("/api/settings", { method: "PUT", body: { web_search: e.target.checked } }); }
-  catch (err) { e.target.checked = !e.target.checked; alert("保存失败：" + err.message); }
+  catch (err) { e.target.checked = !e.target.checked; showToast("保存失败：" + err.message, "error"); }
 };
 $("#stop-all").onclick = async () => {
-  try { await api("/api/stop-all", { method: "POST" }); } catch (err) { alert("停止失败：" + err.message); }
+  try {
+    await api("/api/stop-all", { method: "POST" });
+    showToast("已停止全部 AI 进程", "success");
+  } catch (err) { showToast("停止失败：" + err.message, "error"); }
   refreshState();
+  loadAgents().catch(() => {});
 };
 setInterval(refreshState, 5000);
 
@@ -78,9 +220,9 @@ $("#workspace").onclick = async () => {
     dd.close();
     let res;
     try { res = await api("/api/workspace/pick", { method: "POST" }); }
-    catch (err) { alert("无法选择文件夹：" + err.message); return; }
+    catch (err) { showToast("无法选择文件夹：" + err.message, "error"); return; }
     if (res.path) switchWorkspace(res.path);
-  }, { cls: "ws-pick" }));
+  }, { leading: icon("folder") }));
   const loading = el("div", "dropdown-note", "加载中…");
   dd.body.appendChild(loading);
   let info;
@@ -89,23 +231,25 @@ $("#workspace").onclick = async () => {
   if (dd.closed) return;
   loading.remove();
   dd.body.appendChild(el("div", "dropdown-label", "最近"));
+  const options = el("div", "dropdown-options");
+  dd.body.appendChild(options);
   const recent = info.recent.length ? info.recent : [info.current];
   recent.forEach((p) => {
     const cur = p === info.current;
-    dd.body.appendChild(Dropdown.item(p + (cur ? "（当前）" : ""), () => { dd.close(); switchWorkspace(p); },
-      { selected: cur, disabled: cur, title: p, cls: "ws-recent" }));
+    options.appendChild(Dropdown.item(workspaceName(p), () => { dd.close(); switchWorkspace(p); },
+      { selected: cur, disabled: cur, title: p, detail: p, leading: icon("folder") }));
   });
   dd.reposition();
 };
 
 async function switchWorkspace(path) {
   if (path === workspace) return;
-  const ok = await confirmDialog("切换工作区", [`切换会结束当前所有 AI 进程，确定切换到 ${path}？`], "切换");
+  const ok = await confirmDialog("切换工作区", [`切换会结束当前所有 AI 进程，确定切换到 ${path}？`], "切换", { primary: true });
   if (!ok) return;
   try {
     const res = await api("/api/workspace", { method: "POST", body: { path } });
     resetWorkspace(res.current);
-  } catch (err) { alert("切换失败：" + err.message); }
+  } catch (err) { showToast("切换失败：" + err.message, "error"); }
 }
 
 // 工作区已切换：关掉旧连接、清空状态，整体重新加载
@@ -113,6 +257,8 @@ function resetWorkspace(newWs) {
   if (newWs && newWs === resetFor) return;  // 同一次切换（接口返回 + workspace_changed）只刷新一次
   resetFor = newWs || null;
   workspace = newWs || null;
+  workspaceVersion++;
+  ModelMenu.reset();
   roomTok++;
   Dropdown.close();
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
@@ -122,41 +268,78 @@ function resetWorkspace(newWs) {
   showView("chat");
   refreshState();
   loadRooms().catch(() => { $("#procs").textContent = "已断开"; });
+  CodingUI.refreshBadgeAndRoomCard();
 }
 
 function clearChat() {
   msgEls = new Map(); lastId = 0; discussing = false;
-  $("#messages").textContent = "";
+  roomAgents.clear();
+  modelWrites.clear();
+  composerAgent = "antigravity";
+  discussionStart = discussionRound = null;
+  discussionEnd = summaryId = 0;
+  $("#messages").replaceChildren($("#room-welcome").content.cloneNode(true));
   $("#agents-bar").textContent = "";
+  $("#participants-toggle").setAttribute("aria-expanded", "false");
+  updateDiscussionDisplay();
 }
 
 // 讨论室；autoOpen=false 时不自动打开第一个讨论室（留在当前页面，如回收站）
 async function loadRooms(autoOpen = true) {
-  roomList = await api("/api/rooms");
+  const request = ++roomsRequest;
+  const rooms = await api("/api/rooms");
+  if (request !== roomsRequest) return;
+  roomList = rooms;
   const ul = $("#rooms"); ul.textContent = "";
   roomList.forEach((r) => {
     const li = el("li", r.id === currentRoom ? "room active" : "room");
     li.dataset.id = r.id;
-    li.appendChild(el("span", "room-name", "# " + r.name));
-    const del = el("button", "room-del", "删除");
+    const open = el("button", "room-name");
+    open.append(icon("bubble"), el("span", "", r.name));
+    open.type = "button";
+    open.title = r.name;
+    open.onclick = () => openRoom(r.id);
+    const del = el("button", "room-del icon-button");
     del.type = "button"; del.title = "删除讨论室";
-    del.onclick = (e) => { e.stopPropagation(); deleteRoom(r); };
-    li.appendChild(del);
-    li.onclick = () => openRoom(r.id);
+    del.setAttribute("aria-label", `删除讨论室「${r.name}」`);
+    del.appendChild(icon("trash"));
+    del.onclick = () => deleteRoom(r);
+    li.append(open, del);
     ul.appendChild(li);
   });
-  $("#input").disabled = !roomList.length;
-  updateHint();
   if (currentRoom && !roomList.some((r) => r.id === currentRoom)) closeRoom();
   if (autoOpen && !currentRoom && roomList.length) openRoom(roomList[0].id);
+  updateHeading();
+  updateNavigation();
+  updateComposer();
 }
-$("#new-room").onclick = async () => {
-  const name = prompt("讨论室名称", "新讨论室"); if (!name) return;
+async function newRoom() {
+  const name = el("input", "confirm-name");
+  name.autocomplete = "off";
+  name.placeholder = "新讨论室";
+  name.autofocus = true;
+  const ok = await confirmDialog("新建讨论室", [], "新建", {
+    primary: true,
+    setup(dialog, submit) {
+      const label = el("label", "form-label", "讨论室名称");
+      label.appendChild(name);
+      dialog.querySelector(".confirm-body").appendChild(label);
+      name.onkeydown = (e) => {
+        if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          submit.click();
+        }
+      };
+    },
+  });
+  if (!ok) return;
   try {
-    const r = await api("/api/rooms", { method: "POST", body: { name } });
-    await loadRooms(); openRoom(r.id);
-  } catch (err) { alert("新建失败：" + err.message); }
-};
+    const r = await api("/api/rooms", { method: "POST", body: { name: name.value.trim() } });
+    await loadRooms(false);
+    openRoom(r.id);
+  } catch (err) { showToast("新建失败：" + err.message, "error"); }
+}
+$("#new-room").onclick = $("#empty-new-room").onclick = newRoom;
 
 // 当前讨论室已不存在：回到空白状态
 function closeRoom() {
@@ -164,7 +347,9 @@ function closeRoom() {
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   currentRoom = null;
   clearChat();
-  updateHint();
+  updateHeading();
+  updateNavigation();
+  updateComposer();
 }
 
 const AGENT_STATUS = { exists: "找到了", moved: "已移入回收区", archived: "已归档", deleted: "已删除", missing: "没有找到", none: "没有会话" };
@@ -174,7 +359,7 @@ async function deleteRoom(r) {
     + `&workspace=${encodeURIComponent(workspace || "")}`;
   let p;
   try { p = await api(`/api/rooms/${r.id}/delete-preview?${ident}`); }
-  catch (err) { alert("无法删除讨论室：" + err.message); return; }
+  catch (err) { showToast("无法删除讨论室：" + err.message, "error"); return; }
   const agents = Object.entries(p.agents || {});
   const withRecords = agents.filter(([, st]) => st.status !== "none").map(([a]) => NAMES[a] || a);
   const memoryNotes = () => [
@@ -196,7 +381,7 @@ async function deleteRoom(r) {
     "永久删除后无法恢复。",
   ];
   let permanent = false;
-  const ok = await confirmDialog(`删除讨论室「${r.name}」？`, recoverable(), "删除", (dlg, okBtn) => {
+  const ok = await confirmDialog(`删除讨论室「${r.name}」？`, recoverable(), "删除", { setup(dlg, okBtn) {
     const body = dlg.querySelector(".confirm-body");
     const box = el("label", "confirm-permanent");
     const cb = el("input"); cb.type = "checkbox";
@@ -218,17 +403,17 @@ async function deleteRoom(r) {
     cb.onchange = () => { sync(); if (cb.checked) name.focus(); };
     name.oninput = sync;
     dlg.append(box, again);
-  });
+  } });
   if (!ok) return;
   let res;
   try {
     res = await api(`/api/rooms/${r.id}?${ident}${permanent ? "&permanent=true" : ""}`, { method: "DELETE" });
-    if (!res.deleted) { alert("删除未完成"); return; }
-  } catch (err) { alert("删除失败：" + err.message); return; }
+    if (!res.deleted) { showToast("删除未完成", "error"); return; }
+  } catch (err) { showToast("删除失败：" + err.message, "error"); return; }
   if (r.id === currentRoom) closeRoom();
-  loadRooms().catch((err) => alert("刷新讨论室列表失败：" + err.message));
-  alert(res.permanent ? `讨论室「${r.name}」已永久删除`
-    : `讨论室「${r.name}」已移入回收站，可在左侧「回收站」恢复。\n位置：${res.trash}`);
+  loadRooms().catch((err) => showToast("刷新讨论室列表失败：" + err.message, "error"));
+  showToast(res.permanent ? `讨论室「${r.name}」已永久删除`
+    : `讨论室「${r.name}」已移入回收站，可在左侧「回收站」恢复。`, "success");
 }
 
 function connectWs(id, tok) {
@@ -239,6 +424,7 @@ function connectWs(id, tok) {
     if (tok !== roomTok || ws !== sock) return;  // 已切换讨论室：不重连
     if (e.code === 1012) { resetWorkspace(null); return; }  // 工作区已切换（没收到 workspace_changed 时的兜底）
     $("#procs").textContent = "已断开";
+    $("#procs").dataset.state = "offline";
     setTimeout(() => {
       if (tok !== roomTok || ws !== sock) return;
       connectWs(id, tok);  // 先连上再补消息，两者之间的消息按 id 去重
@@ -255,7 +441,7 @@ async function catchUp(tok) {
   for (;;) {
     const batch = await api(`/api/rooms/${currentRoom}/messages?after=${after}`);
     if (tok !== roomTok) return;
-    batch.forEach(renderMessage);
+    batch.forEach((message) => renderMessage(message));
     if (batch.length < 1000) break;  // 一次最多 1000 条
     after = batch[batch.length - 1].id;
   }
@@ -263,6 +449,7 @@ async function catchUp(tok) {
 }
 
 async function openRoom(id) {
+  if (currentRoom === id) { showView("chat"); return; }
   const tok = ++roomTok;
   currentRoom = id;
   Dropdown.close();
@@ -270,77 +457,92 @@ async function openRoom(id) {
   showView("chat");
   if (ws) { ws.onclose = null; ws.close(); }
   connectWs(id, tok);  // 先连 WebSocket 再拉历史，按消息 id 去重
-  loadRooms().catch(() => {});
+  CodingUI.refreshBadgeAndRoomCard();
   try { await catchUp(tok); } catch (err) { if (tok === roomTok) $("#messages").appendChild(el("div", "sys", "加载失败：" + err.message)); }
 }
 
 async function loadStatus(tok = roomTok) {
+  const start = discussionStart, end = discussionEnd;
   const s = await api(`/api/rooms/${currentRoom}/status`);
-  if (tok !== roomTok) return;
-  discussing = s.discussion; updateHint();
+  if (tok !== roomTok || start !== discussionStart || end !== discussionEnd) return;
+  discussing = s.discussion;
+  updateDiscussionDisplay();
 }
 
 // 模型标签
 async function loadAgents(tok = roomTok) {
   if (!currentRoom) return;
+  const request = ++agentRequest;
   const agents = await api(`/api/rooms/${currentRoom}/agents`);
-  if (tok !== roomTok) return;
-  const bar = $("#agents-bar"); bar.textContent = "";
-  agents.forEach((a) => {
-    const c = el("button", "chip" + (a.busy ? " busy" : ""), `${a.name} · ${a.model || "默认模型"}${a.effort ? " · " + a.effort : ""} ▾`);
-    c.type = "button";
-    c.dataset.agent = a.id;
-    c.style.color = `var(--${a.id})`;
-    c.onclick = () => openModelMenu(c, a);
-    bar.appendChild(c);
-  });
+  if (tok !== roomTok || request !== agentRequest) return;
+  for (const a of agents) {
+    if (!AGENT_IDS.includes(a.id)) continue;
+    roomAgents.set(a.id, a);
+    let row = $(`#agents-bar [data-agent="${a.id}"]`);
+    if (!row) {
+      row = el("div", "agent-row");
+      row.dataset.agent = a.id;
+      const info = el("div", "agent-info");
+      const head = el("div", "agent-head");
+      const button = el("button", "chip");
+      button.type = "button";
+      button.dataset.agent = a.id;
+      button.setAttribute("aria-expanded", "false");
+      button.append(el("span", "model-label"), icon("chevron", "icon chevron"));
+      head.append(el("div", "agent-name", a.name), el("span", "agent-status"));
+      info.append(head, button);
+      row.append(agentAvatar(a.id), info);
+      $("#agents-bar").appendChild(row);
+    }
+    const button = row.querySelector(".chip");
+    renderAgentModel(a.id);
+    button.onclick = () => openModelMenu(button, a.id);
+    const status = row.querySelector(".agent-status");
+    row.classList.toggle("busy", a.busy);
+    status.classList.toggle("busy", a.busy);
+    status.dataset.state = a.busy ? "busy" : a.running ? "idle" : "off";
+    status.textContent = a.busy ? "回复中" : a.running ? "空闲" : "未启动";
+  }
+  refreshComposerModel();
 }
 
-// 模型下拉：「默认」+ 模型列表；选中的模型若支持推理强度，下方列出强度按钮。点选即生效。
-async function openModelMenu(chip, a) {
-  const dd = Dropdown.open(chip, "model-menu");
-  if (!dd) return;
+function readAgentModel(id) {
+  return roomAgents.get(id) || { model: null, effort: null };
+}
+
+function renderAgentModel(id) {
+  const button = $(`#agents-bar .chip[data-agent="${id}"]`);
+  if (!button) return;
+  const { name, effort } = ModelMenu.describe(id, readAgentModel(id));
+  const label = [name, effort].filter(Boolean).join(" · ");
+  button.querySelector(".model-label").textContent = label;
+  button.title = label;
+  button.setAttribute("aria-label", `${NAMES[id]} 模型：${label}`);
+}
+
+function openModelMenu(anchor, agent = null) {
+  if (!currentRoom) return;
   const tok = roomTok, room = currentRoom;
-  dd.body.appendChild(el("div", "dropdown-note", "加载中…"));
-  let res;
-  try { res = await api(`/api/rooms/${room}/models/${a.id}`); }
-  catch (err) { if (!dd.closed) { dd.body.textContent = ""; dd.body.appendChild(el("div", "error", "加载失败：" + err.message)); } return; }
-  if (dd.closed || tok !== roomTok) return;
-  let cur = { model: a.model, effort: a.effort };
-
-  async function apply(model, effort) {
-    try {
-      const info = await api(`/api/rooms/${room}/agents/${a.id}`, { method: "PUT", body: { model, effort } });
-      cur = { model: info.model, effort: info.effort };
-    } catch (err) { alert("切换模型失败：" + err.message); }
-    if (tok !== roomTok) return;
-    loadAgents().catch(() => {});
-    if (!dd.closed) draw();
-  }
-
-  function draw() {
-    dd.body.textContent = "";
-    dd.body.appendChild(el("div", "dropdown-label", `${a.name} 模型${res.cached ? "（缓存）" : ""}`));
-    if (res.error) dd.body.appendChild(el("div", "error", res.error));
-    dd.body.appendChild(Dropdown.item("默认", () => apply(null, null), { selected: !cur.model }));
-    res.models.forEach((m) =>
-      dd.body.appendChild(Dropdown.item(m.name || m.id, () => apply(m.id, null), { selected: cur.model === m.id, title: m.id })));
-    if (!res.models.length) dd.body.appendChild(el("div", "dropdown-note", "没有可选模型"));
-    const sel = res.models.find((m) => m.id === cur.model);
-    if (sel && sel.efforts && sel.efforts.length) {
-      dd.body.appendChild(el("div", "dropdown-label", "推理强度"));
-      const row = el("div", "effort-row");
-      [null, ...sel.efforts].forEach((ef) => {
-        const b = el("button", "effort" + (cur.effort === ef ? " selected" : ""), ef || "默认");
-        b.type = "button";
-        b.onclick = () => apply(cur.model, ef);
-        row.appendChild(b);
+  ModelMenu.open(anchor, agent || composerModelAgent(), {
+    switchAgent: agent ? null : (id) => { composerAgent = id; refreshComposerModel(); },
+    load: (id) => api(`/api/rooms/${room}/models/${id}`),
+    read: readAgentModel,
+    onCatalog: (id) => { renderAgentModel(id); refreshComposerModel(); },
+    save: (id, { model, effort }) => {
+      const previous = modelWrites.get(id) || Promise.resolve();
+      const task = previous.catch(() => {}).then(async () => {
+        if (tok !== roomTok) throw new Error("讨论室已切换");
+        const info = await api(`/api/rooms/${room}/agents/${id}`, { method: "PUT", body: { model, effort } });
+        if (tok !== roomTok) return;
+        agentRequest++;
+        roomAgents.set(id, info);
+        renderAgentModel(id);
+        refreshComposerModel();
       });
-      dd.body.appendChild(row);
-    }
-    dd.reposition();
-  }
-  draw();
+      modelWrites.set(id, task);
+      return task;
+    },
+  });
 }
 
 // 消息渲染
@@ -351,7 +553,7 @@ function undoLink(label, done, action) {
     if (u.dataset.busy) return;
     u.dataset.busy = "1"; u.textContent = "处理中…";
     try { await action(); u.replaceWith(el("span", "muted", done)); }
-    catch (err) { u.textContent = label; delete u.dataset.busy; alert(label + "失败：" + err.message); }
+    catch (err) { u.textContent = label; delete u.dataset.busy; showToast(label + "失败：" + err.message, "error"); }
   };
   return u;
 }
@@ -369,10 +571,158 @@ function memoryLine(r) {
 }
 
 function trackDiscussion(m) {
-  if (m.kind === "round" && m.content.startsWith("结构化讨论开始")) discussing = true;
-  else if (m.kind === "system" && /结论已保存|讨论已停止|结论未保存|讨论结束/.test(m.content)) discussing = false;
-  else return;
+  if (m.kind === "round" && m.author === "system") {
+    const start = m.content.startsWith("结构化讨论开始") && m.content.match(/（最多 (\d+) 轮）$/);
+    const round = m.content.match(/^── 第 (\d+) 轮 ·/);
+    if (start && m.id > (discussionStart?.id || 0)) {
+      discussionStart = { id: m.id, total: Number(start[1]) };
+      if (m.id > discussionEnd) discussing = true;
+    } else if (round && m.id > (discussionRound?.id || 0)) {
+      discussionRound = { id: m.id, current: Number(round[1]) };
+    } else if (m.content.startsWith("── 整理结论")) {
+      summaryId = Math.max(summaryId, m.id);
+    } else return;
+  } else if (m.kind === "system" && m.author === "system" &&
+      /^(结论已保存|讨论已停止|整理结论失败，结论未保存|没有 AI 给出方案，讨论结束)/.test(m.content)) {
+    discussionEnd = Math.max(discussionEnd, m.id);
+    if (m.id > (discussionStart?.id || 0)) discussing = false;
+  } else return;
+  updateDiscussionDisplay();
+}
+
+function updateDiscussionDisplay() {
+  const total = discussing ? discussionStart?.total || 0 : 0;
+  const current = discussionRound?.id > discussionStart?.id ? Math.min(total, discussionRound.current) : 0;
+  const summary = summaryId > (discussionStart?.id || 0);
+  const key = `${current}/${total}/${summary}`;
+  if (key !== displayedRound) {
+    displayedRound = key;
+    $("#discussion-progress").classList.toggle("hidden", !total);
+    const steps = $("#progress-steps");
+    const showSteps = total <= 10;
+    steps.classList.toggle("hidden", !showSteps);
+    steps.replaceChildren();
+    for (let n = 1; showSteps && n <= total; n++) {
+      const step = el("li", n < current ? "complete" : n === current ? "current" : "");
+      const marker = el("span", "step-marker");
+      step.setAttribute("aria-label", `第 ${n} 轮${n < current ? "，已完成" : ""}`);
+      if (n < current) marker.appendChild(icon("check"));
+      if (n === current) step.setAttribute("aria-current", "step");
+      step.appendChild(marker);
+      steps.appendChild(step);
+    }
+    $("#progress-caption").textContent = summary ? "正在整理结论…" : current ? `第 ${current} 轮 / 共 ${total} 轮` : `准备开始 · 共 ${total} 轮`;
+  }
+  updateHeading();
   updateHint();
+}
+
+function activityPanel(live) {
+  const panel = el("details", "activity-panel");
+  const summary = el("summary");
+  const feed = el("ol", "activity-feed");
+  feed.setAttribute("role", "list");
+  summary.append(icon("pulse"), el("span", "activity-title", "思考与活动"));
+  if (live) summary.appendChild(el("span", "activity-live", "实时"));
+  summary.appendChild(el("span", "activity-preview", live ? "等待模型响应" : ""));
+  summary.appendChild(icon("chevron", "icon activity-chevron"));
+  panel.append(summary, feed);
+  if (live) panel.open = true;
+  summary.addEventListener("click", () => { panel.dataset.manual = "true"; });
+  return panel;
+}
+
+const activityStates = { pending: "等待中", running: "进行中", done: "完成", failed: "失败",
+  declined: "已拒绝", interrupted: "已中断" };
+const activityIcons = { "运行命令": "terminal", "修改文件": "file", "写入文件": "file",
+  "读取文件": "file", "删除文件": "file", "移动文件": "file" };
+
+function showActivity(row, index, item = {}) {
+  const { kind, text, action, state, detail, revision = 0 } = item;
+  if (typeof text !== "string" || !["phase", "status", "summary", "commentary", "tool"].includes(kind) ||
+      !Number.isInteger(index) || index < 0) return;
+  const panel = row.querySelector(".activity-panel");
+  if (!panel) return;
+  const feed = panel.querySelector(".activity-feed");
+  const stick = nearBottom(feed);
+  let entry = feed.querySelector(`[data-index="${index}"]`);
+  if (!entry) {
+    entry = el("li", "activity-entry " + kind);
+    entry.dataset.index = index;
+    if (kind === "tool") {
+      const operation = el("span", "activity-operation");
+      operation.append(el("span", "activity-action"), el("span", "activity-state"));
+      entry.append(operation, el("span", "activity-text"), el("span", "activity-detail"));
+    } else {
+      if (kind === "summary") entry.appendChild(el("span", "activity-label", "模型摘要"));
+      if (kind === "commentary") entry.appendChild(el("span", "activity-label", "进度说明"));
+      entry.appendChild(el("span", "activity-text"));
+    }
+    const next = [...feed.children].find((item) => Number(item.dataset.index) > index);
+    feed.insertBefore(entry, next || null);
+  }
+  const value = entry.querySelector(".activity-text");
+  const live = row.classList.contains("streaming");
+  if (kind === "tool") {
+    // 状态和标题可以缩短，以活动版本判断先后。
+    if (entry.dataset.revision !== undefined && revision <= Number(entry.dataset.revision)) return;
+    entry.dataset.revision = revision;
+    entry.dataset.state = state || "";
+    const label = action || "工具";
+    entry.querySelector(".activity-action").replaceChildren(icon(activityIcons[label] || "spark"), label);
+    entry.querySelector(".activity-state").textContent = !live && ["pending", "running"].includes(state)
+      ? "结果未报告" : activityStates[state] || "";
+    value.textContent = text === label ? "" : text;
+    entry.querySelector(".activity-detail").textContent = detail || "";
+  } else if (text.length > value.textContent.length) {
+    // 实时事件和补拉快照可能交错，累计文本只接受更长的版本。
+    value.textContent = text;
+  }
+  const latest = feed.lastElementChild;
+  if (live) {
+    const current = feed.querySelector("[aria-current]");
+    if (current !== latest) {
+      current?.removeAttribute("aria-current");
+      latest.setAttribute("aria-current", "step");
+    }
+    const status = row.querySelector(".reply-status");
+    const stage = latest.matches(".summary") ? "正在分析"
+      : latest.matches(".commentary") ? "正在汇报进度"
+      : latest.matches(".tool") ? latest.querySelector(".activity-action").textContent : latest.textContent;
+    if (status.textContent !== stage) status.textContent = stage;
+    if (stick) feed.scrollTop = feed.scrollHeight;
+  }
+  const actions = new Map();
+  if (!live) for (const element of feed.querySelectorAll(".activity-action")) {
+    const action = element.textContent;
+    actions.set(action, (actions.get(action) || 0) + 1);
+  }
+  const best = live ? latest : feed.querySelector(".commentary, .summary") || latest;
+  const preview = actions.size
+    ? [...actions].map(([action, count]) => `${action} ${count} 次`).join(" · ")
+    : (best.querySelector(".activity-text").textContent || best.textContent).replace(/\s+/g, " ");
+  panel.querySelector(".activity-preview").textContent = preview;
+}
+
+function applyActivity(row, entries) {
+  if (Array.isArray(entries)) {
+    entries.forEach((entry, index) => { if (entry) showActivity(row, index, entry); });
+  }
+}
+
+function appendReply(row, text) {
+  const buffer = replyBuffers.get(row);
+  if (!buffer) return;
+  buffer.text += text;
+  if (buffer.scheduled) return;
+  buffer.scheduled = true;
+  setTimeout(() => {
+    buffer.scheduled = false;
+    if (!row.isConnected) return;
+    const box = $("#messages"), stick = nearBottom(box);
+    renderMarkdown(row.querySelector(".msg-body"), buffer.text, true);
+    if (stick) box.scrollTop = box.scrollHeight;
+  }, 55);
 }
 
 function buildMessage(m) {
@@ -382,10 +732,30 @@ function buildMessage(m) {
   if (m.kind === "chat") {
     const streaming = m.status === "streaming";
     d = el("div", "msg " + (m.author === "user" ? "mine" : "ai") + " " + m.author + (streaming ? " streaming" : ""));
-    if (isAgent) d.dataset.agent = m.author;
-    d.appendChild(el("div", "who", (NAMES[m.author] || m.author) + (streaming ? " · 正在输出…" : "")));
-    d.appendChild(el("div", "msg-body", m.content));
-    if (streaming) d.appendChild(el("div", "msg-tools"));
+    if (isAgent) {
+      d.dataset.agent = m.author;
+      d.appendChild(agentAvatar(m.author));
+    }
+    const heading = el("div", "msg-heading");
+    heading.appendChild(el("span", "who", NAMES[m.author] || m.author));
+    if (streaming) heading.appendChild(el("span", "reply-status", "等待模型响应"));
+    else if (m.created) {
+      const date = new Date(m.created * 1000);
+      const time = el("time", "msg-time", date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+      time.dateTime = date.toISOString();
+      time.title = date.toLocaleString();
+      heading.appendChild(time);
+    }
+    if (isAgent && !streaming && m.content) {
+      heading.appendChild(copyButton(m.content, "", "复制回复"));
+    }
+    d.appendChild(heading);
+    if (streaming || meta.activity?.length) d.appendChild(activityPanel(streaming));
+    const body = el("div", isAgent ? "msg-body markdown-content" : "msg-body");
+    if (isAgent) renderMarkdown(body, m.content, streaming);
+    else body.textContent = m.content;
+    d.appendChild(body);
+    if (streaming) replyBuffers.set(d, { text: m.content, scheduled: false });
     const extra = el("div", "msg-meta");
     if (meta.error) extra.appendChild(el("div", "error", "出错：" + meta.error));
     (meta.memory || []).forEach((r) => extra.appendChild(memoryLine(r)));
@@ -395,29 +765,48 @@ function buildMessage(m) {
     try { r = JSON.parse(m.content); } catch { /* 非 JSON：按提示显示 */ }
     d = r ? memoryLine(r) : el("div", "sys", m.content);
   } else if (m.kind === "round") {
-    d = el("div", "round", m.content);
+    d = el("div", "round");
+    d.appendChild(el("span", "", m.content.replace(/^──\s*|\s*──$/g, "")));
   } else {
     // 系统提示；AI 的错误 / 没有回复行 author 仍是该 AI
     const name = NAMES[m.author];
     const text = isAgent && !m.content.startsWith(name) ? `${name}：${m.content}` : m.content;
     d = el("div", "sys", text);
     if (isAgent) d.dataset.agent = m.author;
+    if (meta.activity?.length) d.appendChild(activityPanel(false));
   }
   d.dataset.id = m.id;
+  applyActivity(d, meta.activity);
   return d;
 }
 
 // 新消息按 id 顺序插入；已有的预留行收到完成后的内容时原位替换
-function renderMessage(m) {
+function renderMessage(m, live = false) {
   const box = $("#messages"), stick = nearBottom(box);
   const old = msgEls.get(m.id);
   if (old) {
     // 已完成的行不会再变；仍在输出的行只接受完成后的版本（避免补拉的空行盖掉已收到的增量）
-    if (!old.classList.contains("streaming") || m.status === "streaming") return;
+    if (!old.classList.contains("streaming")) return;
+    if (m.status === "streaming") {
+      applyActivity(old, m.meta?.activity);
+      if (stick) box.scrollTop = box.scrollHeight;
+      return;
+    }
     const d = buildMessage(m);
+    const previousPanel = old.querySelector(".activity-panel");
+    const nextPanel = d.querySelector(".activity-panel");
+    if (nextPanel && previousPanel?.dataset.manual) {
+      nextPanel.open = previousPanel.open;
+      nextPanel.dataset.manual = "true";
+    } else if (nextPanel?.querySelector(".activity-entry.summary")) {
+      nextPanel.open = true;
+    }
+    const keepPanelFocus = previousPanel?.querySelector("summary") === document.activeElement;
     old.replaceWith(d); msgEls.set(m.id, d);
+    if (keepPanelFocus) nextPanel?.querySelector("summary").focus({ preventScroll: true });
   } else {
     const d = buildMessage(m);
+    if (live && m.kind === "chat") d.classList.add("arriving");
     let next = null;
     if (m.id < lastId) for (const [id, e] of msgEls) if (id > m.id && (!next || id < +next.dataset.id)) next = e;
     box.insertBefore(d, next);
@@ -436,7 +825,7 @@ function streamingEl(id) {
 function onEvent(ev) {
   const box = $("#messages");
   if (ev.type === "message" || ev.type === "message_update") {
-    renderMessage(ev.message);
+    renderMessage(ev.message, true);
   } else if (ev.type === "resync") {
     catchUp(roomTok).catch(() => {});
   } else if (ev.type === "workspace_changed") {
@@ -449,47 +838,167 @@ function onEvent(ev) {
     loadAgents().catch(() => {});
   } else if (ev.type === "delta") {
     const d = streamingEl(ev.message_id); if (!d) return;
-    const stick = nearBottom(box);
-    d.querySelector(".msg-body").textContent += ev.text;
-    if (stick) box.scrollTop = box.scrollHeight;
-  } else if (ev.type === "tool") {
+    appendReply(d, ev.text);
+  } else if (ev.type === "activity") {
     const d = streamingEl(ev.message_id); if (!d) return;
-    d.querySelector(".msg-tools").appendChild(el("div", "tool", "[工具] " + ev.text));
+    const stick = nearBottom(box);
+    showActivity(d, ev.index, ev);
+    if (stick) box.scrollTop = box.scrollHeight;
+  } else if (ev.type === "coding_update") {
+    CodingUI.onTaskEvent(ev.task);
   } else if (ev.type === "turn_end") {
     loadAgents().catch(() => {}); loadStatus().catch(() => {}); refreshState();
   }
 }
 
+function syncScrollButton() {
+  $("#jump-latest").classList.toggle("hidden", !currentRoom || nearBottom($("#messages")));
+}
+$("#messages").addEventListener("scroll", syncScrollButton, { passive: true });
+new ResizeObserver(syncScrollButton).observe($("#messages"));
+$("#jump-latest").onclick = () => {
+  const box = $("#messages");
+  box.scrollTo({ top: box.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+};
+
 // 输入
 async function send() {
   const input = $("#input");
   const text = input.value.trim(); if (!text || !currentRoom) return;
+  const tok = roomTok;
   input.value = ""; updateHint();
   try { await api(`/api/rooms/${currentRoom}/messages`, { method: "POST", body: { text } }); }
-  catch (err) { input.value = text; updateHint(); alert("发送失败：" + err.message); }
+  catch (err) {
+    if (tok === roomTok && !input.value) { input.value = text; updateHint(); }
+    showToast("发送失败：" + err.message, "error");
+  }
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); send(); };
-attachAutocomplete($("#input"), { onSubmit: send, onChange: updateHint });
-$("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, { method: "POST" }).catch((err) => alert("停止失败：" + err.message));
+const autocomplete = attachAutocomplete($("#input"), { onSubmit: send, onChange: updateHint });
+$("#mention-shortcut").onclick = () => autocomplete.openFor("@");
+$("#discussion-shortcut").onclick = () => autocomplete.openFor("/");
+$("#coding-shortcut").onclick = () => CodingUI.openModal("serial");
+$("#composer-model").onclick = (event) => openModelMenu(event.currentTarget);
+$("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, { method: "POST" }).catch((err) => showToast("停止失败：" + err.message, "error"));
+$("#messages").addEventListener("click", (e) => {
+  const chip = e.target.closest?.(".welcome-chip");
+  if (!chip || !currentRoom) return;
+  if (chip.dataset.action === "coding") {
+    CodingUI.openModal("parallel");
+    return;
+  }
+  const input = $("#input");
+  const snippet = chip.dataset.insert || "";
+  if (!snippet) return;
+  const current = input.value;
+  input.value = snippet.startsWith("/") ? snippet + current.replace(/^\/\S*\s*/, "") : (current && !/\s$/.test(current) ? current + " " : current) + snippet;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  updateHint();
+});
+function updateComposer() {
+  const hasRoom = Boolean(currentRoom);
+  $("#composer-area").classList.toggle("hidden", !hasRoom);
+  $("#empty-chat").classList.toggle("hidden", hasRoom);
+  $("#messages").classList.toggle("hidden", !hasRoom);
+  if (!hasRoom) {
+    $("#empty-chat-title").textContent = roomList.length ? "选择讨论室" : "还没有讨论室";
+    $("#empty-chat-hint").textContent = roomList.length
+      ? "从左侧选择一个讨论室，继续之前的对话。"
+      : "新建讨论室，让 Claude、Codex 和 Antigravity 一起讨论。";
+  }
+  updateHint();
+}
+
+function draftRecipients(text) {
+  const names = [...text.matchAll(/(?<![\w.])@([A-Za-z]+|全部)/g)].map((match) => match[1].toLowerCase());
+  if (names.includes("全部") || names.includes("all")) return AGENT_IDS;
+  return [...new Set(names.map((name) => Object.hasOwn(MENTION_AGENTS, name) ? MENTION_AGENTS[name] : null).filter(Boolean))];
+}
+
+function composerModelAgent(text = $("#input").value.trim(), recipients = draftRecipients(text)) {
+  const isCmd = text.startsWith("/讨论") || text.startsWith("/写代码") || text.startsWith("/并行写代码");
+  return !discussing && !isCmd && recipients.length === 1 ? recipients[0] : composerAgent;
+}
+
+function refreshComposerModel(agent = composerModelAgent()) {
+  const button = $("#composer-model");
+  const { name, effort } = ModelMenu.describe(agent, readAgentModel(agent));
+  const avatar = button.querySelector("img");
+  if (avatar.getAttribute("src") !== `assets/${agent}.png`) avatar.src = `assets/${agent}.png`;
+  button.querySelector(".composer-model-agent").textContent = NAMES[agent];
+  button.querySelector(".composer-model-name").textContent = name;
+  const level = button.querySelector(".composer-model-effort");
+  level.textContent = effort;
+  level.hidden = !effort;
+  const description = [NAMES[agent], name, effort].filter(Boolean).join(" · ");
+  button.title = description;
+  button.setAttribute("aria-label", `输入栏模型设置：${description}`);
+}
+
 function updateHint() {
   const hint = $("#hint");
-  if (!roomList.length) { hint.textContent = "还没有讨论室：先点左侧「+ 新建讨论室」"; return; }
-  if (discussing) { hint.textContent = "讨论进行中：发送的内容作为插话（并入下一轮）"; return; }
   const t = $("#input").value.trim();
-  const m = [...t.matchAll(/(?<![\w.])@([A-Za-z]+|全部)/g)].map((x) => x[1].toLowerCase());
-  const map = { claude: "Claude", codex: "Codex", agy: "Antigravity", gemini: "Antigravity", antigravity: "Antigravity" };
-  let to = m.includes("全部") || m.includes("all") ? "全部" : [...new Set(m.map((x) => map[x]).filter(Boolean))].join("、");
+  const recipients = draftRecipients(t);
+  refreshComposerModel(composerModelAgent(t, recipients));
+  $("#send").disabled = !currentRoom || !t;
+  if (!currentRoom) { hint.textContent = ""; return; }
+  if (discussing) { hint.textContent = "讨论进行中：发送的内容作为插话（并入下一轮）"; return; }
+  let to = recipients === AGENT_IDS ? "全部" : recipients.map((id) => NAMES[id]).join("、");
   if (t.startsWith("/讨论")) to = "结构化讨论（三方）";
+  else if (t.startsWith("/并行写代码")) to = "并行写代码（独立 git worktree）" + (to ? ` · ${to}` : "");
+  else if (t.startsWith("/写代码")) to = "串行写代码（编写 → 审查）" + (to ? ` · ${to}` : "");
   hint.textContent = "将发给：" + (to || (settings.random_mode === "single" ? "随机 1 位" : "随机 1–3 位"));
 }
 $("#input").addEventListener("input", updateHint);
 
 // 其他页面
+function updateHeading() {
+  const view = $("main").dataset.view;
+  const room = roomList.find((r) => r.id === currentRoom);
+  const title = view === "chat" && room ? room.name : VIEW_NAMES[view];
+  const heading = $("#page-title");
+  if (heading.textContent !== title) { heading.textContent = title; heading.title = title; }
+  const mode = view === "chat" && room ? (discussing ? "结构化讨论中" : "群聊") : "";
+  const badge = $("#room-mode");
+  if (badge.textContent !== mode) badge.textContent = mode;
+  badge.classList.toggle("live", Boolean(mode && discussing));
+}
+
+function updateNavigation() {
+  const view = $("main").dataset.view;
+  document.querySelectorAll(".room").forEach((row) => {
+    const active = view === "chat" && Number(row.dataset.id) === currentRoom;
+    row.classList.toggle("active", active);
+    if (active) row.querySelector(".room-name").setAttribute("aria-current", "page");
+    else row.querySelector(".room-name").removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".nav").forEach((button) => {
+    if (button.dataset.view === view) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+}
+
+for (const id of ["nav-toggle", "participants-toggle"]) {
+  const button = document.getElementById(id);
+  button.onclick = () => {
+    Dropdown.close();
+    button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") === "false"));
+  };
+}
+
 function showView(name) {
   viewTok++;
+  Dropdown.close();
+  $("#nav-toggle").setAttribute("aria-expanded", "false");
+  $("main").dataset.view = name;
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
   $("#view-" + name).classList.remove("hidden");
+  updateHeading();
+  updateNavigation();
+  updateComposer();
   const fail = (err) => $("#view-" + name).appendChild(el("p", "muted", "加载失败：" + err.message));
+  if (name === "coding") CodingUI.renderView($("#view-coding")).catch(fail);
   if (name === "memory") renderMemory().catch(fail);
   if (name === "conclusions") renderConclusions().catch(fail);
   if (name === "settings") renderSettings().catch(fail);
@@ -501,43 +1010,102 @@ document.querySelectorAll(".nav").forEach((b) => (b.onclick = () => showView(b.d
 function wsQuery() { return "workspace=" + encodeURIComponent(workspace || ""); }
 function fmtTime(sec) { return sec ? new Date(sec * 1000).toLocaleString() : "时间未知"; }
 
-async function act(fn, what) { try { await fn(); } catch (err) { alert(what + "失败：" + err.message); } }
+async function act(fn, what) { try { await fn(); } catch (err) { showToast(what + "失败：" + err.message, "error"); } }
+
+const MEMORY_TYPE_LABELS = { user: "用户偏好", feedback: "用户纠正", project: "项目背景", reference: "参考资料" };
+
+async function editMemoryDialog(agent, m) {
+  const area = el("textarea", "confirm-textarea");
+  area.value = m.content;
+  area.autofocus = true;
+  const ok = await confirmDialog(`修改 ${NAMES[agent] || agent} 的记忆`, [], "保存", {
+    primary: true,
+    setup(dialog) {
+      const label = el("label", "form-label", "记忆内容");
+      label.appendChild(area);
+      dialog.querySelector(".confirm-body").appendChild(label);
+    },
+  });
+  if (!ok) return;
+  await act(() => api(`/api/memory/${agent}/${m.id}`, { method: "PUT", body: { content: area.value } }), "修改");
+  renderMemory().catch(() => {});
+}
 
 async function renderMemory() {
   const tok = ++viewTok;
   const [data, trash] = await Promise.all([api("/api/memory"), api("/api/memory/trash")]);
   if (tok !== viewTok) return;
-  const v = $("#view-memory"); v.innerHTML = "<h3>记忆面板</h3>";
+  const v = $("#view-memory"); v.replaceChildren();
   const cols = el("div", "cols");
   Object.entries(data).forEach(([agent, items]) => {
-    const col = el("div"); col.appendChild(el("h4", "", NAMES[agent]));
+    const col = el("section", "memory-col");
+    if (AGENT_IDS.includes(agent)) col.dataset.agent = agent;
+    const heading = el("h2", "memory-agent");
+    if (AGENT_IDS.includes(agent)) heading.appendChild(agentAvatar(agent));
+    heading.append(el("span", "", NAMES[agent] || agent), el("span", "memory-count", String(items.length)));
+    col.appendChild(heading);
+    if (!items.length) {
+      col.appendChild(el("div", "memory-empty", "暂无记忆"));
+    }
     items.forEach((m) => {
-      const c = el("div", "card", `${m.content}\n`);
-      c.appendChild(el("div", "muted", `${m.type} · ${m.room} · ${new Date(m.created * 1000).toLocaleString()}`));
-      const edit = el("button", "", "修改"); edit.onclick = async () => {
-        const t = prompt("修改记忆", m.content); if (t === null) return;
-        await act(() => api(`/api/memory/${agent}/${m.id}`, { method: "PUT", body: { content: t } }), "修改");
-        renderMemory().catch(() => {}); };
-      const del = el("button", "", "删除"); del.onclick = async () => {
-        await act(() => api(`/api/memory/${agent}/${m.id}`, { method: "DELETE" }), "删除"); renderMemory().catch(() => {}); };
-      c.append(edit, del); col.appendChild(c);
+      const c = el("div", "card");
+      const top = el("div", "memory-card-top");
+      const badge = el("span", "type-badge", MEMORY_TYPE_LABELS[m.type] || m.type);
+      badge.dataset.type = m.type;
+      top.append(badge, el("span", "card-meta", `${m.room} · ${new Date(m.created * 1000).toLocaleString()}`));
+      const body = el("div", "card-body", m.content);
+      const actions = el("div", "card-actions");
+      const edit = el("button");
+      edit.type = "button";
+      edit.append(icon("edit"), el("span", "", "修改"));
+      edit.onclick = () => editMemoryDialog(agent, m);
+      const del = el("button", "danger");
+      del.type = "button";
+      del.append(icon("trash"), el("span", "", "删除"));
+      del.onclick = async () => {
+        await act(() => api(`/api/memory/${agent}/${m.id}`, { method: "DELETE" }), "删除");
+        renderMemory().catch(() => {});
+      };
+      actions.append(edit, del);
+      c.append(top, body, actions);
+      col.appendChild(c);
     });
     cols.appendChild(col);
   });
   v.appendChild(cols);
-  v.appendChild(el("h4", "", "回收区（30 天后自动清理）"));
-  trash.forEach((m) => {
-    const c = el("div", "card", `[${NAMES[m.agent]}] ${m.content}`);
-    const r = el("button", "", "恢复"); r.onclick = async () => {
-      await act(() => api(`/api/memory/${m.agent}/${m.id}/restore`, { method: "POST" }), "恢复"); renderMemory().catch(() => {}); };
-    c.appendChild(r); v.appendChild(c);
-  });
+  v.appendChild(el("h2", "", "回收区（30 天后自动清理）"));
+  if (!trash.length) {
+    v.appendChild(el("p", "muted", "记忆回收区为空。"));
+  } else {
+    const grid = el("div", "memory-trash-grid");
+    trash.forEach((m) => {
+      const c = el("div", "card");
+      const top = el("div", "memory-card-top");
+      const badge = el("span", "type-badge", NAMES[m.agent] || m.agent);
+      top.appendChild(badge);
+      if (m.type) top.appendChild(el("span", "card-meta", MEMORY_TYPE_LABELS[m.type] || m.type));
+      const body = el("div", "card-body", m.content);
+      const actions = el("div", "card-actions");
+      const r = el("button");
+      r.type = "button";
+      r.append(icon("restore"), el("span", "", "恢复"));
+      r.onclick = async () => {
+        await act(() => api(`/api/memory/${m.agent}/${m.id}/restore`, { method: "POST" }), "恢复");
+        renderMemory().catch(() => {});
+      };
+      actions.appendChild(r);
+      c.append(top, body, actions);
+      grid.appendChild(c);
+    });
+    v.appendChild(grid);
+  }
 }
 
 function roomLink(roomId) {
   const room = roomList.find((r) => r.id === roomId);
   if (!room) return null;
-  const a = el("a", "", `回到讨论室「${room.name}」`); a.href = "#";
+  const a = el("a", "pill-link"); a.href = "#";
+  a.append(icon("bubble"), el("span", "", `回到讨论室「${room.name}」`));
   a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openRoom(room.id); };
   return a;
 }
@@ -547,43 +1115,57 @@ async function renderConclusions() {
   const [list, rooms] = await Promise.all([api("/api/conclusions"), api("/api/rooms")]);
   if (tok !== viewTok) return;
   roomList = rooms;
-  const v = $("#view-conclusions"); v.innerHTML = "<h3>讨论结论</h3>";
-  if (!list.length) v.appendChild(el("p", "muted", "还没有结论。在讨论室发送 /讨论 你的问题 开始。"));
+  const v = $("#view-conclusions"); v.replaceChildren();
+  if (!list.length) {
+    v.appendChild(el("div", "utility-intro", "还没有讨论结论。在任意讨论室输入 /讨论 你的问题 即可生成三方方案与最终结论。"));
+    return;
+  }
+  const grid = el("div", "conclusions-list");
   list.forEach((c) => {
-    const b = el("div", "card", `${c.title}\n`); b.appendChild(el("span", "muted", `${c.name} · ${new Date(c.mtime * 1000).toLocaleString()} `));
-    const link = roomLink(c.room_id); if (link) b.appendChild(link);
-    b.appendChild(conclusionDeleteButton(c.name, c.title, tok));
-    b.style.cursor = "pointer";
-    b.onclick = () => showConclusion(c.name).catch((err) => alert("打开失败：" + err.message));
-    v.appendChild(b);
+    const b = el("article", "card conclusion-card");
+    b.appendChild(el("div", "conclusion-card-title", c.title));
+    b.appendChild(el("div", "card-meta", `${c.name} · ${new Date(c.mtime * 1000).toLocaleString()}`));
+    const footer = el("div", "conclusion-card-footer");
+    const link = roomLink(c.room_id);
+    footer.appendChild(link || el("span", "muted", "历史结论"));
+    footer.appendChild(conclusionDeleteButton(c.name, c.title, tok));
+    b.appendChild(footer);
+    b.onclick = () => showConclusion(c.name).catch((err) => showToast("打开失败：" + err.message, "error"));
+    grid.appendChild(b);
   });
+  v.appendChild(grid);
 }
 
 async function showConclusion(name) {
   const tok = ++viewTok;
   const d = await api(`/api/conclusions/${encodeURIComponent(name)}`);
   if (tok !== viewTok) return;
-  const v = $("#view-conclusions"); v.innerHTML = "<h3>讨论结论</h3>";
-  const nav = el("div", "row");
-  const back = el("a", "", "← 返回结论列表"); back.href = "#";
+  const v = $("#view-conclusions"); v.replaceChildren();
+  const nav = el("div", "conclusion-toolbar");
+  const back = el("a", "pill-link"); back.href = "#";
+  back.append(icon("arrow-left"), el("span", "", "返回结论列表"));
   back.onclick = (e) => { e.preventDefault(); renderConclusions().catch(() => {}); };
   nav.appendChild(back);
   const link = roomLink(d.room_id); if (link) nav.appendChild(link);
+  nav.appendChild(copyButton(d.content, "复制全文", "复制结论全文"));
   const heading = /^#\s+(.+)$/m.exec(d.content);
   nav.appendChild(conclusionDeleteButton(d.name, heading ? heading[1].trim() : d.name, tok));
-  v.append(nav, el("pre", "", d.content));
+  const article = el("article", "markdown-content conclusion-content");
+  renderMarkdown(article, d.content);
+  v.append(nav, article);
 }
 
 // 结论的「删除」按钮：默认移入回收站；勾「永久删除」需再确认一次。删除后回到结论列表
 function conclusionDeleteButton(name, title, tok) {
-  const del = el("button", "conclusion-del", "删除");
+  const del = el("button", "conclusion-del danger");
   del.type = "button";
+  del.append(icon("trash"), el("span", "", "删除"));
   del.onclick = async (e) => {
     e.stopPropagation();
     const recoverable = [`结论文件：${name}`, "将移入「回收站」，可在那里恢复。"];
     const permanentLines = [`结论文件：${name}`, "将直接永久删除，不进回收站，无法恢复。"];
     let permanent = false;
-    const ok = await confirmDialog(`删除结论「${title}」？`, recoverable, "删除", (dlg, okBtn) => {
+    const ok = await confirmDialog(`删除结论「${title}」？`, recoverable, "删除", { setup(dlg, okBtn) {
       const body = dlg.querySelector(".confirm-body");
       const box = el("label", "confirm-permanent");
       const cb = el("input"); cb.type = "checkbox";
@@ -596,14 +1178,15 @@ function conclusionDeleteButton(name, title, tok) {
         okBtn.textContent = permanent ? "永久删除" : "删除";
       };
       dlg.appendChild(box);
-    });
+    } });
     if (!ok) return;
     if (permanent && !(await confirmDialog("再次确认永久删除", [`结论「${title}」（${name}）将被永久删除，无法恢复。`], "永久删除"))) return;
     del.disabled = true;
     try {
       await api(`/api/conclusions/${encodeURIComponent(name)}?${wsQuery()}&permanent=${permanent}`, { method: "DELETE" });
-    } catch (err) { del.disabled = false; alert("删除结论失败：" + err.message); return; }
-    if (tok === viewTok) renderConclusions().catch((err) => alert("刷新结论列表失败：" + err.message));
+    } catch (err) { del.disabled = false; showToast("删除结论失败：" + err.message, "error"); return; }
+    showToast(permanent ? `结论「${title}」已永久删除` : `结论「${title}」已移入回收站`, "success");
+    if (tok === viewTok) renderConclusions().catch((err) => showToast("刷新结论列表失败：" + err.message, "error"));
   };
   return del;
 }
@@ -619,7 +1202,9 @@ function makeNotice(title, lines, error = false) {
   const box = el("div", "trash-notice" + (error ? " error-notice" : ""));
   const head = el("div", "trash-notice-head");
   head.appendChild(el("strong", "", title));
-  const x = el("button", "trash-notice-close", "×"); x.type = "button"; x.title = "关闭";
+  const x = el("button", "trash-notice-close"); x.type = "button"; x.title = "关闭";
+  x.setAttribute("aria-label", "关闭提示");
+  x.appendChild(icon("close"));
   x.onclick = () => { box.remove(); if (trashNotice === box) trashNotice = null; };
   head.appendChild(x);
   box.appendChild(head);
@@ -660,8 +1245,7 @@ async function renderTrash() {
   const data = await api("/api/trash");
   if (tok !== viewTok) return;
   const v = $("#view-trash"); v.textContent = "";
-  v.appendChild(el("h3", "", "回收站"));
-  v.appendChild(el("p", "muted", "只显示当前工作区；回收站不会自动清空。"));
+  v.appendChild(el("div", "utility-intro", "只显示当前工作区；讨论室与结论回收站不会自动清空（记忆回收区 30 天后自动清理）。"));
   if (trashNotice) v.appendChild(trashNotice);
 
   // 执行一个回收站操作：期间禁用这一条的按钮；结束后（仍在本页时）显示结果并重画
@@ -674,8 +1258,9 @@ async function renderTrash() {
     renderTrash().catch((err) => v.appendChild(el("p", "muted", "刷新失败：" + err.message)));
   };
 
-  v.appendChild(el("h4", "", "已删除的讨论室"));
+  v.appendChild(el("h2", "", "已删除的讨论室"));
   if (!data.rooms.length) v.appendChild(el("p", "muted trash-empty", "没有已删除的讨论室。在左侧讨论室上点「删除」（不勾永久删除）后会出现在这里。"));
+  const roomTrashList = el("div", "trash-list");
   data.rooms.forEach((r) => {
     const item = el("div", "trash-item");
     item.dataset.id = r.id;
@@ -693,8 +1278,10 @@ async function renderTrash() {
       }).join(" · ");
     item.appendChild(agents);
     const acts = el("div", "trash-actions");
-    const restore = el("button", "trash-restore", "恢复"), purge = el("button", "danger trash-purge", "彻底删除");
+    const restore = el("button", "trash-restore"), purge = el("button", "danger trash-purge");
     restore.type = purge.type = "button";
+    restore.append(icon("restore"), el("span", "", "恢复"));
+    purge.append(icon("trash"), el("span", "", "彻底删除"));
     restore.onclick = () => run(item, async () => {
       const res = await api(`/api/trash/rooms/${encodeURIComponent(r.id)}/restore?${wsQuery()}`, { method: "POST" });
       await loadRooms(false).catch(() => {});
@@ -716,11 +1303,13 @@ async function renderTrash() {
     };
     acts.append(restore, purge);
     item.appendChild(acts);
-    v.appendChild(item);
+    roomTrashList.appendChild(item);
   });
+  if (data.rooms.length) v.appendChild(roomTrashList);
 
-  v.appendChild(el("h4", "", "已删除的结论"));
+  v.appendChild(el("h2", "", "已删除的结论"));
   if (!data.conclusions.length) v.appendChild(el("p", "muted trash-empty", "没有已删除的结论。在「讨论结论」里点「删除」（不勾永久删除）后会出现在这里。"));
+  const conclusionTrashList = el("div", "trash-list");
   data.conclusions.forEach((c) => {
     const item = el("div", "trash-item");
     item.dataset.name = c.name;
@@ -729,8 +1318,10 @@ async function renderTrash() {
     item.appendChild(head);
     item.appendChild(el("div", "muted", `${c.name} · 删除于 ${fmtTime(c.deleted_at)}`));
     const acts = el("div", "trash-actions");
-    const restore = el("button", "trash-restore", "恢复"), purge = el("button", "danger trash-purge", "彻底删除");
+    const restore = el("button", "trash-restore"), purge = el("button", "danger trash-purge");
     restore.type = purge.type = "button";
+    restore.append(icon("restore"), el("span", "", "恢复"));
+    purge.append(icon("trash"), el("span", "", "彻底删除"));
     restore.onclick = () => run(item, async () => {
       const res = await api(`/api/trash/conclusions/${encodeURIComponent(c.name)}/restore?${wsQuery()}`, { method: "POST" });
       return makeNotice(`已恢复结论「${c.title || c.name}」`,
@@ -746,50 +1337,158 @@ async function renderTrash() {
     };
     acts.append(restore, purge);
     item.appendChild(acts);
-    v.appendChild(item);
+    conclusionTrashList.appendChild(item);
   });
+  if (data.conclusions.length) v.appendChild(conclusionTrashList);
+}
+
+function numberSetting(input, label) {
+  const control = el("div", "setting-number");
+  const less = el("button", "setting-step"), more = el("button", "setting-step");
+  const sync = () => { less.disabled = input.valueAsNumber <= Number(input.min); };
+  for (const [button, direction, glyph, name] of [[less, -1, "minus", "减少"], [more, 1, "plus", "增加"]]) {
+    button.type = "button";
+    button.setAttribute("aria-label", `${name}${label}`);
+    button.appendChild(icon(glyph));
+    button.onmousedown = (e) => { if (document.activeElement === input) e.preventDefault(); };
+    button.onclick = () => {
+      const previous = input.value;
+      if (direction < 0) input.stepDown();
+      else input.stepUp();
+      if (input.value !== previous) {
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    };
+  }
+  input.addEventListener("input", sync);
+  sync();
+  control.append(less, input, more);
+  return { control, sync };
 }
 
 async function renderSettings() {
   const tok = ++viewTok;
+  const settingsWorkspace = workspaceVersion;
   const s = await api("/api/settings");
   if (tok !== viewTok) return;
   settings = s;
-  const v = $("#view-settings"); v.innerHTML = "<h3>设置</h3>";
-  const fields = [
-    ["summarizer", "整理结论的 AI", "select", AGENT_IDS],
-    ["discussion_rounds", "讨论轮数上限", "number"],
-    ["max_ai_hops", "AI 互相 @ 上限", "number"],
-    ["random_mode", "随机分配", "select", ["multi", "single"]],
-    ["turn_timeout_sec", "单次回复超时（秒）", "number"],
-    ["idle_close_min", "闲置自动关闭（分钟）", "number"],
-  ];
-  // 每个字段：get 取当前显示值，patch(值) 生成要提交的设置
-  const rows = fields.map(([key, label, type, opts]) => {
+  const v = $("#view-settings"); v.replaceChildren();
+  const stack = el("div", "settings-stack");
+  let saving = Promise.resolve();
+  let settingIndex = 0;
+
+  const makeField = ([key, label, type, opts]) => {
     let input;
-    if (type === "select") { input = el("select"); opts.forEach((o) => { const op = el("option", "", NAMES[o] || ({ multi: "随机 1–3 位", single: "只随机 1 位" })[o]); op.value = o; input.appendChild(op); }); }
-    else { input = el("input"); input.type = "number"; input.min = "1"; }
+    if (type === "select") {
+      input = el("select");
+      const labels = {
+        multi: "随机 1–3 位", single: "只随机 1 位",
+        "read-only": "只读（仅读写排查外禁止修改）", edit: "修改（工作区可写 + 隔离 MCP）", full: "完全（无沙箱限制）",
+      };
+      opts.forEach((o) => {
+        const op = el("option", "", NAMES[o] || labels[o] || o);
+        op.value = o;
+        input.appendChild(op);
+      });
+    } else {
+      input = el("input");
+      input.type = "number";
+      input.min = "1";
+      input.step = "1";
+      input.inputMode = "numeric";
+    }
     return { label, input, read: () => s[key], patch: (x) => ({ [key]: type === "number" ? +x : x }) };
-  });
-  AGENT_IDS.forEach((a) => {
-    [["default_models", "默认模型"], ["default_efforts", "默认推理强度"]].forEach(([key, what]) => {
-      const input = el("input"); input.placeholder = "留空 = CLI 默认";
-      rows.push({ label: `${NAMES[a]} ${what}`, input, read: () => (s[key] || {})[a] || "",
-        patch: (x) => ({ [key]: { ...(s[key] || {}), [a]: x.trim() || null } }) });
+  };
+
+  const groups = [
+    {
+      title: "讨论与权限",
+      rows: [
+        ["permission_mode", "对话默认权限级别", "select", ["read-only", "edit", "full"]],
+        ["summarizer", "整理结论的 AI", "select", AGENT_IDS],
+        ["discussion_rounds", "讨论轮数上限", "number"],
+        ["max_ai_hops", "AI 互相 @ 上限", "number"],
+        ["random_mode", "随机分配", "select", ["multi", "single"]],
+      ].map(makeField),
+    },
+    {
+      title: "超时与进程回收",
+      rows: [
+        ["turn_timeout_sec", "单次回复超时（秒）", "number"],
+        ["idle_close_min", "闲置自动关闭（分钟）", "number"],
+      ].map(makeField),
+    },
+    {
+      title: "默认模型与推理强度",
+      rows: AGENT_IDS.flatMap((a) =>
+        [["default_models", "默认模型"], ["default_efforts", "默认推理强度"]].map(([key, what]) => {
+          const input = el("input");
+          input.placeholder = "留空 = CLI 默认";
+          return {
+            agent: a,
+            label: `${NAMES[a]} ${what}`,
+            input,
+            read: () => (s[key] || {})[a] || "",
+            patch: (x) => ({ [key]: { ...(s[key] || {}), [a]: x.trim() || null } }),
+          };
+        })
+      ),
+    },
+  ];
+
+  groups.forEach((group) => {
+    const card = el("section", "settings-card");
+    card.appendChild(el("h2", "settings-card-title", group.title));
+    group.rows.forEach(({ agent, label, input, read, patch }) => {
+      const index = settingIndex++;
+      const row = el("div", "row"), err = el("span", "error");
+      const caption = el("label");
+      if (agent) caption.appendChild(agentAvatar(agent));
+      caption.appendChild(el("span", "", label));
+      input.id = caption.htmlFor = `setting-${index}`;
+      err.id = input.id + "-error";
+      err.setAttribute("aria-live", "polite");
+      input.setAttribute("aria-describedby", err.id);
+      row.appendChild(caption);
+      input.value = read();
+      const spin = input.type === "number" ? numberSetting(input, label) : null;
+      let revision = 0;
+      input.addEventListener("input", () => { revision++; });
+      input.onchange = () => {
+        const value = input.value;
+        const submitted = ++revision;
+        err.textContent = "";
+        // 快速连续点步进按钮时按操作顺序保存，较早的响应不会盖掉正在编辑的新值。
+        saving = saving.then(async () => {
+          if (workspaceVersion !== settingsWorkspace) return;
+          let error = "";
+          try {
+            Object.assign(s, await api("/api/settings", { method: "PUT", body: patch(value) }));
+            if (workspaceVersion !== settingsWorkspace) return;
+            settings = s;
+            syncPermissionPill(settings.permission_mode);
+            updateHint();
+          } catch (e) { error = e.message; }
+          if (revision === submitted) {
+            input.value = read();
+            spin?.sync();
+            err.textContent = error;
+          }
+        });
+      };
+      if (input.tagName === "SELECT") {
+        const control = el("div", "setting-select");
+        control.append(input, icon("chevron", "icon chevron"));
+        row.appendChild(control);
+      } else row.appendChild(spin?.control || input);
+      row.appendChild(err);
+      card.appendChild(row);
     });
+    stack.appendChild(card);
   });
-  rows.forEach(({ label, input, read, patch }) => {
-    const row = el("div", "row"), err = el("span", "error");
-    row.appendChild(el("label", "", label));
-    input.value = read();
-    input.onchange = async () => {
-      err.textContent = "";
-      try { Object.assign(s, await api("/api/settings", { method: "PUT", body: patch(input.value) })); settings = s; updateHint(); }
-      catch (e) { err.textContent = e.message; }
-      input.value = read();  // 成功时显示规范化后的值，失败时恢复原值
-    };
-    row.append(input, err); v.appendChild(row);
-  });
+  v.appendChild(stack);
 }
 
-refreshState(); loadRooms().catch(() => { $("#procs").textContent = "已断开"; }); updateHint();
+refreshState().then(() => { loadRooms(); CodingUI.refreshBadgeAndRoomCard(); }).catch(() => { $("#procs").textContent = "已断开"; });
+updateComposer();

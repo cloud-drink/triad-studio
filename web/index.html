@@ -3,49 +3,203 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>AI 脑力工作室</title>
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem("studio-theme");
+        if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+      } catch {}
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header id="topbar">
-    <button type="button" id="workspace" class="ws-btn" title="切换工作区"></button>
-    <span class="spacer"></span>
-    <span id="procs" class="pill">运行中 0</span>
-    <span class="pill">只读</span>
-    <label class="pill"><input type="checkbox" id="web-toggle"> 联网（Claude/Codex 生效）</label>
-    <button id="stop-all">全部停止</button>
-  </header>
   <div id="layout">
-    <nav id="sidebar">
-      <div class="label">讨论室</div>
-      <ul id="rooms"></ul>
-      <button id="new-room">+ 新建讨论室</button>
-      <hr>
-      <button class="nav" data-view="memory">记忆面板</button>
-      <button class="nav" data-view="conclusions">讨论结论</button>
-      <button class="nav" data-view="trash">回收站</button>
-      <button class="nav" data-view="settings">设置</button>
+    <nav id="sidebar" aria-label="工作室导航">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="studio-badge" aria-hidden="true">
+            <svg class="studio-mark"><use href="assets/icons.svg#studio"></use></svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-name">AI 脑力工作室</span>
+            <span class="brand-sub">LOCAL WORKSPACE</span>
+          </span>
+        </div>
+        <button type="button" id="nav-toggle" class="icon-button" aria-label="工作室导航" aria-controls="sidebar-content" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#menu"></use></svg>
+        </button>
+      </div>
+      <div id="sidebar-content">
+        <button type="button" id="workspace" class="ws-btn" title="切换工作区" aria-expanded="false">
+          <span class="ws-icon" aria-hidden="true"><svg class="icon"><use href="assets/icons.svg#folder"></use></svg></span>
+          <span class="workspace-text"><span class="label">工作区</span><span id="workspace-name">正在加载…</span></span>
+          <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+        </button>
+        <button id="new-room" type="button">
+          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#plus"></use></svg>
+          新建讨论室
+        </button>
+        <div class="room-nav">
+          <div class="label" id="rooms-label">讨论室</div>
+          <ul id="rooms" aria-labelledby="rooms-label"></ul>
+        </div>
+        <div class="utility-nav">
+          <button type="button" class="nav" data-view="coding">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
+            <span>代码协作</span>
+            <span id="coding-nav-badge" class="nav-badge hidden">0</span>
+          </button>
+          <button type="button" class="nav" data-view="memory"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#layers"></use></svg>记忆面板</button>
+          <button type="button" class="nav" data-view="conclusions"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>讨论结论</button>
+          <button type="button" class="nav" data-view="trash"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#trash"></use></svg>回收站</button>
+          <button type="button" class="nav" data-view="settings"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#settings"></use></svg>设置</button>
+        </div>
+      </div>
     </nav>
-    <main>
-      <section id="view-chat" class="view">
-        <div id="agents-bar"></div>
+    <main data-view="chat">
+      <header id="topbar">
+        <div class="page-heading">
+          <h1 id="page-title">讨论室</h1>
+          <div id="room-mode" class="muted" role="status"></div>
+        </div>
+        <div class="global-controls" aria-label="工作区状态与控制">
+          <span id="procs" class="status-pill" data-state="idle">运行中 0</span>
+          <button type="button" id="perm-btn" class="perm-pill" data-permission="read-only" aria-expanded="false" title="切换对话权限级别（只读 / 修改 / 完全）">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#shield"></use></svg>
+            <span id="perm-label">只读</span>
+            <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+          </button>
+          <label class="web-switch" title="仅对 Claude 和 Codex 生效">
+            <span>联网</span>
+            <input type="checkbox" id="web-toggle" role="switch" aria-label="联网（仅对 Claude 和 Codex 生效）">
+          </label>
+          <button type="button" id="theme-toggle" class="icon-button theme-btn" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+            <svg class="icon icon-sun" aria-hidden="true"><use href="assets/icons.svg#sun"></use></svg>
+            <svg class="icon icon-moon" aria-hidden="true"><use href="assets/icons.svg#moon"></use></svg>
+          </button>
+          <button type="button" id="stop-all" class="danger">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>
+            全部停止
+          </button>
+        </div>
+      </header>
+      <aside id="room-details" aria-labelledby="participants-title">
+        <div class="participants-heading">
+          <h2 id="participants-title">参与者</h2>
+          <button type="button" id="participants-toggle" class="icon-button" aria-label="参与者和讨论进度" aria-controls="participants-content" aria-expanded="false">
+            <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+          </button>
+        </div>
+        <div id="participants-content">
+          <div id="agents-bar"></div>
+          <section id="discussion-progress" class="hidden" aria-labelledby="progress-title">
+            <h2 id="progress-title">讨论进度</h2>
+            <ol id="progress-steps" aria-label="讨论轮次"></ol>
+            <p id="progress-caption" class="muted"></p>
+          </section>
+          <section id="room-coding-card" class="hidden" aria-labelledby="room-coding-title">
+            <div class="room-coding-head">
+              <h2 id="room-coding-title">代码协作</h2>
+              <span id="room-coding-badge" class="coding-status-pill"></span>
+            </div>
+            <p id="room-coding-prompt" class="room-coding-prompt"></p>
+            <div id="room-coding-agents" class="room-coding-agents"></div>
+            <button type="button" id="room-coding-open" class="room-coding-btn">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
+              查看 Diff 与合并
+            </button>
+          </section>
+        </div>
+      </aside>
+      <section id="view-chat" class="view" aria-label="讨论室消息">
         <div id="messages"></div>
-        <form id="composer">
-          <input id="input" autocomplete="off" placeholder="@claude @codex @agy @全部，或直接发言随机分配；/讨论 问题 轮数=3">
-          <button type="submit">发送</button>
-          <button type="button" id="stop">停止</button>
-        </form>
-        <div id="hint" class="muted"></div>
+        <div id="empty-chat" class="hidden">
+          <div class="empty-orb" aria-hidden="true">
+            <svg class="icon"><use href="assets/icons.svg#studio"></use></svg>
+          </div>
+          <h2 id="empty-chat-title"></h2>
+          <p id="empty-chat-hint" class="muted"></p>
+          <button type="button" id="empty-new-room" class="primary">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#plus"></use></svg>
+            新建讨论室
+          </button>
+        </div>
+        <div id="composer-area">
+          <button type="button" id="jump-latest" class="hidden">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+            跳到最新
+          </button>
+          <form id="composer">
+            <textarea id="input" rows="2" autocomplete="off" aria-label="消息" placeholder="输入消息，用 @ 指定 AI，/讨论 评议方案，或点击「协作写代码」开始编码…"></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-shortcuts">
+                <button type="button" id="composer-model" class="composer-model" aria-label="输入栏模型设置" aria-expanded="false">
+                  <img class="agent-avatar" src="assets/antigravity.png" alt="">
+                  <span class="composer-model-agent">Antigravity</span>
+                  <span class="composer-model-name">默认模型</span>
+                  <span class="composer-model-effort" hidden></span>
+                  <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
+                </button>
+                <button type="button" class="key-button" id="mention-shortcut">@ 提及</button>
+                <button type="button" class="key-button" id="discussion-shortcut">/讨论</button>
+                <button type="button" class="key-button key-button-code" id="coding-shortcut">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#code"></use></svg>
+                  协作写代码
+                </button>
+              </div>
+              <div class="composer-actions">
+                <button type="button" id="stop">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>
+                  停止
+                </button>
+                <button type="submit" class="primary" id="send">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#send"></use></svg>
+                  发送
+                </button>
+              </div>
+            </div>
+          </form>
+          <div id="hint" class="muted"></div>
+        </div>
       </section>
-      <section id="view-memory" class="view hidden"></section>
-      <section id="view-conclusions" class="view hidden"></section>
-      <section id="view-trash" class="view trash-view hidden"></section>
-      <section id="view-settings" class="view hidden"></section>
+      <section id="view-coding" class="view utility-view hidden" aria-labelledby="page-title"></section>
+      <section id="view-memory" class="view utility-view hidden" aria-labelledby="page-title"></section>
+      <section id="view-conclusions" class="view utility-view hidden" aria-labelledby="page-title"></section>
+      <section id="view-trash" class="view utility-view trash-view hidden" aria-labelledby="page-title"></section>
+      <section id="view-settings" class="view utility-view hidden" aria-labelledby="page-title"></section>
     </main>
   </div>
-  <dialog id="confirm-dialog" class="confirm-dialog"></dialog>
+  <template id="room-welcome">
+    <div class="room-welcome">
+      <div class="welcome-orb" aria-hidden="true">
+        <div class="welcome-avatars">
+          <img src="assets/claude.png" alt="">
+          <img src="assets/codex.png" alt="">
+          <img src="assets/antigravity.png" alt="">
+        </div>
+      </div>
+      <h2>开始讨论或协作写代码</h2>
+      <p class="muted">输入 @ 点名特定 AI 接力回答，用 /讨论 开启三方方案互评，或发起串行 / 并行 git worktree 协作编码。</p>
+      <div class="welcome-chips">
+        <button type="button" class="welcome-chip" data-insert="@claude "><img src="assets/claude.png" alt="">@claude</button>
+        <button type="button" class="welcome-chip" data-insert="@codex "><img src="assets/codex.png" alt="">@codex</button>
+        <button type="button" class="welcome-chip" data-insert="@agy "><img src="assets/antigravity.png" alt="">@agy</button>
+        <button type="button" class="welcome-chip" data-insert="/讨论 "><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#spark"></use></svg>/讨论 评议方案</button>
+        <button type="button" class="welcome-chip welcome-chip-accent" data-action="coding"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#code"></use></svg>协作写代码</button>
+      </div>
+    </div>
+  </template>
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title"></dialog>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <script src="vendor/markdown-it.umd.min.js"></script>
   <script src="dropdown.js"></script>
   <script src="autocomplete.js"></script>
+  <script src="markdown.js"></script>
+  <script src="model-menu.js"></script>
+  <script src="coding.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

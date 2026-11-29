@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -61,12 +64,25 @@ def _msg(row) -> dict:
     return m
 
 
+def _locked(fn):
+    """串行化同一 SQLite 连接上的跨线程访问（FastAPI 同步路由在线程池运行，异步任务在事件循环线程运行）。"""
+    @functools.wraps(fn)
+    def wrapper(self: Store, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class Store:
-    """所有方法都在事件循环线程里同步调用；SQLite 操作很快，不另开线程。"""
+    """线程安全的 SQLite 存储：通过可重入锁串行化事件循环线程与 FastAPI 线程池的并发读写。"""
 
     def __init__(self, path: Path):
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=10.0)
         self.db.row_factory = sqlite3.Row
+        with contextlib.suppress(sqlite3.Error):
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
         self._migrate()
         self.db.commit()
@@ -134,6 +150,7 @@ class Store:
         d["native_memory"] = {"enabled": nm["enabled"], "item_ids": nm["item_ids"]}
         return d
 
+    @_locked
     def create_room(self, name: str, native_memory: dict | None = None) -> dict:
         nm = self._parse_native_memory(native_memory)
         cur = self.db.execute(
@@ -143,19 +160,23 @@ class Store:
         self.db.commit()
         return self.get_room(cur.lastrowid)
 
+    @_locked
     def get_room(self, room_id: int) -> dict | None:
         row = self.db.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
         return self._room_dict(row) if row else None
 
+    @_locked
     def list_rooms(self) -> list[dict]:
-        return [self._room_dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id")]
+        return [self._room_dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id").fetchall()]
 
+    @_locked
     def get_room_native_memory(self, room_id: int) -> dict:
         row = self.db.execute("SELECT native_memory_json FROM rooms WHERE id=?", (room_id,)).fetchone()
         if not row:
             return {"enabled": False, "item_ids": [], "sent": {}}
         return self._parse_native_memory(row["native_memory_json"])
 
+    @_locked
     def update_room_native_memory(self, room_id: int, *, enabled: bool | None = None,
                                   item_ids: list[str] | None = None,
                                   sent: dict[str, str] | None = None) -> dict:
@@ -177,6 +198,7 @@ class Store:
         self.db.commit()
         return cur
 
+    @_locked
     def delete_room(self, room_id: int) -> int:
         """删掉讨论室及其消息、各 AI 会话状态与写代码临时会话记录，返回删掉的消息数。"""
         n = self.db.execute("DELETE FROM messages WHERE room_id=?", (room_id,)).rowcount
@@ -186,13 +208,15 @@ class Store:
         self.db.commit()
         return n
 
+    @_locked
     def export_room(self, room_id: int) -> dict:
         """讨论室的全部数据（删除前备份到回收站用）：{room, messages, agent_state:{agent: 状态}}。"""
-        rows = self.db.execute("SELECT * FROM messages WHERE room_id=? ORDER BY id", (room_id,))
-        states = self.db.execute("SELECT * FROM agent_state WHERE room_id=?", (room_id,))
+        rows = self.db.execute("SELECT * FROM messages WHERE room_id=? ORDER BY id", (room_id,)).fetchall()
+        states = self.db.execute("SELECT * FROM agent_state WHERE room_id=?", (room_id,)).fetchall()
         return {"room": self.get_room(room_id), "messages": [_msg(r) for r in rows],
                 "agent_state": {r["agent"]: {k: r[k] for k in STATE_FIELDS} for r in states}}
 
+    @_locked
     def import_room(self, data: dict, name: str) -> dict:
         """按 export_room 的格式新建讨论室（新 id），在一个事务里插入消息与各 AI 会话状态；
         last_seen 换算成新消息 id（指向同一条消息）。返回新讨论室。"""
@@ -231,6 +255,7 @@ class Store:
                      float(st.get("mem_seen") or 0), str(st.get("usage_json") or "{}")))
         return self.get_room(rid)
 
+    @_locked
     def add_coding_session(self, room_id: int, task_id: str, agent: str, session_id: str) -> None:
         if not session_id:
             return
@@ -241,13 +266,15 @@ class Store:
         )
         self.db.commit()
 
+    @_locked
     def list_coding_sessions(self, room_id: int) -> list[dict]:
         rows = self.db.execute(
             "SELECT room_id, task_id, agent, session_id, created FROM coding_sessions WHERE room_id=? ORDER BY id",
             (room_id,),
-        )
+        ).fetchall()
         return [dict(r) for r in rows]
 
+    @_locked
     def session_in_use(self, session_id: str) -> bool:
         """有讨论室的某个 AI（或写代码临时会话）正在用这个会话 ID。"""
         if self.db.execute("SELECT 1 FROM agent_state WHERE session_id=? LIMIT 1",
@@ -256,11 +283,13 @@ class Store:
         return self.db.execute("SELECT 1 FROM coding_sessions WHERE session_id=? LIMIT 1",
                                (session_id,)).fetchone() is not None
 
+    @_locked
     def count_messages(self, room_id: int) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM messages WHERE room_id=?",
                                    (room_id,)).fetchone()[0])
 
     # 消息
+    @_locked
     def add_message(self, room_id: int, author: str, kind: str, content: str,
                     status: str = "done", meta: dict | None = None) -> dict:
         now = time.time()
@@ -274,10 +303,12 @@ class Store:
         return {"id": cur.lastrowid, "room_id": room_id, "author": author, "kind": kind,
                 "content": content, "created": now, "status": status, "meta": meta}
 
+    @_locked
     def get_message(self, message_id: int) -> dict | None:
         row = self.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         return _msg(row) if row else None
 
+    @_locked
     def update_message(self, message_id: int, *, content: str | None = None, kind: str | None = None,
                        status: str | None = None, meta: dict | None = None) -> dict:
         """原位更新（只改给出的字段），返回更新后的消息。"""
@@ -291,6 +322,7 @@ class Store:
             self.db.commit()
         return self.get_message(message_id)
 
+    @_locked
     def first_streaming_id(self, room_id: int, exclude: int | None = None) -> int | None:
         """该讨论室最早一条还在回复中的消息 id（可排除自己的预留行）。"""
         row = self.db.execute(
@@ -298,6 +330,7 @@ class Store:
             (room_id, exclude if exclude is not None else -1)).fetchone()
         return row[0]
 
+    @_locked
     def finish_stale_streaming(self) -> int:
         """启动时收尾上次遗留的 streaming 行和运行中的写代码任务。"""
         cur = self.db.execute(
@@ -321,6 +354,7 @@ class Store:
         self.db.commit()
         return n
 
+    @_locked
     def messages(self, room_id: int, after: int = 0, limit: int = 1000, before: int = 0) -> list[dict]:
         lim = max(1, min(1000, int(limit or 1000)))
         if before > 0:
@@ -338,9 +372,10 @@ class Store:
         rows = self.db.execute(
             "SELECT * FROM messages WHERE room_id=? AND id>? ORDER BY id LIMIT ?",
             (room_id, after, lim),
-        )
+        ).fetchall()
         return [_msg(r) for r in rows]
 
+    @_locked
     def recent_chats(self, room_id: int, after: int, upto: int | None = None,
                      exclude_author: str | None = None, limit: int = 200) -> tuple[list[dict], int]:
         """after < id <= upto 的已完成聊天消息（kind='chat'、status='done'，可排除某作者）：
@@ -352,6 +387,7 @@ class Store:
         total = self.db.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", args).fetchone()[0]
         return [_msg(r) for r in reversed(rows)], int(total)
 
+    @_locked
     def last_message_id(self, room_id: int) -> int:
         row = self.db.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE room_id=?", (room_id,)
@@ -359,6 +395,7 @@ class Store:
         return int(row[0])
 
     # 各 AI 在各讨论室的会话状态
+    @_locked
     def agent_state(self, room_id: int, agent: str) -> dict:
         row = self.db.execute(
             "SELECT * FROM agent_state WHERE room_id=? AND agent=?", (room_id, agent)
@@ -369,6 +406,7 @@ class Store:
         keys = set(row.keys())
         return {k: (row[k] if k in keys else "{}") for k in STATE_FIELDS}
 
+    @_locked
     def update_agent_state(self, room_id: int, agent: str, **fields) -> None:
         state = self.agent_state(room_id, agent)
         state.update({k: v for k, v in fields.items() if k in STATE_FIELDS})
@@ -381,13 +419,15 @@ class Store:
         self.db.commit()
 
     # 设置
+    @_locked
     def get_settings(self) -> dict:
         settings = default_settings()
-        for row in self.db.execute("SELECT key, value FROM settings"):
+        for row in self.db.execute("SELECT key, value FROM settings").fetchall():
             if row["key"] in settings:
                 settings[row["key"]] = json.loads(row["value"])
         return settings
 
+    @_locked
     def update_settings(self, patch: dict) -> dict:
         allowed = default_settings()
         for k, v in patch.items():
@@ -399,6 +439,7 @@ class Store:
         self.db.commit()
         return self.get_settings()
 
+    @_locked
     def close(self) -> None:
         try:
             self.db.close()
@@ -427,6 +468,7 @@ class Store:
             d["diff_text"] = row["diff_text"]
         return d
 
+    @_locked
     def _task_dict(self, row, include_diff: bool = False) -> dict:
         order = {a: i for i, a in enumerate(AGENTS)}
         cands = self.db.execute(
@@ -464,6 +506,7 @@ class Store:
             "candidates": items,
         }
 
+    @_locked
     def create_coding_task(self, *, task_id: str, room_id: int, mode: str, prompt: str,
                            agents: list[str], roles: dict[str, str] | None = None,
                            agent_prompts: dict[str, str] | None = None,
@@ -485,10 +528,12 @@ class Store:
         self.db.commit()
         return self.get_coding_task(task_id)
 
+    @_locked
     def get_coding_task(self, task_id: str, include_diff: bool = True) -> dict | None:
         row = self.db.execute("SELECT * FROM coding_tasks WHERE id=?", (task_id,)).fetchone()
         return self._task_dict(row, include_diff=include_diff) if row else None
 
+    @_locked
     def list_coding_tasks(self, room_id: int | None = None, limit: int = 50) -> list[dict]:
         if room_id is not None:
             rows = self.db.execute(
@@ -501,6 +546,7 @@ class Store:
             ).fetchall()
         return [self._task_dict(r, include_diff=False) for r in rows]
 
+    @_locked
     def update_coding_task(self, task_id: str, **fields) -> dict | None:
         allowed = ("status", "base_ref", "base_branch", "summary", "error")
         sets = {k: v for k, v in fields.items() if k in allowed}
@@ -512,6 +558,7 @@ class Store:
         self.db.commit()
         return self.get_coding_task(task_id, include_diff=False)
 
+    @_locked
     def upsert_coding_candidate(self, task_id: str, agent: str, **fields) -> None:
         row = self.db.execute(
             "SELECT * FROM coding_candidates WHERE task_id=? AND agent=?", (task_id, agent)
@@ -541,6 +588,7 @@ class Store:
         )
         self.db.commit()
 
+    @_locked
     def delete_room_coding_tasks(self, room_id: int) -> None:
         ids = [r["id"] for r in self.db.execute("SELECT id FROM coding_tasks WHERE room_id=?", (room_id,)).fetchall()]
         for tid in ids:

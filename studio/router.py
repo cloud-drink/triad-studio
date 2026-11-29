@@ -34,12 +34,15 @@ def random_order(mode: str, rng: random.Random | None = None) -> list[str]:
 
 
 def plan_recipients(
-    text: str, mode: str, rng: random.Random | None = None
+    text: str, mode: str = "claude", rng: random.Random | None = None
 ) -> tuple[list[str], bool]:
-    """返回 (回复顺序, 是否随机抽签)。"""
+    """返回 (回复顺序, 是否随机抽签)。
+    用户显式 @ 时按点名发送；否则若 mode 是具体 AI 名称（如默认的 claude），直接交由该主理 AI。"""
     mentioned = parse_mentions(text)
     if mentioned:
         return mentioned, False
+    if mode in AGENTS:
+        return [mode], False
     return random_order(mode, rng), True
 
 

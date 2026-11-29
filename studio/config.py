@@ -55,10 +55,11 @@ CLI_PATHS = {
 }
 
 DEFAULT_SETTINGS: dict = {
+    "default_agent": "claude",  # 日常不点名时默认由哪位 AI 主理（可在设置里修改）
     "summarizer": "claude",
     "discussion_rounds": 3,
     "max_ai_hops": 4,
-    "random_mode": "multi",  # multi：随机 1-3 个；single：只随机 1 个
+    "random_mode": "multi",  # 兼容旧配置键
     "web_search": True,
     "permission_mode": "read-only",  # read-only（只读）| edit（修改）| full（完全）
     "auto_split_rules": True,  # 规则文件（AGENTS.md / CLAUDE.md）超 20KB 时自动无损拆分并留备份

@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import aclosing
+from pathlib import Path
 
 from ..config import CLI_PATHS
+from ..mcp_install import MCP_SERVER_NAME, agy_bus_server
 from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
@@ -146,6 +148,11 @@ class AntigravityAdapter(AgentAdapter):
         if method == "session/request_permission":
             if self._interrupted:
                 return {"outcome": {"outcome": "cancelled"}}
+            # 放行工作室内 triad_bus 消息传递与只读工具，不将其误判为越权写操作
+            tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+            title = str(tc.get("title") or tc.get("name") or "")
+            if MCP_SERVER_NAME in title or any(k in title for k in ("list_peers", "send_message", "read_message", "read_conclusion")):
+                return permission_answer(params.get("options") or [], permission="edit")
             if not self.writable:
                 if self._prompt_active and params.get("sessionId") == self.session_id and not self._permission_denied:
                     self._permission_denied = True
@@ -173,7 +180,14 @@ class AntigravityAdapter(AgentAdapter):
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
                                    "terminal": False}})
         can_load = bool(((init or {}).get("agentCapabilities") or {}).get("loadSession"))
-        base = {"cwd": str(self.workspace), "mcpServers": []}
+        mcp_servers = []
+        if isinstance(self.bus_config, dict) and self.bus_config.get("sock") and self.bus_config.get("room_id") is not None:
+            mcp_servers = [agy_bus_server(
+                sock_path=Path(self.bus_config["sock"]),
+                room_id=int(self.bus_config["room_id"]),
+                agent="antigravity",
+            )]
+        base = {"cwd": str(self.workspace), "mcpServers": mcp_servers}
         res, loaded = None, False
         if self.session_id and can_load:
             try:  # 成功的结果可以是 null，所以用 loaded 标记而不是看 res

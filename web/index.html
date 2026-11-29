@@ -54,6 +54,15 @@
           <div class="label" id="rooms-label">讨论室</div>
           <ul id="rooms" aria-labelledby="rooms-label"></ul>
         </div>
+        <div class="bus-peers-nav" id="desktop-bus-box" aria-label="外部桌面在线会话">
+          <div class="bus-peers-head">
+            <span class="label">外部桌面端</span>
+            <span class="bus-peers-dot" id="bus-peers-count">0</span>
+          </div>
+          <div id="desktop-peers-list" class="desktop-peers-list">
+            <div class="desktop-peers-empty">未连接 · 设置可一键注册 MCP</div>
+          </div>
+        </div>
         <div class="utility-nav">
           <button type="button" class="nav" data-view="coding">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#git-branch"></use></svg>
@@ -65,11 +74,17 @@
             <span>扩展中心</span>
             <span id="extensions-nav-badge" class="nav-badge hidden">0</span>
           </button>
-          <button type="button" class="nav" data-view="memory"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#layers"></use></svg>记忆面板</button>
           <button type="button" class="nav" data-view="conclusions"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>讨论结论</button>
           <button type="button" class="nav" data-view="trash"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#trash"></use></svg>回收站</button>
           <button type="button" class="nav" data-view="settings"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#settings"></use></svg>设置</button>
         </div>
+        <section class="quota-dock" id="quota-dock" aria-label="三家订阅配额与今日用量">
+          <div class="quota-dock-head">
+            <span class="label">配额与用量</span>
+            <button type="button" id="quota-refresh-btn" class="quota-refresh-btn" title="刷新三家订阅配额（零 Token）" aria-label="刷新配额">刷新</button>
+          </div>
+          <div id="quota-list" class="quota-list"></div>
+        </section>
       </div>
       <div id="resize-left" class="rail-resizer rail-resizer-left" role="separator" aria-orientation="vertical" aria-label="调整左侧边栏宽度（双击恢复默认）" title="拖动调整宽度，双击恢复默认"></div>
     </nav>
@@ -113,9 +128,14 @@
             <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
           </button>
         </div>
-        <div id="participants-content" class="inspector-stack">
-          <!-- 1. Environment -->
-          <section class="insp-section" id="insp-env" aria-label="工作区环境">
+        <div class="insp-tabs-bar" id="insp-tabs" role="tablist" aria-label="工作区侧栏视图">
+          <button type="button" class="insp-tab active" data-insp-tab="status" role="tab" aria-selected="true">状态</button>
+          <button type="button" class="insp-tab" data-insp-tab="changes" role="tab" aria-selected="false">改动</button>
+          <button type="button" class="insp-tab" data-insp-tab="files" role="tab" aria-selected="false">文件</button>
+        </div>
+        <div id="participants-content" class="inspector-stack" data-active-tab="status">
+          <!-- 1. Environment (Tab: changes) -->
+          <section class="insp-section" id="insp-env" data-tab-panel="changes" aria-label="工作区环境">
             <div class="insp-head">
               <h2 class="insp-title">环境</h2>
               <button type="button" id="insp-settings-btn" class="icon-button insp-head-btn" title="打开工作室设置" aria-label="打开工作室设置">
@@ -138,7 +158,7 @@
                 <span class="insp-env-primary">联网搜索</span>
                 <input type="checkbox" id="web-toggle" role="switch" aria-label="联网搜索（仅对 Claude 和 Codex 生效）">
               </label>
-              <button type="button" id="insp-rules-row" class="insp-env-row insp-env-btn hidden" title="查看规则文件体积、自动拆分记录与一键还原备份">
+              <button type="button" id="insp-rules-row" class="insp-env-row insp-env-btn" title="查看规则文件体积、自动拆分记录与一键还原备份">
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>
                 <span class="insp-env-primary" id="insp-rules-label">规则文件</span>
                 <span class="insp-rules-badge" id="insp-rules-badge"></span>
@@ -146,8 +166,8 @@
             </div>
           </section>
 
-          <!-- 2. Agents -->
-          <section class="insp-section" id="insp-agents" aria-label="参与者">
+          <!-- 2. Agents (Tab: status) -->
+          <section class="insp-section" id="insp-agents" data-tab-panel="status" aria-label="参与者">
             <div class="insp-head">
               <h2 class="insp-title">参与者</h2>
               <span class="insp-head-meta">点击查看上下文</span>
@@ -155,8 +175,8 @@
             <div id="agents-bar"></div>
           </section>
 
-          <!-- 3. Context Breakdown (Claude Desktop Inspector style) -->
-          <section class="insp-section" id="insp-context" aria-label="上下文窗口">
+          <!-- 3. Context Breakdown (Tab: status) -->
+          <section class="insp-section" id="insp-context" data-tab-panel="status" aria-label="上下文窗口">
             <div class="insp-head">
               <h2 class="insp-title">上下文</h2>
               <div class="insp-agent-tabs" id="insp-ctx-tabs" role="tablist" aria-label="选择要查看的 AI 上下文">
@@ -187,8 +207,19 @@
             </div>
           </section>
 
-          <!-- 4. Extensions / MCP & Room Native Memory -->
-          <section class="insp-section insp-section-compact" id="insp-extensions" aria-label="扩展与原生记忆">
+          <!-- 3.5 Live MCP Bus Flights (Tab: status) -->
+          <section class="insp-section" id="insp-bus" data-tab-panel="status" aria-label="跨端消息传递">
+            <div class="insp-head">
+              <h2 class="insp-title">跨端传递</h2>
+              <span class="insp-head-meta" id="insp-bus-meta">MCP 在线</span>
+            </div>
+            <div id="insp-bus-feed" class="insp-bus-feed">
+              <div class="insp-empty-line">暂无跨端传递（AI 协作时通过 triad_bus 发送）</div>
+            </div>
+          </section>
+
+          <!-- 4. Extensions / MCP & Room Native Memory (Tab: status) -->
+          <section class="insp-section insp-section-compact" id="insp-extensions" data-tab-panel="status" aria-label="扩展与原生记忆">
             <button type="button" id="insp-native-mem-row" class="insp-nav-row" title="为当前讨论室手动选择只读导入外部原生记忆（不会写回原生记忆目录）">
               <span class="insp-nav-label">原生记忆（只读）</span>
               <span class="insp-nav-meta" id="insp-native-mem-meta">未导入</span>
@@ -201,8 +232,8 @@
             </button>
           </section>
 
-          <!-- 5. Outputs & Discussion Progress -->
-          <section class="insp-section" id="insp-outputs" aria-label="产出与讨论结论">
+          <!-- 5. Outputs & Discussion Progress (Tab: status) -->
+          <section class="insp-section" id="insp-outputs" data-tab-panel="status" aria-label="产出与讨论结论">
             <div class="insp-head">
               <h2 class="insp-title">产出与结论</h2>
               <button type="button" id="insp-all-conclusions" class="insp-head-link">全部</button>
@@ -215,8 +246,8 @@
             <div id="insp-conclusions" class="insp-outputs-list"></div>
           </section>
 
-          <!-- 6. Workspace Changes & Coding -->
-          <section class="insp-section" id="insp-changes" aria-label="工作区改动">
+          <!-- 6. Workspace Changes & Coding (Tab: changes) -->
+          <section class="insp-section" id="insp-changes" data-tab-panel="changes" aria-label="工作区改动">
             <div class="insp-head">
               <h2 class="insp-title">代码改动</h2>
               <span class="insp-head-meta" id="insp-changes-files"></span>
@@ -239,6 +270,20 @@
                 查看 Diff 与合并
               </button>
             </section>
+          </section>
+
+          <!-- 7. Workspace Files & Rules Direct View (Tab: files) -->
+          <section class="insp-section" id="insp-files" data-tab-panel="files" aria-label="项目关键文档与文件">
+            <div class="insp-head">
+              <h2 class="insp-title">规则与核心文档</h2>
+              <button type="button" id="insp-files-refresh" class="insp-head-link">刷新</button>
+            </div>
+            <div id="insp-pinned-files" class="insp-file-list"></div>
+            <div class="insp-head insp-head-sub">
+              <h2 class="insp-title" id="insp-files-dir-label">工作区文件</h2>
+              <button type="button" id="insp-files-up" class="insp-head-link hidden">上级</button>
+            </div>
+            <div id="insp-dir-files" class="insp-file-list"></div>
           </section>
         </div>
       </aside>
@@ -318,7 +363,7 @@
         </div>
       </div>
       <h2>开始讨论或协作写代码</h2>
-      <p class="muted">输入 @ 点名特定 AI 接力回答，用 /讨论 开启三方方案互评，或发起串行 / 并行 git worktree 协作编码。</p>
+      <p class="muted">默认由主理 AI（可在设置中切换）直接应答，需要协作时会通过 MCP 自主传话；也可 @ 指定同伴，或用 /讨论 开启三方方案互评。</p>
       <div class="welcome-chips">
         <button type="button" class="welcome-chip" data-insert="@claude "><img src="assets/claude.png" alt="">@claude</button>
         <button type="button" class="welcome-chip" data-insert="@codex "><img src="assets/codex.png" alt="">@codex</button>
@@ -337,6 +382,7 @@
   <script src="model-menu.js"></script>
   <script src="coding.js"></script>
   <script src="extensions.js"></script>
+  <script src="workbench.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

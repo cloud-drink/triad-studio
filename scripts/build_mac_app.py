@@ -24,6 +24,19 @@ APP_NAME = "AI 脑力工作室"
 BUNDLE_ID = "local.ai-brain-studio.desktop"
 EXEC_NAME = "AIStudio"
 
+WIDGET_EXT_NAME = "AIBusWidgetExtension"
+WIDGET_BUNDLE_ID = f"{BUNDLE_ID}.widget"
+
+WIDGET_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+</dict>
+</plist>
+"""
+
 ICON_SWIFT = r"""
 import Cocoa
 
@@ -126,7 +139,60 @@ def build_icns(dest_icns: Path) -> None:
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(dest_icns)], check=True)
 
 
-def build_app(python_path: str, install: bool = False) -> Path:
+def _sdk_path() -> str:
+    return subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+
+
+def _build_widget_extension(plugins_dir: Path, icon_path: Path) -> Path:
+    """编译原生 macOS WidgetKit 扩展 (.appex)，支持「右键桌面 → 编辑小组件」添加。"""
+    appex = plugins_dir / f"{WIDGET_EXT_NAME}.appex"
+    contents = appex / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    macos.mkdir(parents=True)
+    resources.mkdir(parents=True)
+
+    sdk = _sdk_path()
+    widget_src = ROOT / "desktop" / f"{WIDGET_EXT_NAME}.swift"
+    widget_bin = macos / WIDGET_EXT_NAME
+    subprocess.run(
+        [
+            "swiftc", "-O", "-parse-as-library",
+            "-target", "arm64-apple-macos14.0",
+            "-sdk", sdk,
+            "-framework", "WidgetKit",
+            "-framework", "SwiftUI",
+            "-framework", "AppIntents",
+            "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+            str(widget_src), "-o", str(widget_bin),
+        ],
+        check=True,
+    )
+    shutil.copy2(icon_path, resources / "AppIcon.icns")
+
+    ext_plist = {
+        "CFBundleDevelopmentRegion": "zh_CN",
+        "CFBundleDisplayName": "AI 总线小组件",
+        "CFBundleName": "AI 总线小组件",
+        "CFBundleExecutable": WIDGET_EXT_NAME,
+        "CFBundleIdentifier": WIDGET_BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundlePackageType": "XPC!",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleVersion": "1",
+        "CFBundleIconFile": "AppIcon",
+        "CFBundleSupportedPlatforms": ["MacOSX"],
+        "LSMinimumSystemVersion": "14.0",
+        "NSExtension": {
+            "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+        },
+    }
+    with open(contents / "Info.plist", "wb") as f:
+        plistlib.dump(ext_plist, f)
+    return appex
+
+
+def build_app(python_path: str, install: bool = False, sign_identity: str = "-") -> Path:
     dist_dir = ROOT / "dist"
     dist_dir.mkdir(exist_ok=True)
     app_bundle = dist_dir / f"{APP_NAME}.app"
@@ -136,22 +202,36 @@ def build_app(python_path: str, install: bool = False) -> Path:
     contents = app_bundle / "Contents"
     macos = contents / "MacOS"
     resources = contents / "Resources"
+    plugins = contents / "PlugIns"
     macos.mkdir(parents=True)
     resources.mkdir(parents=True)
+    plugins.mkdir(parents=True)
 
-    # 1. 编译原生 Swift Cocoa + WKWebView 主程序
+    sdk = _sdk_path()
+
+    # 1. 编译主应用 Swift Cocoa + WKWebView + WidgetKit
     swift_src = ROOT / "desktop" / "StudioApp.swift"
     bin_path = macos / EXEC_NAME
     subprocess.run(
-        ["swiftc", "-O", "-framework", "Cocoa", "-framework", "WebKit", str(swift_src), "-o", str(bin_path)],
+        [
+            "swiftc", "-O",
+            "-target", "arm64-apple-macos14.0",
+            "-sdk", sdk,
+            "-framework", "Cocoa", "-framework", "WebKit", "-framework", "WidgetKit",
+            str(swift_src), "-o", str(bin_path),
+        ],
         check=True,
     )
 
     # 2. 生成原生 .icns 应用图标
-    build_icns(resources / "AppIcon.icns")
+    icon_file = resources / "AppIcon.icns"
+    build_icns(icon_file)
 
-    # 3. 写入 Info.plist 与 PkgInfo
-    plist = {
+    # 3. 编译并嵌入原生 macOS WidgetKit 桌面小组件扩展 (.appex)
+    appex = _build_widget_extension(plugins, icon_file)
+
+    # 4. 写入主应用 Info.plist 与 PkgInfo
+    plist: dict = {
         "CFBundleDevelopmentRegion": "zh_CN",
         "CFBundleDisplayName": APP_NAME,
         "CFBundleName": APP_NAME,
@@ -162,7 +242,7 @@ def build_app(python_path: str, install: bool = False) -> Path:
         "CFBundleShortVersionString": "1.0.0",
         "CFBundleVersion": "1",
         "CFBundleIconFile": "AppIcon",
-        "LSMinimumSystemVersion": "13.0",
+        "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "NSAppTransportSecurity": {
             "NSAllowsLocalNetworking": True,
@@ -174,26 +254,47 @@ def build_app(python_path: str, install: bool = False) -> Path:
         plistlib.dump(plist, f)
     (contents / "PkgInfo").write_text("APPL????", encoding="ascii")
 
-    # 本机 ad-hoc 签名，避免 macOS 报“应用已损坏”
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=False, capture_output=True)
+    # 5. 由内向外签名（WidgetKit 扩展必须带 app-sandbox entitlements）
+    with tempfile.NamedTemporaryFile("w", suffix=".entitlements", delete=False) as ef:
+        ef.write(WIDGET_ENTITLEMENTS)
+        ent_path = Path(ef.name)
+    try:
+        subprocess.run(
+            ["codesign", "--force", "--sign", sign_identity, "--entitlements", str(ent_path), str(appex)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(["codesign", "--force", "--sign", sign_identity, str(app_bundle)], check=True, capture_output=True)
+    finally:
+        ent_path.unlink(missing_ok=True)
 
     if install:
         target = Path("/Applications") / f"{APP_NAME}.app"
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(app_bundle, target)
-        print(f"已安装至：{target}")
+        # 清理旧的独立应用版小组件（已升级为原生 macOS WidgetKit 扩展）
+        old_widget = Path("/Applications") / "AI 总线小组件.app"
+        if old_widget.exists():
+            shutil.rmtree(old_widget)
+        # 向 macOS LaunchServices 与 PlugInKit 注册原生桌面小组件扩展
+        lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        subprocess.run([lsregister, "-f", str(target)], check=False, capture_output=True)
+        target_appex = target / "Contents" / "PlugIns" / f"{WIDGET_EXT_NAME}.appex"
+        subprocess.run(["pluginkit", "-a", str(target_appex)], check=False, capture_output=True)
+        subprocess.run(["pluginkit", "-e", "use", "-i", WIDGET_BUNDLE_ID], check=False, capture_output=True)
+        print(f"已安装主应用与原生 macOS 桌面小组件扩展至：{target}")
         return target
     print(f"已构建：{app_bundle}")
     return app_bundle
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="构建 AI 脑力工作室 macOS 桌面应用")
+    p = argparse.ArgumentParser(description="构建 AI 脑力工作室 macOS 桌面应用与原生 WidgetKit 桌面小组件")
     p.add_argument("--python", default=sys.executable, help="后端 Python 解释器路径")
-    p.add_argument("--install", action="store_true", help="同时安装到 /Applications/")
+    p.add_argument("--install", action="store_true", help="同时安装到 /Applications/ 并注册小组件扩展")
+    p.add_argument("--sign", default="-", help="codesign 签名身份（默认 ad-hoc '-'，若有免费 Apple Development 证书可传入）")
     args = p.parse_args()
-    build_app(args.python, install=args.install)
+    build_app(args.python, install=args.install, sign_identity=args.sign)
 
 
 if __name__ == "__main__":

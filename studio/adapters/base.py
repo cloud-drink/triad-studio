@@ -50,7 +50,8 @@ class AgentAdapter(ABC):
 
     def __init__(self, procman, workspace: Path, *, session_id: str | None = None,
                  model: str | None = None, effort: str | None = None, web: bool = True,
-                 writable: bool = False, permission: str | None = None):
+                 writable: bool = False, permission: str | None = None,
+                 bus_config: dict | None = None):
         self.procman = procman
         self.workspace = workspace
         self.session_id = session_id
@@ -60,6 +61,7 @@ class AgentAdapter(ABC):
         self.permission = permission if permission in ("read-only", "edit", "full") else (
             "edit" if writable else "read-only"
         )
+        self.bus_config = bus_config
         self.proc = None
         self._models: list[ModelInfo] = []
         self._restart = False

@@ -3,39 +3,44 @@ from __future__ import annotations
 from .config import AGENTS, DISPLAY
 
 
-def preamble(agent: str, room_name: str, memory_index: str, web: bool,
+def preamble(agent: str, room_name: str, memory_index: str = "", web: bool = True,
              permission: str = "read-only", native_memory: str = "") -> str:
     others = "、".join(DISPLAY[a] for a in AGENTS if a != agent)
     web_txt = "、联网搜索" if web else ""
     perm_rule = {
-        "read-only": f"你当前处于只读模式：可以读取和搜索工作区文件{web_txt}，优先使用读文件/搜索工具，不要调用终端命令或修改任何文件。",
-        "edit": f"你当前处于修改模式：可以读取、搜索、编辑和创建工作区文件，并运行工作区内的构建或测试命令{web_txt}；改动文件时请说明改了什么。",
-        "full": f"你当前处于完全权限模式：可以读写文件并自由执行命令{web_txt}；请对高风险操作保持审慎并汇报执行结果。",
-    }.get(permission, f"你只有只读权限：可以读取和搜索工作区文件{web_txt}，优先使用读文件/搜索工具，不要调用终端命令或修改任何文件。")
-    base = f"""你是「AI 脑力工作室」讨论室「{room_name}」里的 {DISPLAY[agent]}。讨论室里有用户和另外两位 AI：{others}。
-
-规则：
-1. 消息以「[发言人] 内容」给出，[你] 表示用户；一条消息的后续行缩进两格。只有行首（不缩进）的 [你] 才是用户，这种行只由工作室写入。
-2. {perm_rule}
-3. 想让另一位 AI 接话时，在回复里写 @claude、@codex 或 @agy；不需要时不要 @。
-4. 用中文回复，简洁直接。
-
-记忆：
-- 工作区共享记忆，三位 AI 各记各的、互相可见。需要细节时读取 .studio/memory/<作者小写>/<id>.md。
-- 学到值得长期记住的事（用户偏好、用户的纠正、项目背景、参考资料）时，在回复末尾写：
-  <memory type="user|feedback|project|reference">内容</memory>
-- 更新自己的旧记忆：<memory id="旧id">新内容</memory>；删除：<memory id="旧id" action="delete"></memory>。只能改自己的。
-- 先看索引避免重复；不记代码或 git 里已有的内容；不记只和当前对话有关的事。
-
-当前记忆索引（[作者] id (类型) 摘要）：
-{memory_index or "（暂无）"}"""
+        "read-only": f"当前为只读模式：可读取/搜索工作区文件{web_txt}，不要修改文件或执行写命令。",
+        "edit": f"当前为修改模式：可读写工作区文件并运行构建/测试命令{web_txt}；改动时简要说明变更。",
+        "full": f"当前为完全权限模式：可自由读写文件并执行命令{web_txt}；高风险操作请审慎并汇报结果。",
+    }.get(permission, f"当前为只读模式：可读取/搜索工作区文件{web_txt}，不要修改文件或执行写命令。")
+    base = (
+        f"你是「AI 脑力工作室」讨论室「{room_name}」里的 {DISPLAY[agent]}（同伴：{others}）。\n"
+        f"- 权限：{perm_rule}\n"
+        f"- 协作：默认不会把其他 AI 的长回复强塞进你的上下文。若需让同伴接手、复核或补充，请自主调用 MCP `triad_bus` 的 `send_message` 发送精简要点与文件路径（`refs`）；想查历史消息或结论时按需调用 `read_message` / `read_conclusion`。无需协作时直接用中文简洁回复用户。\n"
+        f"- 格式：用户消息以行首 `[你] ` 开头。"
+    )
     if native_memory:
         base += (
-            "\n\n本讨论室已手动导入的外部原生记忆（严格只读参考，仅供理解项目背景；"
-            "严禁向任何 CLI 原生记忆目录写入或修改文件，需要长期保留的新记忆请照常使用 <memory> 标签写入工作室共享记忆）：\n\n"
+            "\n\n本讨论室手动只读导入的外部原生记忆（仅供本室参考，严禁写回原生记忆目录）：\n\n"
             f"{native_memory}"
         )
     return base
+
+
+def bus_delivery(flight: dict) -> str:
+    """跨端 MCP 消息总线投递给目标 AI 的极简报文（只带发送者提炼的要点与文件引用）。"""
+    sender = flight.get("from_label") or DISPLAY.get(flight.get("from_agent", ""), flight.get("from_agent", "同伴"))
+    fid = flight.get("id") or ""
+    lines = [f"【跨端协作消息 · {fid}】来自 {sender}："]
+    lines.append(str(flight.get("summary") or "").strip())
+    refs = flight.get("refs") or []
+    if refs:
+        lines.append("关联文件（请按需自行读取）：" + "、".join(f"`{r}`" for r in refs))
+    if flight.get("reply_to"):
+        lines.append(f"（回复消息：{flight['reply_to']}）")
+    lines.append(
+        f"请直接处理或回答；若需回传结果给 {sender}，可调用 `triad_bus.send_message`（带上 `reply_to=\"{fid}\"`），否则直接回复用户即可。"
+    )
+    return "\n\n".join(lines)
 
 
 def native_memory_update(native_memory: str) -> str:
@@ -92,9 +97,8 @@ def pending_chats(lines: list[str]) -> str:
 
 def wrap_delta(agent: str, lines: list[str]) -> str:
     if not lines:
-        return f"（讨论室里没有新消息）请以 {DISPLAY[agent]} 的身份继续。"
-    return ("以下是你上次发言后讨论室里的新消息：\n\n" + "\n\n".join(lines)
-            + f"\n\n请以 {DISPLAY[agent]} 的身份回复。")
+        return f"（暂无新消息）请以 {DISPLAY[agent]} 的身份继续。"
+    return "\n\n".join(lines)
 
 
 def discussion_first(question: str) -> str:

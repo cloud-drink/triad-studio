@@ -82,37 +82,18 @@ def test_auto_split_lossless_idempotent_and_restore(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_memory_author_lightweight_receipt_and_mid_session_autosplit(tmp_path: Path):
+async def test_mid_session_autosplit_and_zero_self_memory(tmp_path: Path):
     ws = tmp_path / "ws"
     ws.mkdir()
 
     def script(agent: str, text: str) -> str:
-        if agent == "claude" and "记一下约定" in text:
-            return '收到，记下来了。\n<memory type="project">必须保留原文件备份</memory>'
         return f"[{agent}] 收到"
 
     st = Studio(ws, adapter_factory=fake_factory(script))
     try:
-        r = st.room(st.store.create_room("回执测试")["id"])
-        # 第 1 轮：Claude 写入一条记忆
+        r = st.room(st.store.create_room("自动拆分测试")["id"])
         await r.handle_user("@claude 请记一下约定")
-        mems = st.memory.list("claude")
-        assert len(mems) == 1
-        mid = mems[0]["id"]
-
-        # 第 2 轮：Claude 自己收到含 id 的轻量回执（但不回吐全文）；Codex 收到新记忆摘要
-        await r.handle_user("@claude @codex 确认一下")
-        claude_inputs = r.adapters["claude"].inputs
-        codex_inputs = r.adapters["codex"].inputs
-        assert len(claude_inputs) == 2
-        assert "你的记忆操作已落盘" in claude_inputs[1]
-        assert mid in claude_inputs[1]
-        assert "必须保留原文件备份" not in claude_inputs[1]  # 轻量回执不重复塞全文
-        assert mid in codex_inputs[0]
-
-        # 第 3 轮：Claude 未再写新记忆，不再重复发送回执
-        await r.handle_user("@claude 再问一句")
-        assert "你的记忆操作已落盘" not in claude_inputs[2]
+        assert st.memory.list("claude") == []
 
         # 中途 AGENTS.md 膨胀超 20KB：下轮发言前自动无损拆分并发系统提示
         (ws / "AGENTS.md").write_text(_big_agents_md(), encoding="utf-8")

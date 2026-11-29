@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from ..config import CLI_PATHS
+from ..mcp_install import STUDIO_MCP_TOOLS, write_claude_bus_config
 from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter, read_json_line, write_json
 
@@ -289,6 +291,15 @@ class ClaudeAdapter(AgentAdapter):
 
     def build_cmd(self) -> list[str]:
         perm = self.permission
+        bus_cfg_path = None
+        if isinstance(self.bus_config, dict) and self.bus_config.get("sock") and self.bus_config.get("room_id") is not None:
+            bus_cfg_path = write_claude_bus_config(
+                Path(self.bus_config["config_dir"]),
+                sock_path=Path(self.bus_config["sock"]),
+                room_id=int(self.bus_config["room_id"]),
+                agent="claude",
+            )
+        bus_tools = list(STUDIO_MCP_TOOLS) if bus_cfg_path else []
         cmd = [CLI_PATHS["claude"], "-p",
                "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--include-partial-messages"]
@@ -297,20 +308,22 @@ class ClaudeAdapter(AgentAdapter):
         elif perm == "edit":
             tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"] + (
                 ["WebSearch", "WebFetch"] if self.web else []
-            )
+            ) + bus_tools
             cmd += ["--permission-mode", "acceptEdits",
                     "--allowedTools", ",".join(tools),
                     "--setting-sources", "project,local",
                     "--strict-mcp-config"]
         else:
-            tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else [])
+            tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else []) + bus_tools
             cmd += ["--permission-mode", "dontAsk",
                     "--allowedTools", ",".join(tools),
                     "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
                     # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效
                     "--setting-sources", "project,local",
-                    # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束
+                    # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束（仅放行工作室内 triad_bus）
                     "--strict-mcp-config"]
+        if bus_cfg_path:
+            cmd += ["--mcp-config", str(bus_cfg_path)]
         if self.model:
             cmd += ["--model", self.model]
         if self.effort:
@@ -341,6 +354,9 @@ class ClaudeAdapter(AgentAdapter):
     def _capture(self, msg: dict) -> None:
         if msg.get("session_id"):
             self.session_id = msg["session_id"]
+        if msg.get("type") == "rate_limit_event":
+            from .. import quotas
+            quotas.record_claude_rate_limit(msg)
 
     async def send(self, text: str):
         await self.ensure_started()

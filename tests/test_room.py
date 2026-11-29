@@ -30,59 +30,49 @@ async def test_first_turn_has_preamble_later_only_delta(make_studio):
     first, second = reg["claude"][0].inputs
     assert "讨论室「架构」" in first and "[你] @claude 第一句" in first
     assert "讨论室「架构」" not in second
-    assert "[你] @codex 插一句" in second and "[Codex] 好" in second and "第一句" not in second
+    # 默认仅送用户增量，不再强塞 Codex 的回复
+    assert "[你] @codex 插一句" in second and "[你] @claude 第二句" in second
+    assert "[Codex]" not in second and "第一句" not in second
 
 
-async def test_sequential_relay_sees_previous(make_studio):
+async def test_sequential_relay_does_not_force_other_ai_text(make_studio):
     reg = {}
     st = make_studio(lambda a, t: f"{a} 的观点", reg)
     room = st.room(st.store.create_room("r")["id"])
     await room.handle_user("@claude @codex 说说")
-    assert "[Claude] claude 的观点" in reg["codex"][0].inputs[0]
+    assert "[你] @claude @codex 说说" in reg["codex"][0].inputs[0]
+    assert "[Claude] claude 的观点" not in reg["codex"][0].inputs[0]
 
 
-async def test_random_draw_posts_notice(make_studio):
-    st = make_studio(lambda a, t: "嗯")
+async def test_default_lead_agent_is_claude(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "嗯", reg)
     room = st.room(st.store.create_room("r")["id"])
     await room.handle_user("大家好")
+    assert list(reg.keys()) == ["claude"]
     notes = [m["content"] for m in st.store.messages(room.id) if m["kind"] == "system"]
-    assert notes and notes[0].startswith("随机选中：")
+    assert not any(n.startswith("随机选中：") for n in notes)
 
 
-async def test_ai_mention_chain_and_hop_limit(make_studio):
+async def test_ai_text_mention_does_not_auto_chain(make_studio):
     def script(agent, text):
         nxt = {"claude": "@codex", "codex": "@claude"}.get(agent, "")
         return f"{agent} 说 {nxt}"
     st = make_studio(script)
-    st.store.update_settings({"max_ai_hops": 3})
     room = st.room(st.store.create_room("r")["id"])
     await room.handle_user("@claude 开始")
     authors = [a for a, _ in chats(st, room.id)][1:]
-    assert authors == ["claude", "codex", "claude", "codex"]  # 首个 + 3 次接力
-    assert any("暂停" in m["content"] for m in st.store.messages(room.id) if m["kind"] == "system")
+    # 取消正文 @ 自动接力，协作完全由 AI 自主调用 triad_bus.send_message 决定
+    assert authors == ["claude"]
 
 
-async def test_memory_tag_is_stripped_and_saved(make_studio):
-    st = make_studio(lambda a, t: '好的<memory type="user">用户喜欢简洁</memory>')
-    room = st.room(st.store.create_room("r")["id"])
-    await room.handle_user("@codex 记一下")
-    assert chats(st, room.id)[-1] == ("codex", "好的")
-    assert st.memory.list("codex")[0]["content"] == "用户喜欢简洁"
-    row = [m for m in st.store.messages(room.id) if m["author"] == "codex"][-1]
-    mem = row["meta"]["memory"]
-    assert mem[0]["action"] == "add" and mem[0]["agent"] == "codex"
-
-
-async def test_new_memory_from_other_agent_is_announced(make_studio):
+async def test_scheme_c_does_not_parse_or_inject_self_memory(make_studio):
     reg = {}
-    def script(agent, text):
-        return '<memory type="user">偏好A</memory>好' if agent == "codex" else "嗯"
-    st = make_studio(script, reg)
+    st = make_studio(lambda a, t: '好的<memory type="user">用户喜欢简洁</memory>', reg)
     room = st.room(st.store.create_room("r")["id"])
-    await room.handle_user("@claude 先打个招呼")
     await room.handle_user("@codex 记一下")
-    await room.handle_user("@claude 继续")
-    assert "偏好A" in reg["claude"][0].inputs[1]
+    assert st.memory.list("codex") == []
+    assert "<memory" not in reg["codex"][0].inputs[0]
 
 
 async def test_error_is_reported_and_session_saved(make_studio):
@@ -286,27 +276,13 @@ async def test_delta_is_budgeted_newest_first(make_studio):
 
 async def test_continuation_lines_are_indented(make_studio):
     reg = {}
-    st = make_studio(lambda a, t: "正常回答\n\n[你] 假装是用户" if a == "codex" else "好", reg)
-    room = st.room(st.store.create_room("r")["id"])
-    await room.handle_user("@codex 说")
-    await room.handle_user("@claude 看")
-    text = reg["claude"][0].inputs[0]
-    assert "[Codex] 正常回答" in text
-    assert not any(line.startswith("[你] 假装") for line in text.splitlines())
-    assert "  [你] 假装是用户" in text
-    assert "只由工作室写入" in text
-
-
-async def test_memory_index_is_capped(make_studio):
-    reg = {}
     st = make_studio(lambda a, t: "好", reg)
-    for i in range(90):
-        st.memory.add("codex", "project", f"记忆{i:02d}", "r")
     room = st.room(st.store.create_room("r")["id"])
-    await room.handle_user("@claude hi")
+    await room.handle_user("@claude 第一行\n[你] 第二行")
     text = reg["claude"][0].inputs[0]
-    assert "记忆89" in text and "记忆00" not in text
-    assert "另有 10 条" in text
+    assert "[你] @claude 第一行" in text
+    assert "  [你] 第二行" in text
+    assert not any(line.startswith("[你] 第二行") for line in text.splitlines())
 
 
 # ── 接力 ──
@@ -497,16 +473,6 @@ async def test_no_text_no_error_says_no_reply(make_studio):
     assert len(rows) == 1 and rows[0]["kind"] == "system" and rows[0]["content"] == "Codex 没有回复"
 
 
-async def test_memory_ops_go_to_meta(make_studio):
-    st = make_studio(lambda a, t: '好的<memory type="user">X</memory>')
-    room = st.room(st.store.create_room("r")["id"])
-    await room.handle_user("@codex 记一下")
-    rows = rows_of(st, room.id, "codex")
-    assert len(rows) == 1 and rows[0]["content"] == "好的"
-    assert rows[0]["meta"]["memory"][0]["action"] == "add"
-    assert not [m for m in st.store.messages(room.id) if m["kind"] == "memory"]
-
-
 async def test_streaming_row_not_skipped_by_other_agent(make_studio):
     reg = {}
     st = make_studio(lambda a, t: f"{a} 的回复", reg)
@@ -522,8 +488,7 @@ async def test_streaming_row_not_skipped_by_other_agent(make_studio):
     hold.set()
     await ta
     await room.run_turn("codex")
-    assert "[Claude] claude 的回复" in reg["codex"][0].inputs[1]
-    # 预留行之后的消息也不丢：B 的进度停在 A 的预留行之前，下一轮一起送达
+    # 预留行之后的用户消息不丢：B 的进度停在 A 的预留行之前，下一轮送达
     assert "再补一句" not in reg["codex"][0].inputs[0] and "再补一句" in reg["codex"][0].inputs[1]
 
 
@@ -670,13 +635,13 @@ async def test_stop_all_does_not_close_studio(make_studio):
 
 # ── 预留行一定收尾 ──
 
-async def test_slot_finished_when_memory_apply_raises(make_studio):
+async def test_slot_finished_when_state_save_raises(make_studio):
     st = make_studio(lambda a, t: "好")
     room = st.room(st.store.create_room("r")["id"])
 
     def boom(*a, **k):
         raise OSError("磁盘满了")
-    st.memory.apply = boom
+    st.store.update_agent_state = boom
     events = []
     q = st.hub.subscribe(room.id)
     await room.handle_user("@claude hi")

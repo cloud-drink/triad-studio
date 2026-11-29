@@ -123,7 +123,7 @@ async def test_per_room_native_memory_isolation_mid_session_and_reset(tmp_path, 
         a_inputs = r_a.adapters["claude"].inputs
         b_inputs = r_b.adapters["claude"].inputs
         assert len(a_inputs) == 1 and "发布前必须跑通全量单测" in a_inputs[0]
-        assert "严禁向任何 CLI 原生记忆目录写入" in a_inputs[0]
+        assert "严禁写回原生记忆目录" in a_inputs[0]
         assert len(b_inputs) == 1 and "发布前必须跑通全量单测" not in b_inputs[0]
 
         # 房间 A 第二轮不再重复塞原生记忆（保护 Prompt Cache）

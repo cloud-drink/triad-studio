@@ -266,27 +266,29 @@ async function refreshInspectorSummary() {
     }
     const rulesRow = $("#insp-rules-row");
     if (rulesRow && s.rules) {
+      const files = s.rules.files || [];
       const over = s.rules.over_limit || [];
       const warn = s.rules.warn_files || [];
       const baks = s.rules.backups || [];
-      const show = over.length > 0 || warn.length > 0 || baks.length > 0;
-      rulesRow.classList.toggle("hidden", !show);
-      if (show) {
-        const lbl = $("#insp-rules-label");
-        const badge = $("#insp-rules-badge");
-        if (over.length) {
-          lbl.textContent = `${over[0].rel_path} 超限`;
-          badge.textContent = `${over[0].kb} KB`;
-          badge.dataset.state = "over";
-        } else if (warn.length) {
-          lbl.textContent = `${warn[0].rel_path} 偏大`;
-          badge.textContent = `${warn[0].kb} KB`;
-          badge.dataset.state = "warn";
-        } else {
-          lbl.textContent = "规则已自动拆分";
-          badge.textContent = `${baks.length} 份备份`;
-          badge.dataset.state = "ok";
-        }
+      rulesRow.classList.remove("hidden");
+      const lbl = $("#insp-rules-label");
+      const badge = $("#insp-rules-badge");
+      if (over.length) {
+        lbl.textContent = `${over[0].rel_path} 超限`;
+        badge.textContent = `${over[0].kb} KB`;
+        badge.dataset.state = "over";
+      } else if (warn.length) {
+        lbl.textContent = `${warn[0].rel_path} 偏大`;
+        badge.textContent = `${warn[0].kb} KB`;
+        badge.dataset.state = "warn";
+      } else if (files.length) {
+        lbl.textContent = files[0].rel_path;
+        badge.textContent = `${files[0].kb} KB` + (baks.length ? ` · ${baks.length}备份` : "");
+        badge.dataset.state = "ok";
+      } else {
+        lbl.textContent = "规则文件";
+        badge.textContent = "未配置";
+        badge.dataset.state = "ok";
       }
     }
     const conclBox = $("#insp-conclusions");
@@ -1262,6 +1264,10 @@ function resetWorkspace(newWs) {
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.refreshBadge();
   loadDynamicCommands();
   refreshInspectorSummary();
+  if (typeof WorkbenchUI !== "undefined") {
+    WorkbenchUI.refreshFiles("");
+    WorkbenchUI.refreshQuotas();
+  }
 }
 
 function clearChat() {
@@ -1877,6 +1883,9 @@ function buildMessage(m) {
     if (meta.error) extra.appendChild(el("div", "error", "出错：" + meta.error));
     (meta.memory || []).forEach((r) => extra.appendChild(memoryLine(r)));
     if (extra.childNodes.length) d.appendChild(extra);
+  } else if (m.kind === "bus") {
+    const f = meta.flight || { from_agent: m.author, summary: m.content, status: "delivered", scope: "studio" };
+    d = typeof WorkbenchUI !== "undefined" ? WorkbenchUI.buildBusFlightCard(f) : el("div", "sys", m.content);
   } else if (m.kind === "memory") {
     let r = null;
     try { r = JSON.parse(m.content); } catch { /* 非 JSON：按提示显示 */ }
@@ -2004,6 +2013,14 @@ function renderMessage(m, live = false, { preserveScroll = false, deferLayout = 
   const box = $("#messages"), stick = !preserveScroll && nearBottom(box);
   const old = msgEls.get(m.id);
   if (old) {
+    // 跨端总线卡片状态变化（queued -> processing -> delivered / replied）允许原位刷新
+    if (m.kind === "bus") {
+      const d = buildMessage(m);
+      old.replaceWith(d);
+      msgEls.set(m.id, d);
+      if (stick) box.scrollTop = box.scrollHeight;
+      return;
+    }
     // 已完成的行不会再变；仍在输出的行只接受完成后的版本（避免补拉的空行盖掉已收到的增量）
     if (!old.classList.contains("streaming")) return;
     if (m.status === "streaming") {
@@ -2269,8 +2286,8 @@ function updateHint() {
     "/review": "对当前工作区改动发起只读代码评审" + (to ? ` · ${to}` : ""),
     "/规划": "只读架构拆解与分步实施计划" + (to ? ` · ${to}` : ""),
     "/plan": "只读架构拆解与分步实施计划" + (to ? ` · ${to}` : ""),
-    "/记忆": "检索工作区共享记忆",
-    "/memory": "检索工作区共享记忆",
+    "/总线": "查看跨端 MCP 消息总线状态与近期传递记录",
+    "/bus": "查看跨端 MCP 消息总线状态与近期传递记录",
     "/扩展": "列出项目（可编辑）与全局（只读）Skill / Plugin / MCP",
     "/skills": "列出项目（可编辑）与全局（只读）Skills",
     "/plugins": "列出项目（可编辑）与全局（只读）Plugins",
@@ -2284,7 +2301,8 @@ function updateHint() {
     hint.textContent = "命令：" + cmdHints[cmd];
     return;
   }
-  hint.textContent = "将发给：" + (to || (settings.random_mode === "single" ? "随机 1 位" : "随机 1–3 位"));
+  const lead = NAMES[settings.default_agent || "claude"] || "Claude";
+  hint.textContent = to ? `将发给：${to}` : `默认主理：${lead}（需协作时 AI 通过 MCP 自主传话）`;
 }
 $("#input").addEventListener("input", () => { autoSizeInput(); updateHint(); });
 
@@ -2330,6 +2348,7 @@ function showView(name) {
   closeWorkspaceDiffDrawer();
   closeNativeMemoryDrawer();
   closeRulesDrawer();
+  if (typeof WorkbenchUI !== "undefined") WorkbenchUI.closeFileDrawer();
   $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("main").dataset.view = name;
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
@@ -2720,45 +2739,61 @@ async function renderSettings() {
   let settingIndex = 0;
 
   const makeField = ([key, label, type, opts]) => {
-    let input;
-    if (type === "select") {
-      input = el("select");
-      const labels = {
-        multi: "随机 1–3 位", single: "只随机 1 位",
-        "read-only": "只读（仅读写排查外禁止修改）", edit: "修改（工作区可写 + 隔离 MCP）", full: "完全（无沙箱限制）",
-        true: "开启（推荐 · 自动留备份）", false: "关闭（仅预警不自动改）",
-      };
-      opts.forEach((o) => {
-        const op = el("option", "", NAMES[o] || labels[o] || o);
-        op.value = o;
-        input.appendChild(op);
-      });
-    } else {
-      input = el("input");
-      input.type = "number";
-      input.min = "1";
-      input.step = "1";
-      input.inputMode = "numeric";
-    }
     const isBool = typeof s[key] === "boolean";
+    if (type === "select") {
+      const labels = {
+        "read-only": "只读（仅读写排查外禁止修改）",
+        edit: "修改（工作区可写 + 隔离 MCP）",
+        full: "完全（无沙箱限制）",
+        true: "开启（推荐 · 自动留备份）",
+        false: "关闭（仅预警不自动改）",
+      };
+      const items = opts.map((o) => ({ value: String(o), label: NAMES[o] || labels[o] || String(o) }));
+      const btn = el("button", "coding-select-btn setting-glass-select");
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", "false");
+      const txt = el("span", "coding-select-label");
+      btn.append(txt, icon("chevron", "icon chevron"));
+      let curVal = String(isBool ? Boolean(s[key]) : s[key]);
+      const syncBtn = (v) => {
+        curVal = String(v);
+        const found = items.find((x) => x.value === curVal) || items[0];
+        txt.textContent = found ? found.label : curVal;
+      };
+      syncBtn(curVal);
+      return {
+        label,
+        isCustomSelect: true,
+        input: btn,
+        read: () => (isBool ? String(Boolean(s[key])) : String(s[key])),
+        syncBtn,
+        items,
+        patch: (x) => ({ [key]: isBool ? x === "true" : x }),
+      };
+    }
+    const input = el("input");
+    input.type = "number";
+    input.min = "1";
+    input.step = "1";
+    input.inputMode = "numeric";
     return {
       label,
       input,
-      read: () => (isBool ? String(Boolean(s[key])) : s[key]),
-      patch: (x) => ({ [key]: type === "number" ? +x : (isBool ? x === "true" : x) }),
+      read: () => s[key],
+      patch: (x) => ({ [key]: +x }),
     };
   };
 
   const groups = [
     {
-      title: "讨论与权限",
+      title: "讨论、主理 AI 与权限",
       rows: [
+        ["default_agent", "日常默认主理 AI（不 @ 时发送给）", "select", AGENT_IDS],
         ["permission_mode", "对话默认权限级别", "select", ["read-only", "edit", "full"]],
         ["auto_split_rules", "规则文件超 20KB 自动无损拆分", "select", ["true", "false"]],
-        ["summarizer", "整理结论的 AI", "select", AGENT_IDS],
-        ["discussion_rounds", "讨论轮数上限", "number"],
-        ["max_ai_hops", "AI 互相 @ 上限", "number"],
-        ["random_mode", "随机分配", "select", ["multi", "single"]],
+        ["summarizer", "结构化讨论整理结论的 AI", "select", AGENT_IDS],
+        ["discussion_rounds", "结构化讨论轮数上限", "number"],
+        ["max_ai_hops", "AI 通过 MCP 连续互发上限", "number"],
       ].map(makeField),
     },
     {
@@ -2789,7 +2824,7 @@ async function renderSettings() {
   groups.forEach((group) => {
     const card = el("section", "settings-card");
     card.appendChild(el("h2", "settings-card-title", group.title));
-    group.rows.forEach(({ agent, label, input, read, patch }) => {
+    group.rows.forEach(({ agent, label, input, read, patch, isCustomSelect, syncBtn, items }) => {
       const index = settingIndex++;
       const row = el("div", "row"), err = el("span", "error");
       const caption = el("label");
@@ -2800,15 +2835,9 @@ async function renderSettings() {
       err.setAttribute("aria-live", "polite");
       input.setAttribute("aria-describedby", err.id);
       row.appendChild(caption);
-      input.value = read();
-      const spin = input.type === "number" ? numberSetting(input, label) : null;
-      let revision = 0;
-      input.addEventListener("input", () => { revision++; });
-      input.onchange = () => {
-        const value = input.value;
-        const submitted = ++revision;
+
+      const commitValue = (value, onDone) => {
         err.textContent = "";
-        // 快速连续点步进按钮时按操作顺序保存，较早的响应不会盖掉正在编辑的新值。
         saving = saving.then(async () => {
           if (workspaceVersion !== settingsWorkspace) return;
           let error = "";
@@ -2819,23 +2848,59 @@ async function renderSettings() {
             syncPermissionPill(settings.permission_mode);
             updateHint();
           } catch (e) { error = e.message; }
-          if (revision === submitted) {
-            input.value = read();
-            spin?.sync();
-            err.textContent = error;
-          }
+          onDone(error);
         });
       };
-      if (input.tagName === "SELECT") {
-        const control = el("div", "setting-select");
-        control.append(input, icon("chevron", "icon chevron"));
-        row.appendChild(control);
-      } else row.appendChild(spin?.control || input);
+
+      if (isCustomSelect) {
+        syncBtn(read());
+        input.onclick = () => {
+          const dd = Dropdown.open(input, "coding-select-menu");
+          if (!dd) return;
+          const list = el("div", "dropdown-options");
+          const cur = read();
+          items.forEach((opt) => {
+            list.appendChild(Dropdown.item(opt.label, () => {
+              dd.close();
+              if (opt.value === cur) return;
+              syncBtn(opt.value);
+              commitValue(opt.value, (error) => {
+                syncBtn(read());
+                err.textContent = error;
+              });
+            }, { selected: opt.value === cur }));
+          });
+          dd.body.appendChild(list);
+          dd.reposition();
+        };
+        row.appendChild(input);
+      } else {
+        input.value = read();
+        const spin = input.type === "number" ? numberSetting(input, label) : null;
+        let revision = 0;
+        input.addEventListener("input", () => { revision++; });
+        input.onchange = () => {
+          const value = input.value;
+          const submitted = ++revision;
+          commitValue(value, (error) => {
+            if (revision === submitted) {
+              input.value = read();
+              spin?.sync();
+              err.textContent = error;
+            }
+          });
+        };
+        row.appendChild(spin?.control || input);
+      }
       row.appendChild(err);
       card.appendChild(row);
     });
     stack.appendChild(card);
   });
+  if (typeof WorkbenchUI !== "undefined") {
+    const busCard = await WorkbenchUI.renderBusSettingsCard();
+    if (tok === viewTok) stack.insertBefore(busCard, stack.children[1] || null);
+  }
   v.appendChild(stack);
 }
 
@@ -2845,5 +2910,6 @@ refreshState().then(() => {
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.refreshBadge();
   loadDynamicCommands();
   refreshInspectorSummary();
+  if (typeof WorkbenchUI !== "undefined") WorkbenchUI.init();
 }).catch(() => { $("#procs").textContent = "已断开"; });
 updateComposer();

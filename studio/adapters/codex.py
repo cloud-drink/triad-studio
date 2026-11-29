@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 from ..config import CLI_PATHS
+from ..mcp_install import codex_bus_flags
 from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
@@ -192,8 +193,15 @@ class CodexAdapter(AgentAdapter):
         cmd = [CLI_PATHS["codex"], "app-server",
                "-c", "features.memories=false",
                "-c", f'web_search="{"live" if self.web else "disabled"}"']
-        # MCP 服务器不受只读沙箱约束，逐个关掉（-c mcp_servers={} 是合并而不是替换，无效）
-        return cmd + self._mcp_flags
+        # MCP 服务器不受只读沙箱约束，先逐个关掉用户/插件 MCP，再仅挂载工作室内 triad_bus
+        cmd += self._mcp_flags
+        if isinstance(self.bus_config, dict) and self.bus_config.get("sock") and self.bus_config.get("room_id") is not None:
+            cmd += codex_bus_flags(
+                sock_path=Path(self.bus_config["sock"]),
+                room_id=int(self.bus_config["room_id"]),
+                agent="codex",
+            )
+        return cmd
 
     async def _list_mcp(self, flags: list[str] = ()) -> list[dict]:
         """用 `codex mcp list --json` 列出 MCP 服务器（含插件带的）。列不出来就拒绝启动。"""

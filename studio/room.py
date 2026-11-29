@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import inspect
 import json
 import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -111,13 +113,16 @@ class Studio:
     """应用级服务：一个工作区一个实例。"""
 
     def __init__(self, workspace: Path, adapter_factory=make_adapter,
-                 trash_root: Path | None = None, codex_thread_op=None, *, lock: bool = True):
+                 trash_root: Path | None = None, codex_thread_op=None, *, lock: bool = True,
+                 bus=None):
         """trash_root：删除讨论室时各家聊天记录的回收站（默认 ~/.ai-studio/trash）。
         codex_thread_op(op, thread_id)：对 Codex 会话执行 archive / unarchive / delete（测试里替换成假的）。
-        lock：默认 True，先拿到工作区独占锁再清理残留进程与数据库，防止多开互相破坏。"""
+        lock：默认 True，先拿到工作区独占锁再清理残留进程与数据库，防止多开互相破坏。
+        bus：可选的跨端 MCP 消息总线实例（MessageBus）。"""
         self.paths = Paths(Path(workspace))
         self.trash_root = trash_root
         self.codex_thread_op = codex_thread_op or self._codex_thread_op
+        self.bus = bus
         self.paths.ensure()
         self._lock: WorkspaceLock | None = None
         if lock:
@@ -136,6 +141,7 @@ class Studio:
         self.factory = adapter_factory
         self.hub = Hub()
         self.rooms: dict[int, RoomRuntime] = {}
+        self._rooms_lock = threading.RLock()
         self.tasks: set[asyncio.Task] = set()
         self.stop_gen = 0  # “全部停止”次数；排队中的消息据此放弃回复
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
@@ -151,13 +157,14 @@ class Studio:
         self.release_lock()
 
     def room(self, room_id: int) -> RoomRuntime:
-        if self.closed or room_id in self.deleting:
-            raise KeyError(room_id)
-        if room_id not in self.rooms:
-            if not self.store.get_room(room_id):
+        with self._rooms_lock:
+            if self.closed or room_id in self.deleting:
                 raise KeyError(room_id)
-            self.rooms[room_id] = RoomRuntime(self, room_id)
-        return self.rooms[room_id]
+            if room_id not in self.rooms:
+                if not self.store.get_room(room_id):
+                    raise KeyError(room_id)
+                self.rooms[room_id] = RoomRuntime(self, room_id)
+            return self.rooms[room_id]
 
     def spawn(self, coro, room_id: int | None = None) -> asyncio.Task:
         """room_id：归属的讨论室，删除讨论室时会取消它。"""
@@ -576,7 +583,7 @@ class RoomRuntime:
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
         self.coding = None  # 进行中的 CodingRunState
-        self.pending_mem_deletes: dict[str, list[str]] = {}  # 待向作者回执的已删记忆 ID
+        self.bus_msg_ids: dict[str, int] = {}  # flight_id -> 讨论室中对应的 kind="bus" 消息 id
         self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
         self.deleted = False
 
@@ -672,9 +679,25 @@ class RoomRuntime:
         if agent not in self.adapters:
             st = self.s.store.agent_state(self.id, agent)
             model, effort, web, perm = self.desired(agent)
+            extra: dict = {}
+            if self.s.bus is not None:
+                try:
+                    sig = inspect.signature(self.s.factory)
+                    accepts_bus = "bus_config" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_bus = False
+                if accepts_bus:
+                    extra["bus_config"] = {
+                        "sock": self.s.bus.sock_path,
+                        "room_id": self.id,
+                        "config_dir": self.s.paths.context,
+                    }
             self.adapters[agent] = self.s.factory(
                 agent, self.s.procman, self.s.paths.workspace,
-                session_id=st["session_id"], model=model, effort=effort, web=web, permission=perm)
+                session_id=st["session_id"], model=model, effort=effort, web=web, permission=perm,
+                **extra)
         return self.adapters[agent]
 
     def _sync_settings(self, agent: str, adapter: AgentAdapter) -> None:
@@ -740,12 +763,16 @@ class RoomRuntime:
     def _gen(self) -> tuple[int, int]:
         return self.stop_gen, self.s.stop_gen
 
-    def chat_delta(self, agent: str, after: int, upto: int | None = None) -> list[str]:
+    def chat_delta(self, agent: str, after: int, upto: int | None = None,
+                   *, user_only: bool = True) -> list[str]:
         """agent 没看过的聊天消息（after < id <= upto）：
-        单条超长或含大段代码块的消息先归档到 .studio/context/room-<id>/ 再保留头尾要点与读取路径，
-        整体再按字数预算保留最新的，避免把大段源码反复塞进下游上下文。"""
+        默认只送用户发言（user_only=True），不再把其他 AI 的长篇回复强塞进提示词；
+        同伴协作改由 triad_bus MCP 自主发送精简摘要或按需 read_message。"""
         rows, total = self.s.store.recent_chats(self.id, after, upto, exclude_author=agent,
                                                 limit=DELTA_MAX_ROWS)
+        if user_only:
+            rows = [m for m in rows if m["author"] == "user"]
+            total = len(rows)
         archive_dir = self.s.paths.context / f"room-{self.id}"
         lines: list[str] = []
         used = 0
@@ -769,6 +796,46 @@ class RoomRuntime:
         if total > len(lines):
             lines.insert(0, f"（更早的 {total - len(lines)} 条消息已省略）")
         return lines
+
+    def enqueue_bus_flight(self, flight: dict) -> None:
+        """在讨论室落盘一条跨端消息飞递卡片，并异步唤醒目标 AI 处理该精简消息。"""
+        if self.deleted or self.s.closed:
+            return
+        msg = self.post(
+            flight["from_agent"],
+            "bus",
+            flight["summary"],
+            status="done",
+            meta={"flight": dict(flight)},
+        )
+        self.bus_msg_ids[flight["id"]] = msg["id"]
+        self.s.spawn(self._deliver_bus_flight(dict(flight)), room_id=self.id)
+
+    def _sync_bus_msg(self, flight_id: str, **updates) -> None:
+        if self.s.bus is not None:
+            updated = self.s.bus.update_flight(flight_id, **updates)
+        else:
+            updated = None
+        mid = self.bus_msg_ids.get(flight_id)
+        if mid is not None and updated is not None:
+            m = self.s.store.update_message(mid, meta={"flight": dict(updated)})
+            self.publish(type="message_update", message=m)
+
+    async def _deliver_bus_flight(self, flight: dict) -> None:
+        fid = flight["id"]
+        to_agent = flight["to_agent"]
+        gen = self._gen()
+        async with self.lock:
+            if self.deleted or self.s.closed or self._gen() != gen:
+                self._sync_bus_msg(fid, status="failed")
+                return
+            self.cancelled = False
+            self._sync_bus_msg(fid, status="processing")
+            reply = await self.run_turn(to_agent, body=prompts.bus_delivery(flight))
+            if self.cancelled:
+                self._sync_bus_msg(fid, status="failed")
+            else:
+                self._sync_bus_msg(fid, status="delivered" if reply else "failed")
 
     def memory_index(self) -> str:
         return prompts.memory_index([m for a in AGENTS for m in self.s.memory.list(a)])
@@ -828,35 +895,25 @@ class RoomRuntime:
         parts = []
         if first or not st["session_id"]:
             cfg = self.settings()
-            parts.append(prompts.preamble(agent, self.name, self.memory_index(),
+            parts.append(prompts.preamble(agent, self.name, "",
                                           cfg["web_search"], cfg.get("permission_mode", "read-only"),
                                           native_memory=native_text))
             if native_sig:
                 sent_sig = native_sig
         else:
-            changed = self.s.memory.changes_since(st["mem_seen"])
-            mine = [m for m in changed if m.get("agent") == agent]
-            others = [m for m in changed if m.get("agent") != agent]
-            dels = list(self.pending_mem_deletes.get(agent) or ())
-            if mine or dels:
-                receipt = prompts.own_memory_receipt(mine, dels)
-                if receipt:
-                    parts.append(receipt)
-            if others:
-                parts.append(prompts.new_memories(others))
             if native_sig and native_sent.get(agent) != native_sig:
                 parts.append(prompts.native_memory_update(native_text))
                 sent_sig = native_sig
         if body is None:
-            parts.append(prompts.wrap_delta(agent, self.chat_delta(agent, st["last_seen"], upto)))
+            parts.append(prompts.wrap_delta(agent, self.chat_delta(agent, st["last_seen"], upto, user_only=True)))
         else:
-            # 讨论回合：先补上讨论开始前它没看过的群聊；讨论中的发言已经写在正文/插话里
+            # 讨论回合或跨端 MCP 投递：仅在结构化讨论时附带讨论前未读的用户消息；MCP 投递直接给精简报文
             d, cap = self.discussion, upto
             if d is not None and d.start_id:
                 cap = d.start_id if upto is None else min(upto, d.start_id)
-            pending = self.chat_delta(agent, st["last_seen"], cap)
-            if pending:
-                parts.append(prompts.pending_chats(pending))
+                pending = self.chat_delta(agent, st["last_seen"], cap, user_only=True)
+                if pending:
+                    parts.append(prompts.pending_chats(pending))
             parts.append(body)
         return "\n\n".join(parts), sent_sig
 
@@ -921,7 +978,6 @@ class RoomRuntime:
                 raise _Stopped
             sent_upto = snap
             prompt_sent = text
-            consumed_dels = list(self.pending_mem_deletes.get(agent) or ())
             gen = adapter.send(text).__aiter__()
             self._record_activity(slot, agent, activity, "phase", "等待模型响应")
             while True:
@@ -968,7 +1024,7 @@ class RoomRuntime:
                 if adapter is not None and adapter.session_id:  # 第一轮被打断也要记下会话 ID（删除时要找记录）
                     self.s.store.update_agent_state(self.id, agent, session_id=adapter.session_id)
             finally:
-                self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "回复被中断", True, activity=activity)
+                self._finish_slot(slot, agent, "".join(chunks).strip(), "回复被中断", True, activity=activity)
                 self.publish(type="turn_end", agent=agent)
             raise
         except Exception as e:  # 进程崩溃、断线等
@@ -984,8 +1040,7 @@ class RoomRuntime:
             self.active.discard(agent)
             self.last_used[agent] = time.time()
             self.live_activity.pop(slot, None)
-        clean, ops = parse_tags("".join(chunks))
-        memory = None
+        clean = "".join(chunks).strip()
         try:
             if sent_upto is not None:
                 # 回合中途换了新会话：新会话没见过开场说明，存 None 让下一轮重新带上
@@ -1014,22 +1069,10 @@ class RoomRuntime:
                     if nm_cur["sent"].get(agent) != native_sig_sent:
                         nm_cur["sent"][agent] = native_sig_sent
                         self.s.store.update_room_native_memory(self.id, sent=nm_cur["sent"])
-                if (finished or chunks) and consumed_dels:
-                    cur_dels = self.pending_mem_deletes.get(agent) or []
-                    rem = [x for x in cur_dels if x not in consumed_dels]
-                    if rem:
-                        self.pending_mem_deletes[agent] = rem
-                    else:
-                        self.pending_mem_deletes.pop(agent, None)
-            memory = self.s.memory.apply(agent, ops, self.name, self.id)
-            if memory:
-                new_dels = [r["id"] for r in memory if r.get("action") == "delete" and r.get("id")]
-                if new_dels:
-                    self.pending_mem_deletes.setdefault(agent, []).extend(new_dels)
-        except Exception as e:  # 保存状态 / 记忆失败：照样收尾，错误记在这条回复上
+        except Exception as e:  # 保存状态失败：照样收尾，错误记在这条回复上
             error = error or f"保存失败：{str(e) or type(e).__name__}"
         finally:  # 预留行无论如何都要收尾，不能停在 streaming
-            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, memory, activity)
+            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled, None, activity)
             self.publish(type="turn_end", agent=agent)
         return clean or None
 
@@ -1137,7 +1180,7 @@ class RoomRuntime:
             stopped = True
         except asyncio.CancelledError:
             self.active.discard(agent)
-            self._finish_slot(slot, agent, parse_tags("".join(chunks))[0], "任务被中断", True, activity=activity)
+            self._finish_slot(slot, agent, "".join(chunks).strip(), "任务被中断", True, activity=activity)
             self.publish(type="turn_end", agent=agent)
             raise
         except Exception as e:
@@ -1176,16 +1219,9 @@ class RoomRuntime:
             self.active.discard(agent)
             self.last_used[agent] = time.time()
             self.live_activity.pop(slot, None)
-        clean, ops = parse_tags("".join(chunks))
-        memory = None
-        try:
-            if ops:
-                memory = self.s.memory.apply(agent, ops, self.name, self.id)
-        except Exception as e:
-            error = error or f"保存失败：{str(e) or type(e).__name__}"
-        finally:
-            self._finish_slot(slot, agent, clean, error, stopped or self.cancelled or state.cancelled, memory, activity)
-            self.publish(type="turn_end", agent=agent)
+        clean = "".join(chunks).strip()
+        self._finish_slot(slot, agent, clean, error, stopped or self.cancelled or (state is not None and state.cancelled), None, activity)
+        self.publish(type="turn_end", agent=agent)
         return clean or None
 
     # 群聊
@@ -1240,27 +1276,11 @@ class RoomRuntime:
             self.cancelled = False
             self.hops.reset()
             cfg = self.settings()
-            queue, randomized = plan_recipients(text, cfg["random_mode"])
-            if randomized:
-                self.post("system", "system", "随机选中：" + " → ".join(DISPLAY[a] for a in queue))
-            user_picked = list(queue)
-            paused = False
+            lead = cfg.get("default_agent") if cfg.get("default_agent") in AGENTS else "claude"
+            queue, _ = plan_recipients(text, lead)
             while queue and not self.cancelled:
                 agent = queue.pop(0)
-                reply = await self.run_turn(agent)
-                if not reply or self.cancelled or paused:
-                    continue
-                for nxt in ai_mentions(agent, mentionable(reply)):
-                    if nxt in queue:
-                        continue
-                    if not self.hops.step(cfg["max_ai_hops"]):
-                        self.post("system", "system",
-                                  f"AI 之间已连续 @ {cfg['max_ai_hops']} 次，先暂停，等你发话")
-                        # 只撤掉 AI 点名加进来的，用户自己 @ 的照常回复
-                        queue[:] = [a for a in queue if a in user_picked]
-                        paused = True
-                        break
-                    queue.append(nxt)
+                await self.run_turn(agent)
 
     # 控制
     async def stop(self) -> None:

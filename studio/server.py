@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import time
+import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,14 +13,31 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, Web
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coding, commands, context, extensions, memory as memory_mod, trash, workspaces, worktree
+from . import (
+    bus as bus_mod,
+    coding,
+    commands,
+    context,
+    extensions,
+    mcp_install,
+    memory as memory_mod,
+    quotas,
+    trash,
+    workspaces,
+    worktree,
+)
 from .config import AGENTS, DISPLAY, PERMISSION_MODES, default_settings
 from .discussion import conclusion_info, read_conclusion
 from .room import RoomMismatch, Studio, WorkspaceLocked
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 MODELS_TIMEOUT = 120
-SETTING_CHOICES = {"summarizer": AGENTS, "random_mode": ("multi", "single"), "permission_mode": PERMISSION_MODES}
+SETTING_CHOICES = {
+    "default_agent": AGENTS,
+    "summarizer": AGENTS,
+    "random_mode": ("multi", "single"),
+    "permission_mode": PERMISSION_MODES,
+}
 DEFAULT_HOSTS = ("127.0.0.1", "localhost")
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_TEXT = 20000
@@ -136,7 +155,7 @@ def _opt_str(payload: dict, key: str) -> str | None:
 
 def create_app(workspace: Path, studio: Studio | None = None,
                allowed_hosts=DEFAULT_HOSTS, studio_factory=Studio,
-               recent_file: Path | None = None) -> FastAPI:
+               recent_file: Path | None = None, bus_sock: Path | None = None) -> FastAPI:
     """allowed_hosts：允许的 Host（不含端口）；测试里额外放行 testserver。
     studio_factory(workspace) 用于切换工作区时新建 Studio；recent_file 为 None 时用 workspaces.RECENT_FILE。
 
@@ -150,11 +169,37 @@ def create_app(workspace: Path, studio: Studio | None = None,
     def cur() -> Studio:
         return holder["studio"]
 
+    # 测试环境默认把 Unix Socket 放在测试临时目录内，绝不触碰本机 ~/.ai-studio/*.sock
+    is_test = "testserver" in set(allowed_hosts)
+    eff_sock = bus_sock
+    if eff_sock is None:
+        eff_sock = (Path(workspace) / ".studio" / "studio-bus.sock") if is_test else bus_mod.STUDIO_BUS_SOCK
+    mirror_target = None if (is_test or bus_sock is not None) else bus_mod.DESKTOP_BUS_SOCK
+    hist_file = None if (is_test or bus_sock is not None) else bus_mod.BUS_HISTORY_FILE
+    bus = bus_mod.MessageBus(eff_sock, get_studio=cur, mirror_to=mirror_target, history_path=hist_file)
+    desktop_fallback_bus: bus_mod.MessageBus | None = None
+    holder["studio"].bus = bus
+
     def info() -> dict:
         return {"current": str(cur().paths.workspace), "recent": workspaces.load_recent(recent_file)}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        nonlocal desktop_fallback_bus
+        await bus.start()
+        if not is_test and bus_sock is None:
+            if not bus_mod.is_socket_alive(bus_mod.DESKTOP_BUS_SOCK):
+                desktop_fallback_bus = bus_mod.MessageBus(
+                    bus_mod.DESKTOP_BUS_SOCK,
+                    history_path=bus_mod.BUS_HISTORY_FILE,
+                )
+                await desktop_fallback_bus.start()
+            bus_mod.publish_widget_snapshot(
+                flights=bus.recent_flights(limit=60),
+                desktop_peers=bus.desktop_peers(),
+                studio_online=True,
+                reload_widget=True,
+            )
         await _prepare(cur())
         _remember(cur().paths.workspace, recent_file)
         reaper = asyncio.create_task(_reaper(cur))
@@ -162,6 +207,17 @@ def create_app(workspace: Path, studio: Studio | None = None,
             yield
         finally:
             reaper.cancel()
+            if desktop_fallback_bus is not None:
+                await desktop_fallback_bus.close()
+                desktop_fallback_bus = None
+            await bus.close()
+            if not is_test and bus_sock is None:
+                bus_mod.publish_widget_snapshot(
+                    flights=bus.recent_flights(limit=60),
+                    desktop_peers=bus.desktop_peers(),
+                    studio_online=False,
+                    reload_widget=True,
+                )
             await cur().shutdown()
             for old in list(retiring):
                 await old.shutdown()
@@ -169,6 +225,16 @@ def create_app(workspace: Path, studio: Studio | None = None,
     app = FastAPI(title="AI 脑力工作室", lifespan=lifespan)
     app.add_middleware(LocalGuard, allowed_hosts=allowed_hosts)
     app.state.studio = cur()
+    app.state.bus = bus
+
+    @app.exception_handler(Exception)
+    async def unhandled_error(request: Request, exc: Exception):
+        print(f"[studio] 500 on {request.method} {request.url.path}: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        msg = str(exc).strip()
+        detail = f"服务端内部错误（{type(exc).__name__}）" + (f"：{msg[:240]}" if msg else "")
+        return JSONResponse({"detail": detail}, status_code=500)
 
     def room_or_404(room_id: int, s: Studio | None = None):
         try:
@@ -233,7 +299,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
         return room_or_404(room_id).native_memory_state()
 
     @app.put("/api/rooms/{room_id}/native-memory")
-    def room_native_memory_put(room_id: int, payload: dict = Body(...)):
+    async def room_native_memory_put(room_id: int, payload: dict = Body(...)):
         s = cur()
         if "workspace" in payload and payload.get("workspace") is not None:
             check_workspace(s, str(payload.get("workspace")))
@@ -876,6 +942,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
             # 先建好新的再关旧的：新工作区打不开或被另一实例占用时当前工作区原样保留
             try:
                 new = studio_factory(target)
+                new.bus = bus
                 await _prepare(new)
             except WorkspaceLocked as e:
                 raise HTTPException(409, str(e)) from None
@@ -902,6 +969,184 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(500, f"无法打开文件夹选择框：{e}") from None
         finally:
             picking["busy"] = False
+
+    @app.get("/api/bus")
+    def get_bus():
+        return {
+            "online": True,
+            "sock": str(bus.sock_path),
+            "desktop_peers": bus.desktop_peers(),
+            "flights": bus.recent_flights(limit=40),
+            "mcp_clients": mcp_install.desktop_mcp_status(),
+        }
+
+    @app.post("/api/bus/mcp-client")
+    def toggle_bus_mcp_client(payload: dict = Body(...)):
+        agent = agent_or_404(str(payload.get("agent") or ""))
+        enabled = bool(payload.get("enabled"))
+        try:
+            clients = mcp_install.set_desktop_mcp(agent, enabled, sock_path=bus_mod.DESKTOP_BUS_SOCK)
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"ok": True, "mcp_clients": clients}
+
+    @app.get("/api/quotas")
+    def get_quotas():
+        return quotas.collect_quotas()
+
+    @app.post("/api/quotas/refresh")
+    async def refresh_quotas():
+        return await quotas.refresh_quotas_async()
+
+    _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache"}
+    _PINNED_DOCS = ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md", "README.md", "docs/progress.md")
+
+    def _safe_ws_file(root: Path, rel: str) -> tuple[Path, str]:
+        raw = (rel or "").strip().lstrip("/")
+        if not raw or ".." in Path(raw).parts:
+            raise HTTPException(400, "文件路径不合法")
+        resolved_root = root.resolve()
+        target = (resolved_root / raw).resolve()
+        try:
+            rel_posix = target.relative_to(resolved_root).as_posix()
+        except ValueError:
+            raise HTTPException(403, "禁止访问工作区外的文件") from None
+        if ".git" in Path(rel_posix).parts:
+            raise HTTPException(403, "禁止读写 .git 内部文件")
+        return target, rel_posix
+
+    @app.get("/api/workspace/files")
+    def workspace_files(dir: str = ""):
+        s = cur()
+        root = s.paths.workspace.resolve()
+        base = root
+        rel_dir = ""
+        if dir.strip():
+            base, rel_dir = _safe_ws_file(root, dir)
+            if not base.is_dir():
+                raise HTTPException(404, "目录不存在")
+        pinned: list[dict] = []
+        if not rel_dir:
+            seen_pin: set[str] = set()
+            for rel in _PINNED_DOCS:
+                p = root / rel
+                if p.is_file() and rel not in seen_pin:
+                    seen_pin.add(rel)
+                    st = p.stat()
+                    pinned.append({"path": rel, "name": p.name, "size": st.st_size, "kb": round(st.st_size / 1024, 1)})
+            docs_dir = root / "docs"
+            if docs_dir.is_dir():
+                for p in sorted(docs_dir.glob("*-status.md")) + sorted(docs_dir.glob("*-history.md")):
+                    rel = p.relative_to(root).as_posix()
+                    if p.is_file() and rel not in seen_pin:
+                        seen_pin.add(rel)
+                        st = p.stat()
+                        pinned.append({"path": rel, "name": rel, "size": st.st_size, "kb": round(st.st_size / 1024, 1)})
+        entries: list[dict] = []
+        try:
+            children = sorted(base.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        except OSError:
+            children = []
+        for child in children:
+            name = child.name
+            if name in _SKIP_DIRS or (name.startswith(".") and name not in (".claude", ".studio")):
+                continue
+            if name == ".studio" and rel_dir:
+                continue
+            try:
+                rel = child.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if child.is_dir():
+                entries.append({"path": rel, "name": name, "kind": "dir"})
+            elif child.is_file():
+                try:
+                    sz = child.stat().st_size
+                except OSError:
+                    sz = 0
+                entries.append({"path": rel, "name": name, "kind": "file", "size": sz, "kb": round(sz / 1024, 1)})
+            if len(entries) >= 160:
+                break
+        return {"dir": rel_dir, "pinned": pinned, "entries": entries}
+
+    @app.get("/api/workspace/file")
+    def workspace_file_read(path: str = Query(min_length=1, max_length=2048)):
+        s = cur()
+        target, rel = _safe_ws_file(s.paths.workspace, path)
+        if not target.is_file():
+            raise HTTPException(404, "文件不存在")
+        raw = target.read_bytes()
+        if b"\x00" in raw[:4096]:
+            raise HTTPException(415, "二进制文件不支持文本预览")
+        max_bytes = 256 * 1024
+        truncated = len(raw) > max_bytes
+        text = raw[:max_bytes].decode("utf-8", errors="replace")
+        return {
+            "path": rel,
+            "name": target.name,
+            "size": len(raw),
+            "kb": round(len(raw) / 1024, 1),
+            "truncated": truncated,
+            "readonly": truncated,
+            "content": text,
+        }
+
+    @app.put("/api/workspace/file")
+    def workspace_file_write(payload: dict = Body(...)):
+        s = cur()
+        if "workspace" in payload and payload.get("workspace") is not None:
+            check_workspace(s, str(payload.get("workspace")))
+        rel_in = str(payload.get("path") or "")
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise HTTPException(422, "content 必须是字符串")
+        target, rel = _safe_ws_file(s.paths.workspace, rel_in)
+        if not target.parent.exists():
+            raise HTTPException(404, "目标目录不存在")
+        data = content.encode("utf-8")
+        if len(data) > 512 * 1024:
+            raise HTTPException(413, "文件过大（在线编辑上限 512 KB）")
+        tmp = target.with_name(f".{target.name}.studio-tmp")
+        tmp.write_bytes(data)
+        tmp.replace(target)
+        return {
+            "ok": True,
+            "path": rel,
+            "size": len(data),
+            "kb": round(len(data) / 1024, 1),
+            "rules": context.inspect_rule_files(s.paths.workspace, s.paths.backups),
+        }
+
+    @app.websocket("/ws/bus")
+    async def ws_bus(websocket: WebSocket):
+        q = bus.subscribe()
+        try:
+            await websocket.accept()
+            await websocket.send_json({
+                "type": "bus_init",
+                "workspace": str(cur().paths.workspace),
+                "desktop_peers": bus.desktop_peers(),
+                "flights": bus.recent_flights(limit=25),
+                "quotas": quotas.collect_quotas(),
+            })
+            async with anyio.create_task_group() as tg:
+                async def pump():
+                    while True:
+                        ev = await q.get()
+                        await websocket.send_json(ev)
+
+                async def drain():
+                    with contextlib.suppress(WebSocketDisconnect):
+                        while True:
+                            await websocket.receive_text()
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(pump)
+                tg.start_soon(drain)
+        except Exception:
+            pass
+        finally:
+            bus.unsubscribe(q)
 
     @app.websocket("/ws/rooms/{room_id}")
     async def ws(websocket: WebSocket, room_id: int):

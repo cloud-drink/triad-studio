@@ -35,7 +35,7 @@ async def test_full_discussion_converges(make_studio):
     files = list(st.paths.conclusions.glob("*.md"))
     assert len(files) == 1 and "用两层结构" in files[0].read_text()
     assert files[0].read_text().startswith(f"<!-- studio:room_id={room.id} -->\n# 登录怎么拆")
-    assert any("讨论结论" in m["content"] for m in st.memory.list("claude"))
+    assert st.memory.list("claude") == []  # 方案 C：结论直接存 .studio/conclusions，不再重复写自建记忆
     rounds = [m["content"] for m in st.store.messages(room.id) if m["kind"] == "round"]
     assert any("第 2 轮" in r for r in rounds) and not any("第 3 轮" in r for r in rounds)
     assert room.discussion is None
@@ -114,7 +114,7 @@ async def test_summarizer_failure_falls_back(make_studio):
     await room.handle_user("/讨论 话题")
     files = list(st.paths.conclusions.glob("*.md"))
     assert len(files) == 1 and "codex 整理" in files[0].read_text()
-    assert any("讨论结论" in m["content"] for m in st.memory.list("codex"))
+    assert st.memory.list("codex") == []
 
 
 async def test_all_summarizers_fail(make_studio):
@@ -166,10 +166,11 @@ async def test_discussion_delivers_pending_group_chat(make_studio):
     await room.handle_user("@claude 先说说")
     await room.handle_user("/讨论 话题")
     first = reg["codex"][0].inputs[0]
-    assert "[Claude] claude 群聊意见X" in first and "初稿" not in first
-    # 讨论里没在正文里给过的第 2 轮回复，下次群聊增量里能看到
+    # 讨论开始前的用户消息会被附带，但不再暴力塞入其他 AI 的日常群聊原文
+    assert "[你] @claude 先说说" in first and "初稿" not in first and "群聊意见X" not in first
+    # 讨论结束后回到日常单线模式：仅送用户新消息，不再强塞讨论全文
     await room.handle_user("@codex 继续")
-    assert "claude 修改稿" in reg["codex"][0].inputs[-1]
+    assert "[你] @codex 继续" in reg["codex"][0].inputs[-1]
 
 
 async def test_message_while_discussion_waits_is_interjection(make_studio):

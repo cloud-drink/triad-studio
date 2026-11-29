@@ -255,23 +255,21 @@ def test_ultra_long_leader_mode_context_budget(tmp_path):
 
 
 def test_ultra_long_chat_delta_compaction_and_cleanup(tmp_path):
-    """压测：群聊单条 18,000 字超长消息（含 200 行大代码块）自动折叠归档、尾部问题不丢，删房后自动清理。"""
+    """压测：用户单条 18,000 字超长消息（含 200 行大代码块）自动折叠归档、尾部问题不丢，删房后自动清理。"""
     seen: list[str] = []
-    giant_reply = (
-        _verbose_report("长篇方案与完整源码", "TAIL_QUESTION_FOR_CODEX @codex", code_lines=280, prose_repeat=240)
+    giant_msg = (
+        "@codex " + _verbose_report("长篇方案与完整源码", "TAIL_QUESTION_FOR_CODEX", code_lines=280, prose_repeat=240)
     )
-    assert len(giant_reply) > 16_000
+    assert len(giant_msg) > 16_000
 
     def script(agent, text):
-        if agent == "claude":
-            return giant_reply
         seen.append(text)
         return "收到尾部问题，已按需查阅。"
 
     st = Studio(tmp_path, adapter_factory=lambda a, pm, ws, **kw: FakeAdapter(a, script, pm, ws, **kw))
     with TestClient(create_app(tmp_path, st, allowed_hosts=TEST_HOSTS), headers=HDR) as client:
         room = client.post("/api/rooms", json={"name": "群聊超长测试"}).json()
-        r = client.post(f"/api/rooms/{room['id']}/messages", json={"text": "@claude 请给出详尽方案并转交"})
+        r = client.post(f"/api/rooms/{room['id']}/messages", json={"text": giant_msg})
         assert r.status_code == 202
         _wait(lambda: [m for m in client.get(f"/api/rooms/{room['id']}/messages").json()
                        if m["author"] == "codex" and m["status"] == "done"])
@@ -287,7 +285,7 @@ def test_ultra_long_chat_delta_compaction_and_cleanup(tmp_path):
         ctx_dir = tmp_path / ".studio" / "context" / f"room-{room['id']}"
         archived = list(ctx_dir.glob("msg-*.md"))
         assert len(archived) == 1
-        assert archived[0].read_text(encoding="utf-8") == giant_reply.strip()
+        assert archived[0].read_text(encoding="utf-8") == giant_msg.strip()
 
         # 删除讨论室时同步清理上下文归档目录
         del_r = client.delete(

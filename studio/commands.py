@@ -28,7 +28,7 @@ BUILTIN_COMMANDS: list[dict] = [
     {"name": "/diff", "aliases": [], "category": "工具", "insert": "/diff", "hint": "", "desc": "查看当前工作区 Git 改动清单与增删行数"},
     {"name": "/评审", "aliases": ["/review"], "category": "开发", "insert": "/评审 ", "hint": "@ai 评审重点", "desc": "针对当前工作区改动发起只读代码评审"},
     {"name": "/规划", "aliases": ["/plan"], "category": "开发", "insert": "/规划 ", "hint": "@ai 需求目标", "desc": "仅做只读架构拆解与实施计划，不改代码"},
-    {"name": "/记忆", "aliases": ["/memory"], "category": "知识", "insert": "/记忆 ", "hint": "关键词", "desc": "检索或浏览当前工作区共享记忆"},
+    {"name": "/总线", "aliases": ["/bus"], "category": "协作", "insert": "/总线", "hint": "", "desc": "查看 MCP 跨端消息总线状态与近期传递记录"},
     {"name": "/扩展", "aliases": ["/skills", "/plugins", "/mcp"], "category": "扩展", "insert": "/扩展", "hint": "", "desc": "查看项目与全局的 Skill / Plugin / MCP 扩展"},
     {"name": "/技能", "aliases": ["/skill"], "category": "扩展", "insert": "/技能 ", "hint": "技能名 @ai 任务", "desc": "按名称调用项目或全局 Skill 指导 AI 回复"},
     {"name": "/帮助", "aliases": ["/help"], "category": "工具", "insert": "/帮助", "hint": "", "desc": "显示全部可用 / 命令与用法速查"},
@@ -137,7 +137,7 @@ async def try_handle_command(room, text: str, gen: tuple[int, int]) -> bool:
             f"**讨论室状态**：`{room.name}`\n"
             f"- 工作区：`{room.s.paths.workspace}`（{git_txt}）\n"
             f"- 规则文件体检：{rules_txt}（自动拆分：{'开' if cfg.get('auto_split_rules', True) else '关'}）\n"
-            f"- 对话权限：**{PERM_CN.get(cfg.get('permission_mode', 'read-only'), '只读')}** · 联网：{'开' if cfg.get('web_search') else '关'}\n"
+            f"- 默认主理 AI：**{DISPLAY.get(cfg.get('default_agent', 'claude'), 'Claude')}** · 权限：**{PERM_CN.get(cfg.get('permission_mode', 'read-only'), '只读')}** · 联网：{'开' if cfg.get('web_search') else '关'}\n"
             f"- 活跃 AI 进程：{len(room.s.procman.running())}\n"
             + "\n".join(agents_lines)
         )
@@ -187,20 +187,28 @@ async def try_handle_command(room, text: str, gen: tuple[int, int]) -> bool:
         )
         return True
 
-    # 6. /memory | /记忆
-    if cmd in ("/记忆", "/memory"):
+    # 6. /总线 | /bus
+    if cmd in ("/总线", "/bus"):
         room.post("user", "chat", text)
-        kw = arg.lower()
-        items = [m for a in AGENTS for m in room.s.memory.list(a)]
-        if kw:
-            items = [m for m in items if kw in m["content"].lower() or kw in m["type"].lower()]
-        if not items:
-            room.post("system", "system", "未找到匹配的工作区记忆。" if kw else "当前工作区暂无共享记忆。")
+        bus = getattr(room.s, "bus", None)
+        if not bus:
+            room.post("system", "system", "跨端消息总线当前未启用。")
             return True
-        lines = [f"**工作区共享记忆（共 {len(items)} 条，展示最新 {min(12, len(items))} 条）**："]
-        for m in sorted(items, key=lambda x: x["created"], reverse=True)[:12]:
-            snippet = (m["content"].strip().splitlines() or [""])[0][:100]
-            lines.append(f"- `[{DISPLAY.get(m['agent'], m['agent'])} · {m['type']}]` {snippet}")
+        desktop = bus.desktop_peers()
+        flights = bus.recent_flights(limit=8)
+        lines = [
+            f"**跨端 MCP 消息总线 (`triad_bus`)**：在线（Socket：`{bus.sock_path}`）",
+            f"- 外部桌面端在线会话：{len(desktop)} 个" + (
+                "（" + "、".join(p["label"] for p in desktop[:6]) + "）" if desktop else ""
+            ),
+        ]
+        if flights:
+            lines.append("\n**最近消息传递**：")
+            for f in flights:
+                scope_tag = "讨论室" if f["scope"] == "studio" else "外部桌面"
+                lines.append(f"- `[{scope_tag}]` **{f['from_label']} → {f['to_label']}**（{f['status']}）：{f['preview']}")
+        else:
+            lines.append("- 暂无跨端传递记录。AI 会在需要协作时自主调用 `triad_bus.send_message`。")
         room.post("system", "system", "\n".join(lines))
         return True
 

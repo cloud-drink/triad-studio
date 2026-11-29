@@ -304,22 +304,22 @@ class ClaudeAdapter(AgentAdapter):
                "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--include-partial-messages"]
         if perm == "full":
-            cmd += ["--permission-mode", "bypassPermissions", "--setting-sources", "project,local"]
+            cmd += ["--permission-mode", "bypassPermissions", "--setting-sources", "user,project,local"]
         elif perm == "edit":
             tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"] + (
                 ["WebSearch", "WebFetch"] if self.web else []
             ) + bus_tools
             cmd += ["--permission-mode", "acceptEdits",
                     "--allowedTools", ",".join(tools),
-                    "--setting-sources", "project,local",
+                    "--setting-sources", "user,project,local",
                     "--strict-mcp-config"]
         else:
             tools = ["Read", "Glob", "Grep"] + (["WebSearch", "WebFetch"] if self.web else []) + bus_tools
             cmd += ["--permission-mode", "dontAsk",
                     "--allowedTools", ",".join(tools),
                     "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
-                    # 不加载用户级插件和钩子，减少上下文消耗；项目规则（CLAUDE.md）照常生效
-                    "--setting-sources", "project,local",
+                    # 加载用户全局/项目/本地配置（含全局 CLAUDE.md 与 Claude 原生项目记忆）
+                    "--setting-sources", "user,project,local",
                     # 不加载用户/项目配置的 MCP 服务器：它们的工具不受上面的只读白名单约束（仅放行工作室内 triad_bus）
                     "--strict-mcp-config"]
         if bus_cfg_path:
@@ -334,7 +334,7 @@ class ClaudeAdapter(AgentAdapter):
 
     async def start(self) -> None:
         self.proc = await self.procman.spawn(
-            self.build_cmd(), self.workspace, {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}, label="claude")
+            self.build_cmd(), self.workspace, None, label="claude")
         await write_json(self.proc, {"type": "control_request", "request_id": "init",
                                      "request": {"subtype": "initialize"}})
         while True:

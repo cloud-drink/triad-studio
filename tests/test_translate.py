@@ -137,7 +137,7 @@ def test_claude_cmd_readonly_and_resume():
     assert "Bash" in cmd[cmd.index("--disallowedTools") + 1]
     assert cmd[cmd.index("--resume") + 1] == "s1"
     assert cmd[cmd.index("--model") + 1] == "opus" and cmd[cmd.index("--effort") + 1] == "high"
-    assert cmd[cmd.index("--setting-sources") + 1] == "project,local"
+    assert cmd[cmd.index("--setting-sources") + 1] == "user,project,local"
     assert "--strict-mcp-config" in cmd
     web = make_adapter("claude", None, Path("/w"), web=True).build_cmd()
     assert "WebSearch" in web[web.index("--allowedTools") + 1]

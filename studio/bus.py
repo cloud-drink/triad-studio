@@ -35,6 +35,24 @@ MAX_FLIGHTS = 120
 MAX_SUMMARY_LEN = 2000
 
 
+def _norm_project(cwd: str) -> str:
+    raw = (cwd or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, RuntimeError):
+        return raw
+
+
+def _pending_key(client: str, project_path: str) -> str:
+    return f"{client}:pending:{project_path}" if project_path else f"{client}:pending"
+
+
+def _is_pending_peer(peer_id: str | None) -> bool:
+    return not peer_id or ":pending" in str(peer_id)
+
+
 def _short(text: str, limit: int = 120) -> str:
     clean = " ".join((text or "").split())
     return clean if len(clean) <= limit else clean[: limit - 1] + "…"
@@ -276,7 +294,7 @@ class MessageBus:
         client = str(caller.get("client") or "unknown").lower()
         if not peer_id:
             peer_id = f"{client}:{caller.get('pid') or uuid.uuid4().hex[:8]}"
-        cwd = str(caller.get("cwd") or "")
+        cwd = _norm_project(str(caller.get("cwd") or ""))
         proj = Path(cwd).name if cwd else ""
         label = DISPLAY.get(client, client.title())
         if proj:
@@ -307,23 +325,34 @@ class MessageBus:
         items.sort(key=lambda x: x.get("last_seen", 0), reverse=True)
         return items
 
-    def _resolve_desktop_target(self, to: str, sender_id: str) -> dict[str, Any] | None:
+    def _resolve_desktop_target(
+        self,
+        to: str,
+        sender_id: str,
+        *,
+        reply_to: str | None = None,
+    ) -> dict[str, Any] | None:
+        """桌面端精确路由：仅命中显式 peer_id、或由 reply_to 自动锁定回原对方会话；
+        泛指品牌名（如 to='codex'）返回 None，交由按项目隔离的待收槽让用户切到哪个会话就由哪个会话领走。"""
         self._prune_desktop_peers()
         raw = (to or "").strip()
-        if not raw:
-            return None
-        if raw in self._desktop_peers and raw != sender_id:
+        if raw and raw in self._desktop_peers and raw != sender_id:
             return self._desktop_peers[raw]
-        low = raw.lower()
-        alias = {"agy": "antigravity", "gemini": "antigravity"}.get(low, low)
-        cands = [
-            p for p in self._desktop_peers.values()
-            if p["peer_id"] != sender_id and (p.get("client") == alias or p.get("label", "").lower() == low)
-        ]
-        if not cands:
-            return None
-        cands.sort(key=lambda x: x.get("last_seen", 0), reverse=True)
-        return cands[0]
+        if reply_to:
+            orig = self._flight_by_id.get(reply_to)
+            if isinstance(orig, dict) and orig.get("scope") == "desktop":
+                cand_id = orig.get("from_peer") if orig.get("from_peer") != sender_id else orig.get("to_peer")
+                if cand_id and not _is_pending_peer(cand_id):
+                    if cand_id in self._desktop_peers:
+                        return self._desktop_peers[cand_id]
+                    # 对方虽暂时不在活跃表但已有明确 peer_id：仍锁定回该会话专属信箱
+                    client = str(cand_id).split(":", 1)[0].lower()
+                    return {
+                        "peer_id": str(cand_id),
+                        "client": client if client in AGENTS else str(orig.get("from_agent") or "claude"),
+                        "label": orig.get("from_label") if orig.get("from_peer") == cand_id else (orig.get("to_label") or str(cand_id)),
+                    }
+        return None
 
     # ---- 请求分发（Unix Socket & 进程内共用） ----
 
@@ -375,15 +404,17 @@ class MessageBus:
             reply_to = str(req.get("reply_to") or "").strip() or None
             request_id = str(req.get("request_id") or "").strip() or None
 
-            target = self._resolve_desktop_target(to, my_id)
+            target = self._resolve_desktop_target(to, my_id, reply_to=reply_to)
             if not target:
                 low = to.lower()
                 alias = {"agy": "antigravity", "gemini": "antigravity"}.get(low, low)
                 if alias not in AGENTS:
                     return {"ok": False, "error": f"未找到在线的外部桌面会话：{to}（可先调用 list_peers 查看）"}
-                target_id = f"{alias}:pending"
+                sender_cwd = me.get("cwd") or ""
+                sender_proj = me.get("project") or ""
+                target_id = _pending_key(alias, sender_cwd)
                 target_client = alias
-                target_label = f"{DISPLAY[alias]}（桌面待收）"
+                target_label = f"{DISPLAY[alias]} · {sender_proj}（待领）" if sender_proj else f"{DISPLAY[alias]}（桌面待领）"
             else:
                 target_id = target["peer_id"]
                 target_client = target["client"]
@@ -434,11 +465,23 @@ class MessageBus:
                     return {"ok": False, "error": f"消息不存在：{msg_id}"}
                 return {"ok": True, "message": dict(f)}
             inbox = list(self._desktop_inbox.pop(my_id, []))
-            pending_key = f"{me['client']}:pending"
-            if pending_key in self._desktop_inbox:
-                inbox.extend(self._desktop_inbox.pop(pending_key, []))
+            my_cwd = me.get("cwd") or ""
+            pending_keys = [_pending_key(me["client"], my_cwd)] if my_cwd else []
+            global_pending = f"{me['client']}:pending"
+            if global_pending not in pending_keys:
+                pending_keys.append(global_pending)
+            claimed: list[dict[str, Any]] = []
+            for pkey in pending_keys:
+                if pkey in self._desktop_inbox:
+                    claimed.extend(self._desktop_inbox.pop(pkey, []))
+            for f in claimed:
+                # 谁领走就记录实际接收会话 peer_id，后续 reply_to 自动锁定回该会话
+                f["to_peer"] = my_id
+                f["to_label"] = me["label"]
+                self.update_flight(f["id"], status="delivered", to_peer=my_id, to_label=me["label"])
             for f in inbox:
                 self.update_flight(f["id"], status="delivered")
+            inbox.extend(claimed)
             self._broadcast({"type": "bus_peers", "desktop_peers": self.desktop_peers()})
             recent = int(req.get("recent") or 0)
             hist = self.recent_flights(scope="desktop", limit=min(20, recent)) if recent > 0 else []

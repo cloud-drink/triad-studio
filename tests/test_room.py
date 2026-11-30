@@ -391,7 +391,7 @@ async def test_activity_streams_and_round_trips_without_changing_reply(make_stud
     task = asyncio.create_task(room.run_turn("codex"))
     await asyncio.wait_for(streaming.wait(), 5)
     expected = [
-        {"kind": "phase", "text": "正在准备会话"},
+        {"kind": "phase", "text": "正在启动会话"},
         {"kind": "phase", "text": "等待模型响应"},
         {"kind": "status", "text": "正在分析"},
         {"kind": "summary", "text": "正在查看接口"},

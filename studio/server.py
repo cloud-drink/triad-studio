@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 import sys
 import time
 import traceback
@@ -93,11 +94,48 @@ class LocalGuard:
         await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
 
 
-async def _reaper(cur) -> None:
+async def _reaper(get_studios, enforce_budget) -> None:
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(30)
         with contextlib.suppress(Exception):
-            await cur().reap_idle()  # 每次取当前工作区，切换后自动跟上
+            for s in list(get_studios()):
+                await s.reap_idle()
+            await enforce_budget(reserve=0)
+
+
+def _peek_cold_rooms(ws: Path) -> list[dict]:
+    """只读探测未打开项目的讨论室列表（不创建 .studio、不抢占 .instance.lock）。"""
+    db_path = ws / ".studio" / "studio.db"
+    if not db_path.is_file():
+        return []
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT r.id, r.name, r.created, "
+            "COALESCE(MAX(m.created), r.created) AS last_activity, "
+            "COUNT(m.id) AS message_count "
+            "FROM rooms r LEFT JOIN messages m ON m.room_id = r.id "
+            "GROUP BY r.id ORDER BY last_activity DESC, r.id DESC"
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "name": str(r["name"] or ""),
+                "created": float(r["created"] or 0),
+                "last_activity": float(r["last_activity"] or r["created"] or 0),
+                "message_count": int(r["message_count"] or 0),
+                "busy": [],
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            with contextlib.suppress(Exception):
+                con.close()
 
 
 async def _prepare(studio: Studio) -> None:
@@ -160,14 +198,45 @@ def create_app(workspace: Path, studio: Studio | None = None,
     studio_factory(workspace) 用于切换工作区时新建 Studio；recent_file 为 None 时用 workspaces.RECENT_FILE。
 
     当前 Studio 可以被替换（切换工作区），所以所有路由都在请求时通过 cur() 取当前的那个。"""
-    holder = {"studio": studio or studio_factory(workspace)}
+    init_studio = studio or studio_factory(workspace)
+    init_key = Path(init_studio.paths.workspace).resolve()
+    pool: dict[Path, Studio] = {init_key: init_studio}  # 多项目热驻留池：跨项目切换不杀进程，退出时统一清光
+    holder = {"studio": init_studio}
     retiring: set[Studio] = set()  # 正在关闭的旧 Studio（服务退出时兜底再关一次）
     sockets: dict[asyncio.Queue, Studio] = {}  # WebSocket 订阅队列 → 它所属的 Studio
     switch_lock = asyncio.Lock()
+    budget_lock = asyncio.Lock()
     picking = {"busy": False}  # 系统选择框同时只开一个
 
     def cur() -> Studio:
         return holder["studio"]
+
+    def all_studios() -> list[Studio]:
+        return list(pool.values())
+
+    async def enforce_process_budget(*, reserve: int = 0, exclude: tuple[int, str] | None = None) -> None:
+        """全局常驻进程上限控制（LRU）：超出 max_resident_procs 时仅回收最久未用的空闲进程，绝不打断正在回复的会话。"""
+        async with budget_lock:
+            try:
+                limit = max(1, int(cur().store.get_settings().get("max_resident_procs") or 3))
+            except Exception:
+                limit = 3
+            total = sum(s.running_count() for s in all_studios())
+            if total + reserve <= limit:
+                return
+            candidates: list[tuple[float, Studio, object, str, object]] = []
+            for s in all_studios():
+                for ts, rm, ag, ad in s.idle_adapters():
+                    if exclude is not None and s is cur() and (rm.id, ag) == exclude:
+                        continue
+                    candidates.append((ts, s, rm, ag, ad))
+            candidates.sort(key=lambda x: x[0])
+            for _, _, _, _, ad in candidates:
+                if total + reserve <= limit:
+                    break
+                with contextlib.suppress(Exception):
+                    await ad.close()
+                total -= 1
 
     # 测试环境默认把 Unix Socket 放在测试临时目录内，绝不触碰本机 ~/.ai-studio/*.sock
     is_test = "testserver" in set(allowed_hosts)
@@ -178,10 +247,23 @@ def create_app(workspace: Path, studio: Studio | None = None,
     hist_file = None if (is_test or bus_sock is not None) else bus_mod.BUS_HISTORY_FILE
     bus = bus_mod.MessageBus(eff_sock, get_studio=cur, mirror_to=mirror_target, history_path=hist_file)
     desktop_fallback_bus: bus_mod.MessageBus | None = None
-    holder["studio"].bus = bus
+
+    def _wire_studio(st: Studio) -> None:
+        st.bus = bus
+        st.before_adapter_start = lambda exclude=None: enforce_process_budget(reserve=1, exclude=exclude)
+
+    _wire_studio(init_studio)
 
     def info() -> dict:
         return {"current": str(cur().paths.workspace), "recent": workspaces.load_recent(recent_file)}
+
+    def _global_running_procs() -> list[dict]:
+        out: list[dict] = []
+        for s in all_studios():
+            ws_name = Path(s.paths.workspace).name
+            for p in s.procman.running():
+                out.append({**p, "workspace": ws_name})
+        return out
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -196,7 +278,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
                 await desktop_fallback_bus.start()
         await _prepare(cur())
         _remember(cur().paths.workspace, recent_file)
-        reaper = asyncio.create_task(_reaper(cur))
+        reaper = asyncio.create_task(_reaper(all_studios, enforce_process_budget))
         try:
             yield
         finally:
@@ -205,9 +287,14 @@ def create_app(workspace: Path, studio: Studio | None = None,
                 await desktop_fallback_bus.close()
                 desktop_fallback_bus = None
             await bus.close()
-            await cur().shutdown()
-            for old in list(retiring):
-                await old.shutdown()
+            # 硬红线：退出时遍历所有已挂载项目池与 retiring，清光全部 AI 进程及子进程
+            seen: set[int] = set()
+            for st in [*all_studios(), *list(retiring)]:
+                if id(st) not in seen:
+                    seen.add(id(st))
+                    with contextlib.suppress(Exception):
+                        await st.shutdown()
+            pool.clear()
 
     app = FastAPI(title="AI 脑力工作室", lifespan=lifespan)
     app.add_middleware(LocalGuard, allowed_hosts=allowed_hosts)
@@ -247,7 +334,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
     def state():
         s = cur()
         return {"workspace": str(s.paths.workspace),
-                "processes": s.procman.running(),
+                "processes": _global_running_procs(),
                 "settings": s.store.get_settings(),
                 "agents": [{"id": a, "name": DISPLAY[a]} for a in AGENTS]}
 
@@ -387,15 +474,37 @@ def create_app(workspace: Path, studio: Studio | None = None,
         return cur().store.get_settings()
 
     @app.put("/api/settings")
-    def put_settings(payload: dict = Body(...)):
+    async def put_settings(payload: dict = Body(...)):
         _check_settings(payload)
-        return cur().store.update_settings(payload)
+        updated = cur().store.update_settings(payload)
+        if "max_resident_procs" in payload:
+            await enforce_process_budget(reserve=0)
+        return updated
 
     @app.post("/api/stop-all")
     async def stop_all():
+        for s in all_studios():
+            await s.stop_all()
+        return {"ok": True, "processes": _global_running_procs()}
+
+    @app.post("/api/rooms/{room_id}/prewarm")
+    async def prewarm_room(room_id: int, payload: dict = Body(default={})):
         s = cur()
-        await s.stop_all()
-        return {"ok": True, "processes": s.procman.running()}
+        room = room_or_404(room_id, s)
+        cfg = s.store.get_settings()
+        force = bool((payload or {}).get("force"))
+        if not force and not cfg.get("prewarm_lead", True):
+            return {"ok": True, "skipped": True, "reason": "prewarm_disabled"}
+        req_agent = (payload or {}).get("agent")
+        target = req_agent if req_agent in AGENTS else (
+            cfg.get("default_agent") if cfg.get("default_agent") in AGENTS else "claude"
+        )
+        ad = room.adapter(target)
+        if ad.running:
+            room.last_used[target] = time.time()
+            return {"ok": True, "agent": target, "running": True, "prewarmed": False}
+        s.spawn(room.prewarm(target), room_id=room_id)
+        return {"ok": True, "agent": target, "running": False, "starting": True}
 
     @app.get("/api/memory")
     def memory():
@@ -909,6 +1018,100 @@ def create_app(workspace: Path, studio: Studio | None = None,
     def get_workspaces():
         return info()
 
+    @app.get("/api/projects")
+    def get_projects():
+        """返回多项目树（Projects）：含当前与最近项目及其讨论室、最近活跃时间与后台运行态。"""
+        cur_ws = Path(cur().paths.workspace).resolve()
+        recent = workspaces.load_recent(recent_file)
+        ordered_paths: list[Path] = []
+        seen: set[Path] = set()
+        for raw in [str(cur_ws), *recent]:
+            try:
+                p = Path(raw).expanduser().resolve()
+            except (OSError, RuntimeError):
+                continue
+            if p not in seen and p.is_dir():
+                seen.add(p)
+                ordered_paths.append(p)
+        projects: list[dict] = []
+        for p in ordered_paths:
+            pooled = pool.get(p)
+            if pooled is not None and not pooled.closed:
+                busy_map = pooled.busy_rooms()
+                raw_rooms = pooled.store.list_rooms()
+                rooms_out = [
+                    {
+                        "id": r["id"],
+                        "name": r["name"],
+                        "created": r.get("created") or 0,
+                        "last_activity": r.get("last_activity") or r.get("created") or 0,
+                        "message_count": r.get("message_count") or 0,
+                        "busy": busy_map.get(r["id"], []),
+                    }
+                    for r in raw_rooms
+                ]
+                rooms_out.sort(key=lambda x: (x["last_activity"], x["id"]), reverse=True)
+                projects.append({
+                    "path": str(p),
+                    "name": p.name or str(p),
+                    "active": p == cur_ws,
+                    "loaded": True,
+                    "running_count": pooled.running_count(),
+                    "busy_count": sum(len(v) for v in busy_map.values()),
+                    "rooms": rooms_out,
+                })
+            else:
+                projects.append({
+                    "path": str(p),
+                    "name": p.name or str(p),
+                    "active": p == cur_ws,
+                    "loaded": False,
+                    "running_count": 0,
+                    "busy_count": 0,
+                    "rooms": _peek_cold_rooms(p),
+                })
+        return {"current": str(cur_ws), "projects": projects}
+
+    @app.delete("/api/projects")
+    async def remove_project(payload: dict = Body(...)):
+        """从 Projects 列表中移除项目；若已在热池中则释放其进程与锁。"""
+        raw = payload.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(422, "path 必须是文件夹路径")
+        target = Path(raw.strip()).expanduser().resolve()
+        async with switch_lock:
+            cur_ws = Path(cur().paths.workspace).resolve()
+            if target == cur_ws:
+                # 若还有其他项目，先自动切过去再关当前项目
+                others = [
+                    Path(p).expanduser().resolve()
+                    for p in workspaces.load_recent(recent_file)
+                    if Path(p).expanduser().resolve() != cur_ws and Path(p).is_dir()
+                ]
+                if not others:
+                    raise HTTPException(409, "不能移除唯一打开的当前项目")
+                next_ws = others[0]
+                if next_ws in pool and not pool[next_ws].closed:
+                    nxt = pool[next_ws]
+                else:
+                    nxt = studio_factory(next_ws)
+                    _wire_studio(nxt)
+                    await _prepare(nxt)
+                    pool[next_ws] = nxt
+                old = cur()
+                holder["studio"] = app.state.studio = nxt
+                kick_sockets(old, str(next_ws))
+            removed = pool.pop(target, None)
+            if removed is not None:
+                retiring.add(removed)
+                try:
+                    await removed.shutdown()
+                finally:
+                    retiring.discard(removed)
+            with contextlib.suppress(OSError):
+                workspaces.remove_recent(target, recent_file)
+            return info()
+
     @app.post("/api/workspace")
     async def switch_workspace(payload: dict = Body(...)):
         raw = payload.get("path")
@@ -926,23 +1129,24 @@ def create_app(workspace: Path, studio: Studio | None = None,
             old = cur()
             if target == Path(old.paths.workspace).resolve():
                 return info()
-            # 先建好新的再关旧的：新工作区打不开或被另一实例占用时当前工作区原样保留
-            try:
-                new = studio_factory(target)
-                new.bus = bus
-                await _prepare(new)
-            except WorkspaceLocked as e:
-                raise HTTPException(409, str(e)) from None
-            except Exception as e:
-                raise HTTPException(422, f"无法打开工作区：{e}") from None
+            # 热驻留池：目标已在池中直接复用，否则懒加载打开；旧项目保留在池中继续跑后台任务
+            existing = pool.get(target)
+            if existing is not None and not existing.closed:
+                new = existing
+            else:
+                try:
+                    new = studio_factory(target)
+                    _wire_studio(new)
+                    await _prepare(new)
+                except WorkspaceLocked as e:
+                    raise HTTPException(409, str(e)) from None
+                except Exception as e:
+                    raise HTTPException(422, f"无法打开工作区：{e}") from None
+                pool[target] = new
             holder["studio"] = app.state.studio = new  # 从这一刻起新请求都走新工作区
-            retiring.add(old)
-            try:
-                kick_sockets(old, str(target))
-                await old.shutdown()  # 取消旧任务、结束旧工作区的全部 AI 进程
-            finally:
-                retiring.discard(old)
+            kick_sockets(old, str(target))
             _remember(target, recent_file)
+            await enforce_process_budget(reserve=0)
             return info()
 
     @app.post("/api/workspace/pick")

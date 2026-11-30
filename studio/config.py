@@ -65,6 +65,8 @@ DEFAULT_SETTINGS: dict = {
     "auto_split_rules": True,  # 规则文件（AGENTS.md / CLAUDE.md）超 20KB 时自动无损拆分并留备份
     "turn_timeout_sec": 300,
     "idle_close_min": 15,
+    "max_resident_procs": 3,  # 全局常驻 AI 进程上限（超出时按 LRU 回收最久未用的空闲进程，绝不中断回复中的会话）
+    "prewarm_lead": True,     # 打开讨论室时自动预热默认主理 AI
     "default_models": {"claude": None, "codex": None, "antigravity": None},
     "default_efforts": {"claude": None, "codex": None, "antigravity": None},
 }

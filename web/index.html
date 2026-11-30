@@ -41,18 +41,19 @@
         </button>
       </div>
       <div id="sidebar-content">
-        <button type="button" id="workspace" class="ws-btn" title="切换工作区" aria-expanded="false">
-          <span class="ws-icon" aria-hidden="true"><svg class="icon"><use href="assets/icons.svg#folder"></use></svg></span>
-          <span class="workspace-text"><span class="label">工作区</span><span id="workspace-name">正在加载…</span></span>
-          <svg class="icon chevron" aria-hidden="true"><use href="assets/icons.svg#chevron"></use></svg>
-        </button>
-        <button id="new-room" type="button">
-          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#plus"></use></svg>
-          新建讨论室
-        </button>
-        <div class="room-nav">
-          <div class="label" id="rooms-label">讨论室</div>
-          <ul id="rooms" aria-labelledby="rooms-label"></ul>
+        <div class="projects-nav" aria-label="Projects 与讨论室">
+          <div class="projects-head">
+            <span class="projects-title">Projects</span>
+            <div class="projects-head-actions">
+              <button type="button" id="projects-collapse-btn" class="icon-button projects-icon-btn" title="折叠或展开全部项目" aria-label="折叠或展开全部项目">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#filter"></use></svg>
+              </button>
+              <button type="button" id="add-project-btn" class="icon-button projects-icon-btn" title="添加项目文件夹" aria-label="添加项目文件夹">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder-plus"></use></svg>
+              </button>
+            </div>
+          </div>
+          <div id="projects-tree" class="projects-tree" role="tree" aria-label="项目与会话列表"></div>
         </div>
         <div class="bus-peers-nav" id="desktop-bus-box" aria-label="外部桌面在线会话">
           <div class="bus-peers-head">

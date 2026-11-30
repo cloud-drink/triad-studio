@@ -273,7 +273,7 @@ def _two_ws(tmp_path):
     return a, b
 
 
-def test_switch_workspace_shuts_down_old_and_serves_new(tmp_path, _isolated_recent):
+def test_switch_workspace_keeps_hot_pool_and_shuts_all_on_exit(tmp_path, _isolated_recent):
     a, b = _two_ws(tmp_path)
     fac = _Factory()
     app = create_app(a, allowed_hosts=TEST_HOSTS, studio_factory=fac, recent_file=_isolated_recent)
@@ -285,7 +285,8 @@ def test_switch_workspace_shuts_down_old_and_serves_new(tmp_path, _isolated_rece
         res = client.post("/api/workspace", json={"path": str(b)})
         assert res.status_code == 200
         assert res.json() == {"current": str(b), "recent": [str(b), str(a)]}
-        assert fac.shutdowns.get(id(old)) == 1 and len(fac.made) == 2
+        # 多项目热池：切换工作区时不杀旧项目，而是保留在池中
+        assert fac.shutdowns.get(id(old)) is None and len(fac.made) == 2
         assert client.get("/api/rooms").json() == []
         assert client.get("/api/state").json()["workspace"] == str(b)
         assert app.state.studio is fac.made[1]
@@ -297,10 +298,13 @@ def test_switch_workspace_shuts_down_old_and_serves_new(tmp_path, _isolated_rece
         # 切到同一个工作区：直接返回，不重建
         assert client.post("/api/workspace", json={"path": str(b) + "/"}).json()["current"] == str(b)
         assert len(fac.made) == 2
-        # 切回去：旧库里的讨论室还在
+        # 切回旧工作区：直接复用热池中的原实例，无需重新构造
         client.post("/api/workspace", json={"path": str(a)})
+        assert len(fac.made) == 2
+        assert app.state.studio is old
         assert [r["name"] for r in client.get("/api/rooms").json()] == ["旧室"]
-    assert fac.shutdowns.get(id(fac.made[2])) == 1  # 退出时关掉当前的
+    # 应用退出时遍历全池，所有项目全部优雅关闭
+    assert all(fac.shutdowns.get(id(s)) == 1 for s in fac.made)
 
 
 def test_switch_to_missing_path_422_keeps_current(tmp_path, _isolated_recent):
@@ -344,7 +348,7 @@ def test_workspace_endpoints_require_x_studio(tmp_path, _isolated_recent, monkey
         assert client.get("/api/state").json()["workspace"] == str(a)  # pick 只返回路径，不切换
 
 
-def test_switch_while_replying_ends_old_turns_and_processes(tmp_path, _isolated_recent):
+def test_switch_while_replying_keeps_background_turn_and_shuts_on_exit(tmp_path, _isolated_recent):
     import asyncio as _asyncio
     a, b = _two_ws(tmp_path)
     reg = {}
@@ -359,14 +363,22 @@ def test_switch_while_replying_ends_old_turns_and_processes(tmp_path, _isolated_
         wait_for(lambda: client.get(f"/api/rooms/{room['id']}/status").json()["busy"] == ["codex"])
         tasks = list(old.tasks)
         assert tasks
+        # 切去项目 B：旧项目正在回复的任务继续在后台运行，不被粗暴打断
         assert client.post("/api/workspace", json={"path": str(b)}).status_code == 200
-        assert all(t.done() for t in tasks) and not old.tasks
-        assert ad.closed >= 1 and not ad.running
-        assert old.procman.running() == []
+        assert not all(t.done() for t in tasks)
+        assert ad.running
+        # /api/projects 能实时看到项目 A 正在后台回复
+        projs = client.get("/api/projects").json()["projects"]
+        proj_a = next(p for p in projs if p["path"] == str(a))
+        assert proj_a["busy_count"] == 1 and proj_a["rooms"][0]["busy"] == ["codex"]
+        # 同时项目 B 也能独立并行发消息
         room2 = client.post("/api/rooms", json={"name": "新"}).json()
         client.post(f"/api/rooms/{room2['id']}/messages", json={"text": "@codex hi"})
         wait_for(lambda: [m for m in client.get(f"/api/rooms/{room2['id']}/messages").json()
                           if m["author"] == "codex" and m["status"] == "done"])
+    # 退出工作室时，包括后台运行中的旧项目在内全部清光
+    assert ad.closed >= 1 and not ad.running
+    assert all(fac.shutdowns.get(id(s)) == 1 for s in fac.made)
 
 
 def test_switch_closes_websockets_of_old_workspace(tmp_path, _isolated_recent):
@@ -391,8 +403,8 @@ def test_switch_closes_websockets_of_old_workspace(tmp_path, _isolated_recent):
 
 
 def test_concurrent_switches_are_serialized(tmp_path, _isolated_recent):
-    import asyncio as _asyncio
     import threading
+    import time as _time
     dirs = [tmp_path / f"w{i}" for i in range(4)]
     for d in dirs:
         d.mkdir()
@@ -400,16 +412,11 @@ def test_concurrent_switches_are_serialized(tmp_path, _isolated_recent):
     base = _Factory()
 
     def slow_factory(ws):
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        _time.sleep(0.06)
         st = base(ws)
-        orig = st.shutdown
-
-        async def shutdown():
-            state["now"] += 1
-            state["max"] = max(state["max"], state["now"])
-            await _asyncio.sleep(0.1)
-            state["now"] -= 1
-            await orig()
-        st.shutdown = shutdown
+        state["now"] -= 1
         return st
 
     app = create_app(dirs[0], allowed_hosts=TEST_HOSTS, studio_factory=slow_factory,
@@ -427,8 +434,56 @@ def test_concurrent_switches_are_serialized(tmp_path, _isolated_recent):
         cur = app.state.studio
         assert client.get("/api/state").json()["workspace"] == str(cur.paths.workspace)
         assert len(base.made) == 4
-        assert all(base.shutdowns.get(id(s)) == 1 for s in base.made if s is not cur)
-    assert base.shutdowns.get(id(cur)) == 1
+    assert all(base.shutdowns.get(id(s)) == 1 for s in base.made)
+
+
+def test_projects_lru_budget_prewarm_and_warm_phase(tmp_path, _isolated_recent):
+    """验证默认 3 个常驻进程 LRU 回收、主理 AI 预热及热连接跳过「正在启动会话」。"""
+    a, b = _two_ws(tmp_path)
+    fac = _Factory()
+    app = create_app(a, allowed_hosts=TEST_HOSTS, studio_factory=fac, recent_file=_isolated_recent)
+    with TestClient(app, headers=HDR) as client:
+        # 校验默认配置：3 常驻 + 15 分钟休眠 + 预热开启
+        cfg = client.get("/api/settings").json()
+        assert cfg["max_resident_procs"] == 3
+        assert cfg["idle_close_min"] == 15
+        assert cfg["prewarm_lead"] is True
+
+        r1 = client.post("/api/rooms", json={"name": "一室"}).json()["id"]
+        # 1. 预热默认主理 AI（Claude）
+        pw = client.post(f"/api/rooms/{r1}/prewarm", json={})
+        assert pw.status_code == 200 and pw.json()["agent"] == "claude"
+        wait_for(lambda: fac.made[0].room(r1).adapter("claude").running)
+
+        # 2. 热连接直发消息：活动轨迹不再出现“正在启动会话”
+        client.post(f"/api/rooms/{r1}/messages", json={"text": "热连接测试"})
+        wait_for(lambda: [m for m in client.get(f"/api/rooms/{r1}/messages").json()
+                          if m["author"] == "claude" and m["status"] == "done"])
+        reply = [m for m in client.get(f"/api/rooms/{r1}/messages").json() if m["author"] == "claude"][-1]
+        phases = [x["text"] for x in (reply.get("meta", {}).get("activity") or [])]
+        assert "正在启动会话" not in phases and "等待模型响应" in phases
+
+        # 3. 继续拉起 codex、antigravity（共 3 个），再切到项目 B 启动第 4 个 -> LRU 回收最久未用的空闲进程，总数保持 <= 3
+        client.post(f"/api/rooms/{r1}/messages", json={"text": "@codex hi"})
+        wait_for(lambda: [m for m in client.get(f"/api/rooms/{r1}/messages").json()
+                          if m["author"] == "codex" and m["status"] == "done"])
+        client.post(f"/api/rooms/{r1}/messages", json={"text": "@antigravity hi"})
+        wait_for(lambda: [m for m in client.get(f"/api/rooms/{r1}/messages").json()
+                          if m["author"] == "antigravity" and m["status"] == "done"])
+        assert fac.made[0].running_count() == 3
+
+        client.post("/api/workspace", json={"path": str(b)})
+        r2 = client.post("/api/rooms", json={"name": "二室"}).json()["id"]
+        client.post(f"/api/rooms/{r2}/messages", json={"text": "跨项目触发 LRU"})
+        wait_for(lambda: [m for m in client.get(f"/api/rooms/{r2}/messages").json()
+                          if m["author"] == "claude" and m["status"] == "done"])
+        total_running = sum(s.running_count() for s in fac.made)
+        assert total_running <= 3
+
+        # 4. DELETE /api/projects 移除项目 A 并释放其进程
+        rm = client.request("DELETE", "/api/projects", json={"path": str(a)})
+        assert rm.status_code == 200
+        assert fac.shutdowns.get(id(fac.made[0])) == 1
 
 
 def test_startup_cleans_and_records_recent(tmp_path, _isolated_recent):

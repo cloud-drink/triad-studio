@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 RECENT_FILE = Path.home() / ".ai-studio" / "recent.json"
-RECENT_LIMIT = 8
+RECENT_LIMIT = 20
 PICK_SCRIPT = 'POSIX path of (choose folder with prompt "选择工作区")'
 
 
@@ -45,12 +45,7 @@ def load_recent(path: Path | None = None) -> list[str]:
     return out
 
 
-def add_recent(ws: Path, path: Path | None = None, limit: int = RECENT_LIMIT) -> list[str]:
-    """把 ws 放到最前（去重、最多 limit 个），原子写入后返回新列表。"""
-    file = _path(path)
-    item = str(ws)
-    items = [item] + [p for p in load_recent(file) if p != item]
-    items = items[:limit]
+def _write_recent(file: Path, items: list[str]) -> list[str]:
     file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".recent-", suffix=".tmp")
     try:
@@ -62,6 +57,22 @@ def add_recent(ws: Path, path: Path | None = None, limit: int = RECENT_LIMIT) ->
             os.unlink(tmp)
         raise
     return items
+
+
+def add_recent(ws: Path, path: Path | None = None, limit: int = RECENT_LIMIT) -> list[str]:
+    """把 ws 放到最前（去重、最多 limit 个），原子写入后返回新列表。"""
+    file = _path(path)
+    item = str(ws)
+    items = [item] + [p for p in load_recent(file) if p != item]
+    return _write_recent(file, items[:limit])
+
+
+def remove_recent(ws: Path | str, path: Path | None = None) -> list[str]:
+    """从最近项目列表中移除指定工作区，原子写入后返回新列表。"""
+    file = _path(path)
+    target = Path(ws).expanduser()
+    items = [p for p in load_recent(file) if not same_path(p, target)]
+    return _write_recent(file, items)
 
 
 async def pick_folder() -> str | None:

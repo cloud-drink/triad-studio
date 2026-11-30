@@ -306,3 +306,90 @@ def test_desktop_file_mailbox_without_daemon(tmp_path: Path):
     )
     assert got["ok"] and len(got["inbox"]) == 1
     assert got["inbox"][0]["summary"] == "工作室关闭状态下桌面端照常互通"
+
+
+def test_desktop_project_scoped_pending_and_reply_pinning(tmp_path: Path):
+    """验证桌面端两层规则：
+    1. 泛指 to='codex' 投进同项目待收槽，同项目任意会话（即使不是最近在线的那个）都能直接领走，且跨项目不串台；
+    2. 领取并带 reply_to 回复后，后续来回自动锁定进两两专属会话信箱，同项目其他会话拿不到。"""
+    from studio.bus import handle_desktop_file_rpc
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    mailbox = tmp_path / "desktop_mailbox.json"
+    hist = tmp_path / "bus_history.json"
+
+    # 同项目下 Codex #1 先上线过；跨项目 Codex #3 在 proj_b 上线
+    handle_desktop_file_rpc(
+        {"action": "list_peers", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:a1", "cwd": str(proj_a)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    handle_desktop_file_rpc(
+        {"action": "list_peers", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:b3", "cwd": str(proj_b)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+
+    # proj_a 的 Claude 发泛指 to="codex"
+    sent = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:a1", "cwd": str(proj_a)},
+            "to": "codex", "summary": "请复核 proj_a 的路由逻辑",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert sent["ok"]
+    fid1 = sent["flight"]["id"]
+
+    # 1. proj_b 的 Codex #3 绝对领不到 proj_a 的消息
+    b3_got = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:b3", "cwd": str(proj_b)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert b3_got["ok"] and b3_got["inbox"] == []
+
+    # 2. 用户切到 proj_a 的另一个新会话 Codex #2，照样直接领走（不会被猜错塞进 Codex #1）
+    a2_got = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:a2", "cwd": str(proj_a)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert a2_got["ok"] and len(a2_got["inbox"]) == 1
+    assert a2_got["inbox"][0]["id"] == fid1
+
+    # 3. Codex #2 带 reply_to 回传给 Claude #1（自动锁定回 claude:a1 专属信箱）
+    rep = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "codex", "peer_id": "codex:a2", "cwd": str(proj_a)},
+            "to": "claude", "reply_to": fid1, "summary": "已复核，有两处边界问题",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert rep["ok"] and rep["flight"]["to_peer"] == "claude:a1"
+    fid2 = rep["flight"]["id"]
+
+    # Claude #1 收到回信后再带 reply_to 回复 -> 自动锁定回 codex:a2 专属信箱
+    follow = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:a1", "cwd": str(proj_a)},
+            "to": "codex", "reply_to": fid2, "summary": "两处都修好了，请再看一眼",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert follow["ok"] and follow["flight"]["to_peer"] == "codex:a2"
+
+    # 同项目 Codex #1 抢不到锁定给 Codex #2 的后续回复；只有 Codex #2 能收到
+    a1_got = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:a1", "cwd": str(proj_a)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert a1_got["ok"] and a1_got["inbox"] == []
+    a2_got2 = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:a2", "cwd": str(proj_a)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert a2_got2["ok"] and len(a2_got2["inbox"]) == 1
+    assert a2_got2["inbox"][0]["summary"] == "两处都修好了，请再看一眼"

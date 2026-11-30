@@ -38,11 +38,88 @@ function icon(name, cls = "icon") {
   return svg;
 }
 
+function _svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
+
+let _brandGradSeq = 0;
+
 function agentAvatar(agent) {
-  const image = el("img", "agent-avatar");
-  image.src = `assets/${agent}.png`;
-  image.alt = "";
-  return image;
+  const wrap = el("span", "agent-avatar brand-avatar");
+  wrap.dataset.agent = agent;
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = _svgEl("svg", { viewBox: "0 0 28 28", class: `brand-svg brand-${agent}` });
+
+  if (agent === "claude") {
+    // Claude 12 瓣暖陶土星芒：回复时旋转 + 径向分散再聚拢组合
+    const spin = _svgEl("g", { class: "c-spin" });
+    for (let i = 0; i < 12; i++) {
+      const ang = i * 30;
+      const ray = _svgEl("g", { class: "c-ray", style: `--ang:${ang}deg;--delay:${(i % 4) * 0.08}s` });
+      ray.appendChild(_svgEl("rect", {
+        class: "c-petal",
+        x: "12.85",
+        y: "3.2",
+        width: "2.3",
+        height: i % 2 === 0 ? "8.2" : "6.8",
+        rx: "1.15",
+        fill: "currentColor",
+      }));
+      spin.appendChild(ray);
+    }
+    spin.appendChild(_svgEl("circle", { class: "c-core", cx: "14", cy: "14", r: "2.6", fill: "currentColor" }));
+    svg.appendChild(spin);
+  } else if (agent === "codex") {
+    // GPT / Codex 六瓣几何交织花结：回复时旋转 + 六瓣分散展开再精密咬合组合
+    const spin = _svgEl("g", { class: "g-spin" });
+    for (let i = 0; i < 6; i++) {
+      const ang = i * 60;
+      const arm = _svgEl("g", { class: "g-arm", style: `--ang:${ang}deg;--delay:${(i % 3) * 0.1}s` });
+      arm.appendChild(_svgEl("path", {
+        class: "g-petal",
+        d: "M14 5.2 C16.9 5.2 18.6 7.3 18.0 10.1 C17.5 12.1 15.6 13.0 14 13.0 C12.4 13.0 10.7 11.7 10.7 9.6 C10.7 7.2 12.1 5.2 14 5.2 Z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.85",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }));
+      spin.appendChild(arm);
+    }
+    spin.appendChild(_svgEl("circle", { class: "g-core", cx: "14", cy: "14", r: "2.0", fill: "currentColor" }));
+    svg.appendChild(spin);
+  } else {
+    // Antigravity / Gemini 四角星芒 + 双星点：回复时旋转 + 呼吸闪亮高光
+    const gid = `agy-grad-${++_brandGradSeq}`;
+    const defs = _svgEl("defs");
+    const grad = _svgEl("linearGradient", { id: gid, x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
+    grad.appendChild(_svgEl("stop", { offset: "0%", "stop-color": "#39d0e0" }));
+    grad.appendChild(_svgEl("stop", { offset: "52%", "stop-color": "#5f88f8" }));
+    grad.appendChild(_svgEl("stop", { offset: "100%", "stop-color": "#a974ff" }));
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    const halo = _svgEl("circle", { class: "a-halo", cx: "14", cy: "14", r: "9.5", fill: `url(#${gid})` });
+    const starWrap = _svgEl("g", { class: "a-spin" });
+    starWrap.appendChild(_svgEl("path", {
+      class: "a-star",
+      d: "M14 3.4 C15.2 9.4 18.6 12.8 24.6 14 C18.6 15.2 15.2 18.6 14 24.6 C12.8 18.6 9.4 15.2 3.4 14 C9.4 12.8 12.8 9.4 14 3.4 Z",
+      fill: `url(#${gid})`,
+    }));
+    const sparks = _svgEl("g", { class: "a-sparks" });
+    sparks.appendChild(_svgEl("path", {
+      class: "a-spark a-spark-1",
+      d: "M22.2 4.2 C22.5 5.6 23.2 6.3 24.6 6.6 C23.2 6.9 22.5 7.6 22.2 9.0 C21.9 7.6 21.2 6.9 19.8 6.6 C21.2 6.3 21.9 5.6 22.2 4.2 Z",
+      fill: "#5ee7f2",
+    }));
+    sparks.appendChild(_svgEl("circle", { class: "a-spark a-spark-2", cx: "6.4", cy: "21.6", r: "1.35", fill: "#b58dff" }));
+    svg.append(halo, starWrap, sparks);
+  }
+
+  wrap.appendChild(svg);
+  return wrap;
 }
 
 // 轻量悬浮通知（替代阻塞式的 alert）
@@ -1116,20 +1193,47 @@ function workspaceName(path) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 }
 
+function formatShortAge(ts) {
+  if (!ts) return "";
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (sec < 60) return "刚刚";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day}d`;
+  const mo = Math.floor(day / 30);
+  return `${mo}mo`;
+}
+
+let collapsedProjects = new Set();
+try {
+  const raw = JSON.parse(localStorage.getItem("studio-collapsed-projects") || "[]");
+  if (Array.isArray(raw)) collapsedProjects = new Set(raw);
+} catch {}
+function saveCollapsedProjects() {
+  try { localStorage.setItem("studio-collapsed-projects", JSON.stringify([...collapsedProjects])); } catch {}
+}
+let projectsCache = [];
+
 // 顶栏
 async function refreshState() {
   try {
     const s = await api("/api/state");
     if (workspace && s.workspace !== workspace) { resetWorkspace(s.workspace); return; }  // 别处切换了工作区
     workspace = s.workspace;
-    $("#workspace-name").textContent = workspaceName(s.workspace);
-    $("#workspace").title = `切换工作区：${s.workspace}`;
+    if ($("#workspace-name")) $("#workspace-name").textContent = workspaceName(s.workspace);
+    if ($("#workspace")) $("#workspace").title = `切换工作区：${s.workspace}`;
     const procs = $("#procs");
-    const processLabel = "运行中 " + s.processes.length;
+    const cap = s.settings?.max_resident_procs || 3;
+    const processLabel = `常驻 ${s.processes.length}/${cap}`;
     procs.dataset.state = s.processes.length ? "active" : "idle";
+    procs.title = `全局活跃 AI 进程 ${s.processes.length} / 上限 ${cap}（空闲 ${s.settings?.idle_close_min || 15} 分钟自动休眠）`;
     if (procs.textContent !== processLabel) {
       procs.textContent = processLabel;
       loadAgents().catch(() => {});
+      loadProjectsTree({ autoOpen: false }).catch(() => {});
     }
     settings = s.settings;
     $("#web-toggle").checked = !!s.settings.web_search;
@@ -1204,50 +1308,74 @@ $("#stop-all").onclick = async () => {
 };
 setInterval(refreshState, 5000);
 
-// 工作区菜单
-$("#workspace").onclick = async () => {
-  const dd = Dropdown.open($("#workspace"), "ws-menu");
-  if (!dd) return;
-  dd.body.appendChild(Dropdown.item("选择文件夹…", async () => {
-    dd.close();
-    let res;
-    try { res = await api("/api/workspace/pick", { method: "POST" }); }
-    catch (err) { showToast("无法选择文件夹：" + err.message, "error"); return; }
-    if (res.path) switchWorkspace(res.path);
-  }, { leading: icon("folder") }));
-  const loading = el("div", "dropdown-note", "加载中…");
-  dd.body.appendChild(loading);
-  let info;
-  try { info = await api("/api/workspaces"); }
-  catch (err) { loading.textContent = "加载失败：" + err.message; return; }
-  if (dd.closed) return;
-  loading.remove();
-  dd.body.appendChild(el("div", "dropdown-label", "最近"));
-  const options = el("div", "dropdown-options");
-  dd.body.appendChild(options);
-  const recent = info.recent.length ? info.recent : [info.current];
-  recent.forEach((p) => {
-    const cur = p === info.current;
-    options.appendChild(Dropdown.item(workspaceName(p), () => { dd.close(); switchWorkspace(p); },
-      { selected: cur, disabled: cur, title: p, detail: p, leading: icon("folder") }));
-  });
-  dd.reposition();
-};
-
-async function switchWorkspace(path) {
-  if (path === workspace) return;
-  const ok = await confirmDialog("切换工作区", [`切换会结束当前所有 AI 进程，确定切换到 ${path}？`], "切换", { primary: true });
-  if (!ok) return;
-  try {
-    const res = await api("/api/workspace", { method: "POST", body: { path } });
-    resetWorkspace(res.current);
-  } catch (err) { showToast("切换失败：" + err.message, "error"); }
+// Projects 树管理（热切换，不中断其他项目后台回复）
+async function pickAndAddProject() {
+  let res;
+  try { res = await api("/api/workspace/pick", { method: "POST" }); }
+  catch (err) { showToast("无法选择文件夹：" + err.message, "error"); return; }
+  if (res.path) {
+    collapsedProjects.delete(res.path);
+    saveCollapsedProjects();
+    await switchWorkspace(res.path);
+  }
 }
 
-// 工作区已切换：关掉旧连接、清空状态，整体重新加载
-function resetWorkspace(newWs) {
-  if (newWs && newWs === resetFor) return;  // 同一次切换（接口返回 + workspace_changed）只刷新一次
+if ($("#add-project-btn")) $("#add-project-btn").onclick = pickAndAddProject;
+if ($("#projects-collapse-btn")) {
+  $("#projects-collapse-btn").onclick = () => {
+    const nonActive = projectsCache.filter((p) => !p.active).map((p) => p.path);
+    const anyExpanded = nonActive.some((p) => !collapsedProjects.has(p));
+    if (anyExpanded) nonActive.forEach((p) => collapsedProjects.add(p));
+    else projectsCache.forEach((p) => collapsedProjects.delete(p.path));
+    saveCollapsedProjects();
+    renderProjectsTree();
+  };
+}
+
+let pendingRoomAfterSwitch = null;
+
+async function switchWorkspace(path, targetRoomId = null) {
+  if (path === workspace) {
+    if (targetRoomId != null) openRoom(targetRoomId);
+    return;
+  }
+  pendingRoomAfterSwitch = targetRoomId;
+  try {
+    const res = await api("/api/workspace", { method: "POST", body: { path } });
+    resetWorkspace(res.current, targetRoomId);
+  } catch (err) {
+    pendingRoomAfterSwitch = null;
+    showToast("切换项目失败：" + err.message, "error");
+  }
+}
+
+async function removeProject(proj) {
+  const ok = await confirmDialog("从列表移除项目", [
+    `将「${proj.name}」从左侧 Projects 列表移除并释放其常驻 AI 进程。`,
+    "项目文件、讨论记录与结论文件均保留在磁盘上，随时可重新添加。",
+  ], "移除");
+  if (!ok) return;
+  try {
+    const res = await api("/api/projects", { method: "DELETE", body: { path: proj.path } });
+    collapsedProjects.delete(proj.path);
+    saveCollapsedProjects();
+    if (res.current && res.current !== workspace) {
+      resetWorkspace(res.current);
+    } else {
+      await loadProjectsTree({ autoOpen: false });
+      refreshState();
+    }
+    showToast(`已移除项目「${proj.name}」`, "info");
+  } catch (err) {
+    showToast("移除失败：" + err.message, "error");
+  }
+}
+
+// 工作区已切换：热切视图（旧项目保持热驻留），拉取目标项目的房间与状态
+function resetWorkspace(newWs, targetRoomId = pendingRoomAfterSwitch) {
+  if (newWs && newWs === resetFor && targetRoomId == null) return;
   resetFor = newWs || null;
+  pendingRoomAfterSwitch = null;
   workspace = newWs || null;
   workspaceVersion++;
   ModelMenu.reset();
@@ -1256,10 +1384,9 @@ function resetWorkspace(newWs) {
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   currentRoom = null; roomList = [];
   clearChat();
-  $("#rooms").textContent = "";
   showView("chat");
   refreshState();
-  loadRooms().catch(() => { $("#procs").textContent = "已断开"; });
+  loadProjectsTree({ autoOpen: true, targetRoomId }).catch(() => { $("#procs").textContent = "已断开"; });
   CodingUI.refreshBadgeAndRoomCard();
   if (typeof ExtensionsUI !== "undefined") ExtensionsUI.refreshBadge();
   loadDynamicCommands();
@@ -1283,34 +1410,151 @@ function clearChat() {
   updateDiscussionDisplay();
 }
 
-// 讨论室；autoOpen=false 时不自动打开第一个讨论室（留在当前页面，如回收站）
-async function loadRooms(autoOpen = true) {
-  const request = ++roomsRequest;
-  const rooms = await api("/api/rooms");
-  if (request !== roomsRequest) return;
-  roomList = rooms;
-  const ul = $("#rooms"); ul.textContent = "";
-  roomList.forEach((r) => {
-    const li = el("li", r.id === currentRoom ? "room active" : "room");
-    li.dataset.id = r.id;
-    const open = el("button", "room-name");
-    open.append(icon("bubble"), el("span", "", r.name));
-    open.type = "button";
-    open.title = r.name;
-    open.onclick = () => openRoom(r.id);
-    const del = el("button", "room-del icon-button");
-    del.type = "button"; del.title = "删除讨论室";
-    del.setAttribute("aria-label", `删除讨论室「${r.name}」`);
-    del.appendChild(icon("trash"));
-    del.onclick = () => deleteRoom(r);
-    li.append(open, del);
-    ul.appendChild(li);
+function renderProjectsTree() {
+  const tree = $("#projects-tree");
+  if (!tree) return;
+  tree.replaceChildren();
+  const activeWs = workspace;
+  projectsCache.forEach((proj) => {
+    const isActiveProj = proj.active || proj.path === activeWs;
+    const isCollapsed = collapsedProjects.has(proj.path);
+    const group = el("div", "project-group" + (isActiveProj ? " is-active" : "") + (isCollapsed ? " is-collapsed" : ""));
+    group.dataset.project = proj.path;
+
+    const head = el("div", "project-head");
+    const toggleBtn = el("button", "project-toggle");
+    toggleBtn.type = "button";
+    toggleBtn.title = proj.path;
+    toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
+    toggleBtn.append(
+      icon("folder", "icon project-folder-icon"),
+      el("span", "project-name", proj.name),
+    );
+    if (proj.busy_count > 0) {
+      const spin = el("span", "act-spinner project-busy-spin");
+      spin.title = `${proj.busy_count} 位 AI 正在后台回复`;
+      toggleBtn.appendChild(spin);
+    } else if (proj.running_count > 0) {
+      const dot = el("span", "project-warm-dot");
+      dot.title = `${proj.running_count} 个常驻进程待命`;
+      toggleBtn.appendChild(dot);
+    }
+    toggleBtn.onclick = () => {
+      if (collapsedProjects.has(proj.path)) collapsedProjects.delete(proj.path);
+      else collapsedProjects.add(proj.path);
+      saveCollapsedProjects();
+      renderProjectsTree();
+    };
+
+    const actions = el("div", "project-actions");
+    const addBtn = el("button", "icon-button project-act-btn");
+    addBtn.type = "button";
+    addBtn.title = `在「${proj.name}」中新建讨论室`;
+    addBtn.setAttribute("aria-label", `在「${proj.name}」中新建讨论室`);
+    addBtn.appendChild(icon("plus"));
+    addBtn.onclick = async (e) => {
+      e.stopPropagation();
+      collapsedProjects.delete(proj.path);
+      saveCollapsedProjects();
+      if (proj.path !== workspace) {
+        await switchWorkspace(proj.path);
+      }
+      newRoom();
+    };
+    actions.appendChild(addBtn);
+
+    if (projectsCache.length > 1) {
+      const rmBtn = el("button", "icon-button project-act-btn project-rm-btn");
+      rmBtn.type = "button";
+      rmBtn.title = `从列表移除「${proj.name}」`;
+      rmBtn.setAttribute("aria-label", `从列表移除项目「${proj.name}」`);
+      rmBtn.appendChild(icon("close"));
+      rmBtn.onclick = (e) => { e.stopPropagation(); removeProject(proj); };
+      actions.appendChild(rmBtn);
+    }
+
+    head.append(toggleBtn, actions);
+    group.appendChild(head);
+
+    if (!isCollapsed) {
+      const ul = el("ul", "project-rooms");
+      if (!proj.rooms || !proj.rooms.length) {
+        const empty = el("li", "project-empty", "暂无讨论室");
+        empty.onclick = async () => {
+          if (proj.path !== workspace) await switchWorkspace(proj.path);
+          newRoom();
+        };
+        ul.appendChild(empty);
+      } else {
+        proj.rooms.forEach((r) => {
+          const active = isActiveProj && r.id === currentRoom;
+          const isBusy = Array.isArray(r.busy) && r.busy.length > 0;
+          const li = el("li", "room project-room" + (active ? " active" : "") + (isBusy ? " is-busy" : ""));
+          li.dataset.id = r.id;
+          li.dataset.project = proj.path;
+
+          const open = el("button", "room-name");
+          open.type = "button";
+          open.title = `${proj.name} / ${r.name}`;
+          open.appendChild(el("span", "project-room-title", r.name));
+          if (isBusy) {
+            const busySpin = el("span", "act-spinner room-busy-spin");
+            busySpin.title = `${r.busy.map((a) => NAMES[a] || a).join("、")} 正在回复`;
+            open.appendChild(busySpin);
+          } else {
+            const age = formatShortAge(r.last_activity || r.created);
+            if (age) open.appendChild(el("span", "project-room-age", age));
+          }
+          open.onclick = () => {
+            if (proj.path !== workspace) switchWorkspace(proj.path, r.id);
+            else openRoom(r.id);
+          };
+
+          const del = el("button", "room-del icon-button");
+          del.type = "button";
+          del.title = "删除讨论室";
+          del.setAttribute("aria-label", `删除讨论室「${r.name}」`);
+          del.appendChild(icon("trash"));
+          del.onclick = async (e) => {
+            e.stopPropagation();
+            if (proj.path !== workspace) await switchWorkspace(proj.path);
+            deleteRoom(r);
+          };
+          li.append(open, del);
+          ul.appendChild(li);
+        });
+      }
+      group.appendChild(ul);
+    }
+    tree.appendChild(group);
   });
+  updateNavigation();
+}
+
+async function loadProjectsTree({ autoOpen = true, targetRoomId = null } = {}) {
+  const request = ++roomsRequest;
+  const data = await api("/api/projects");
+  if (request !== roomsRequest) return;
+  if (data.current) workspace = data.current;
+  projectsCache = Array.isArray(data.projects) ? data.projects : [];
+  const activeProj = projectsCache.find((p) => p.active || p.path === workspace);
+  roomList = activeProj ? (activeProj.rooms || []) : [];
+  if (activeProj) collapsedProjects.delete(activeProj.path);
+  renderProjectsTree();
   if (currentRoom && !roomList.some((r) => r.id === currentRoom)) closeRoom();
-  if (autoOpen && !currentRoom && roomList.length) openRoom(roomList[0].id);
+  if (targetRoomId != null && roomList.some((r) => r.id === targetRoomId)) {
+    openRoom(targetRoomId);
+  } else if (autoOpen && !currentRoom && roomList.length) {
+    openRoom(roomList[0].id);
+  }
   updateHeading();
   updateNavigation();
   updateComposer();
+}
+
+// 兼容旧调用入口
+async function loadRooms(autoOpen = true) {
+  return loadProjectsTree({ autoOpen });
 }
 async function newRoom() {
   let nativeProjectIds = [];
@@ -1362,7 +1606,8 @@ async function newRoom() {
     openRoom(r.id);
   } catch (err) { showToast("新建失败：" + err.message, "error"); }
 }
-$("#new-room").onclick = $("#empty-new-room").onclick = newRoom;
+if ($("#new-room")) $("#new-room").onclick = newRoom;
+if ($("#empty-new-room")) $("#empty-new-room").onclick = newRoom;
 
 // 当前讨论室已不存在：回到空白状态
 function closeRoom() {
@@ -1547,6 +1792,8 @@ async function openRoom(id) {
   connectWs(id, tok);  // 先连 WebSocket 再拉最近一屏历史，按消息 id 去重
   CodingUI.refreshBadgeAndRoomCard();
   refreshRoomNativeMemory(tok);
+  // 打开讨论室时按配置静默预热默认主理 AI（已存活则仅刷新活跃时间）
+  api(`/api/rooms/${id}/prewarm`, { method: "POST", body: {} }).catch(() => {});
   try { await catchUp(tok, { initial: true }); } catch (err) { if (tok === roomTok) $("#messages").appendChild(el("div", "sys", "加载失败：" + err.message)); }
 }
 
@@ -1736,12 +1983,20 @@ function updateDiscussionDisplay() {
 }
 
 function activityPanel(live) {
-  const panel = el("details", "activity-panel");
+  const panel = el("details", "activity-panel" + (live ? " is-live" : " is-done"));
   const summary = el("summary");
   const feed = el("ol", "activity-feed");
   feed.setAttribute("role", "list");
-  summary.append(icon("pulse"), el("span", "activity-title", "思考与活动"));
-  if (live) summary.appendChild(el("span", "activity-live", "实时"));
+  const headIcon = el("span", "activity-head-icon");
+  if (live) {
+    headIcon.appendChild(el("span", "act-spinner"));
+  } else {
+    const chk = el("span", "act-check");
+    chk.appendChild(icon("check"));
+    headIcon.appendChild(chk);
+  }
+  summary.append(headIcon, el("span", "activity-title", live ? "正在思考与执行" : "思考与活动"));
+  if (live) summary.appendChild(el("span", "activity-live", "进行中"));
   summary.appendChild(el("span", "activity-preview", live ? "等待模型响应" : ""));
   summary.appendChild(icon("chevron", "icon activity-chevron"));
   panel.append(summary, feed);
@@ -1755,6 +2010,51 @@ const activityStates = { pending: "等待中", running: "进行中", done: "完�
 const activityIcons = { "运行命令": "terminal", "修改文件": "file", "写入文件": "file",
   "读取文件": "file", "删除文件": "file", "移动文件": "file" };
 
+function syncActivityNode(entry, status) {
+  if (!entry || entry.dataset.nodeStatus === status) return;
+  entry.dataset.nodeStatus = status;
+  let node = entry.querySelector(":scope > .activity-node");
+  if (!node) {
+    node = el("span", "activity-node");
+    node.setAttribute("aria-hidden", "true");
+    entry.prepend(node);
+  }
+  node.replaceChildren();
+  if (status === "running") {
+    node.appendChild(el("span", "act-spinner"));
+  } else if (status === "done") {
+    const chk = el("span", "act-check");
+    chk.appendChild(icon("check"));
+    node.appendChild(chk);
+  } else if (status === "failed") {
+    const fail = el("span", "act-fail");
+    fail.appendChild(icon("close"));
+    node.appendChild(fail);
+  } else {
+    node.appendChild(el("span", "act-dot"));
+  }
+}
+
+function syncActivityFeedNodes(feed, live) {
+  const items = [...feed.children];
+  items.forEach((entry, idx) => {
+    const isLast = idx === items.length - 1;
+    const isTool = entry.classList.contains("tool");
+    const st = entry.dataset.state || "";
+    if (isTool && (st === "failed" || st === "declined" || st === "interrupted")) {
+      syncActivityNode(entry, "failed");
+      entry.removeAttribute("aria-current");
+    } else if (live && (isLast || (isTool && (st === "running" || st === "pending")))) {
+      syncActivityNode(entry, "running");
+      if (isLast) entry.setAttribute("aria-current", "step");
+      else entry.removeAttribute("aria-current");
+    } else {
+      syncActivityNode(entry, "done");
+      entry.removeAttribute("aria-current");
+    }
+  });
+}
+
 function showActivity(row, index, item = {}) {
   const { kind, text, action, state, detail, revision = 0 } = item;
   if (typeof text !== "string" || !["phase", "status", "summary", "commentary", "tool"].includes(kind) ||
@@ -1767,6 +2067,9 @@ function showActivity(row, index, item = {}) {
   if (!entry) {
     entry = el("li", "activity-entry " + kind);
     entry.dataset.index = index;
+    const node = el("span", "activity-node");
+    node.setAttribute("aria-hidden", "true");
+    entry.appendChild(node);
     if (kind === "tool") {
       const operation = el("span", "activity-operation");
       operation.append(el("span", "activity-action"), el("span", "activity-state"));
@@ -1796,18 +2099,14 @@ function showActivity(row, index, item = {}) {
     // 实时事件和补拉快照可能交错，累计文本只接受更长的版本。
     value.textContent = text;
   }
+  syncActivityFeedNodes(feed, live);
   const latest = feed.lastElementChild;
-  if (live) {
-    const current = feed.querySelector("[aria-current]");
-    if (current !== latest) {
-      current?.removeAttribute("aria-current");
-      latest.setAttribute("aria-current", "step");
-    }
+  if (live && latest) {
     const status = row.querySelector(".reply-status");
     const stage = latest.matches(".summary") ? "正在分析"
       : latest.matches(".commentary") ? "正在汇报进度"
-      : latest.matches(".tool") ? latest.querySelector(".activity-action").textContent : latest.textContent;
-    if (status.textContent !== stage) status.textContent = stage;
+      : latest.matches(".tool") ? latest.querySelector(".activity-action").textContent : latest.querySelector(".activity-text").textContent;
+    if (status && status.textContent !== stage) status.textContent = stage;
     if (stick) feed.scrollTop = feed.scrollHeight;
   }
   const actions = new Map();
@@ -1816,9 +2115,10 @@ function showActivity(row, index, item = {}) {
     actions.set(action, (actions.get(action) || 0) + 1);
   }
   const best = live ? latest : feed.querySelector(".commentary, .summary") || latest;
-  const preview = actions.size
-    ? [...actions].map(([action, count]) => `${action} ${count} 次`).join(" · ")
-    : (best.querySelector(".activity-text").textContent || best.textContent).replace(/\s+/g, " ");
+  const totalSteps = feed.children.length;
+  const preview = !live && actions.size
+    ? `${totalSteps} 步 · ` + [...actions].map(([action, count]) => `${action} ${count} 次`).join(" · ")
+    : (!live && totalSteps > 1 ? `已完成 ${totalSteps} 步 · ` : "") + (best ? (best.querySelector(".activity-text").textContent || best.textContent).replace(/\s+/g, " ") : "");
   panel.querySelector(".activity-preview").textContent = preview;
 }
 
@@ -2074,6 +2374,7 @@ function onEvent(ev) {
     loadRooms().catch(() => {});
   } else if (ev.type === "turn_start") {
     loadAgents().catch(() => {});
+    loadProjectsTree({ autoOpen: false }).catch(() => {});
   } else if (ev.type === "delta") {
     const d = streamingEl(ev.message_id); if (!d) return;
     appendReply(d, ev.text);
@@ -2096,6 +2397,7 @@ function onEvent(ev) {
     }
   } else if (ev.type === "turn_end") {
     loadAgents().catch(() => {}); loadStatus().catch(() => {}); refreshState(); refreshInspectorSummary();
+    loadProjectsTree({ autoOpen: false }).catch(() => {});
   }
 }
 
@@ -2159,7 +2461,7 @@ $("#stop").onclick = () => currentRoom && api(`/api/rooms/${currentRoom}/stop`, 
 
 // 右侧 Inspector 快捷事件绑定
 if ($("#insp-settings-btn")) $("#insp-settings-btn").onclick = () => showView("settings");
-if ($("#insp-ws-row")) $("#insp-ws-row").onclick = () => $("#workspace")?.click();
+if ($("#insp-ws-row")) $("#insp-ws-row").onclick = pickAndAddProject;
 if ($("#insp-rules-row")) $("#insp-rules-row").onclick = () => openRulesDrawer();
 if ($("#insp-native-mem-row")) $("#insp-native-mem-row").onclick = () => openNativeMemoryDrawer();
 if ($("#insp-ext-row")) $("#insp-ext-row").onclick = () => showView("extensions");
@@ -2240,8 +2542,11 @@ function composerModelAgent(text = $("#input").value.trim(), recipients = draftR
 function refreshComposerModel(agent = composerModelAgent()) {
   const button = $("#composer-model");
   const { name, effort } = ModelMenu.describe(agent, readAgentModel(agent));
-  const avatar = button.querySelector("img");
-  if (avatar.getAttribute("src") !== `assets/${agent}.png`) avatar.src = `assets/${agent}.png`;
+  const curAvatar = button.querySelector(".agent-avatar");
+  if (curAvatar && curAvatar.dataset.agent !== agent) {
+    const nextAvatar = agentAvatar(agent);
+    curAvatar.replaceWith(nextAvatar);
+  }
   button.querySelector(".composer-model-agent").textContent = NAMES[agent];
   button.querySelector(".composer-model-name").textContent = name;
   const level = button.querySelector(".composer-model-effort");
@@ -2322,10 +2627,14 @@ function updateHeading() {
 function updateNavigation() {
   const view = $("main").dataset.view;
   document.querySelectorAll(".room").forEach((row) => {
-    const active = view === "chat" && Number(row.dataset.id) === currentRoom;
+    const sameProj = !row.dataset.project || row.dataset.project === workspace;
+    const active = view === "chat" && sameProj && Number(row.dataset.id) === currentRoom;
     row.classList.toggle("active", active);
-    if (active) row.querySelector(".room-name").setAttribute("aria-current", "page");
-    else row.querySelector(".room-name").removeAttribute("aria-current");
+    const btn = row.querySelector(".room-name");
+    if (btn) {
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+    }
   });
   document.querySelectorAll(".nav").forEach((button) => {
     if (button.dataset.view === view) button.setAttribute("aria-current", "page");
@@ -2745,8 +3054,8 @@ async function renderSettings() {
         "read-only": "只读（仅读写排查外禁止修改）",
         edit: "修改（工作区可写 + 隔离 MCP）",
         full: "完全（无沙箱限制）",
-        true: "开启（推荐 · 自动留备份）",
-        false: "关闭（仅预警不自动改）",
+        true: key === "prewarm_lead" ? "开启（推荐 · 进房自动预热主理 AI）" : "开启（推荐 · 自动留备份）",
+        false: key === "prewarm_lead" ? "关闭（发消息时再启动）" : "关闭（仅预警不自动改）",
       };
       const items = opts.map((o) => ({ value: String(o), label: NAMES[o] || labels[o] || String(o) }));
       const btn = el("button", "coding-select-btn setting-glass-select");
@@ -2797,10 +3106,12 @@ async function renderSettings() {
       ].map(makeField),
     },
     {
-      title: "超时与进程回收",
+      title: "常驻进程与休眠",
       rows: [
+        ["prewarm_lead", "进讨论室自动预热主理 AI", "select", ["true", "false"]],
+        ["max_resident_procs", "全局常驻 AI 进程上限（LRU 自动回收）", "number"],
+        ["idle_close_min", "闲置自动休眠（分钟）", "number"],
         ["turn_timeout_sec", "单次回复超时（秒）", "number"],
-        ["idle_close_min", "闲置自动关闭（分钟）", "number"],
       ].map(makeField),
     },
     {

@@ -167,7 +167,11 @@ class Store:
 
     @_locked
     def list_rooms(self) -> list[dict]:
-        return [self._room_dict(r) for r in self.db.execute("SELECT * FROM rooms ORDER BY id").fetchall()]
+        rows = self.db.execute(
+            "SELECT r.*, COALESCE(MAX(m.created), r.created) AS last_activity, COUNT(m.id) AS message_count "
+            "FROM rooms r LEFT JOIN messages m ON m.room_id = r.id GROUP BY r.id ORDER BY r.id"
+        ).fetchall()
+        return [self._room_dict(r) for r in rows]
 
     @_locked
     def get_room_native_memory(self, room_id: int) -> dict:

@@ -147,6 +147,7 @@ class Studio:
         self.deleting: set[int] = set()  # 正在删除的讨论室：期间当作不存在
         self.closed = False  # 已关闭（退出 / 切换工作区）：不再开讨论室、不再启动 AI
         self.coding_lock = asyncio.Lock()  # 串行化 worktree 的合并与清理
+        self.before_adapter_start = None  # 可选异步钩子：启动新 AI 进程前做全局 LRU 预算回收
 
     def release_lock(self) -> None:
         lock = getattr(self, "_lock", None)
@@ -552,6 +553,34 @@ class Studio:
         for r in list(self.rooms.values()):
             await r.reap_idle(minutes)
 
+    def running_adapters(self) -> list[tuple[float, RoomRuntime, str, AgentAdapter, bool]]:
+        """返回本工作区所有存活的适配器：(last_used, room, agent, adapter, is_busy)。"""
+        out: list[tuple[float, RoomRuntime, str, AgentAdapter, bool]] = []
+        for r in list(self.rooms.values()):
+            room_busy = (r.discussion is not None) or (r.coding is not None)
+            for a, ad in list(r.adapters.items()):
+                if ad.running:
+                    busy = room_busy or (a in r.active)
+                    out.append((r.last_used.get(a, 0.0), r, a, ad, busy))
+        return out
+
+    def idle_adapters(self) -> list[tuple[float, RoomRuntime, str, AgentAdapter]]:
+        """返回本工作区可被 LRU 回收的空闲存活适配器（按最久未使用升序）。"""
+        idle = [(ts, r, a, ad) for ts, r, a, ad, busy in self.running_adapters() if not busy]
+        idle.sort(key=lambda x: x[0])
+        return idle
+
+    def running_count(self) -> int:
+        return len(self.running_adapters())
+
+    def busy_rooms(self) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {}
+        for rid, r in list(self.rooms.items()):
+            active = [a for a in AGENTS if a in r.active]
+            if active:
+                out[rid] = active
+        return out
+
     # 模型列表缓存（读取失败时兜底）
     def cached_models(self, agent: str) -> list[dict]:
         try:
@@ -585,6 +614,7 @@ class RoomRuntime:
         self.coding = None  # 进行中的 CodingRunState
         self.bus_msg_ids: dict[str, int] = {}  # flight_id -> 讨论室中对应的 kind="bus" 消息 id
         self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
+        self._prewarming: set[str] = set()     # 正在预热启动中的 AI
         self.deleted = False
 
     # 基础
@@ -674,31 +704,32 @@ class RoomRuntime:
                 cfg.get("permission_mode") or "read-only")
 
     def adapter(self, agent: str) -> AgentAdapter:
-        if self.deleted or self.s.closed:
-            raise RuntimeError("讨论室已删除或工作室已关闭")
-        if agent not in self.adapters:
-            st = self.s.store.agent_state(self.id, agent)
-            model, effort, web, perm = self.desired(agent)
-            extra: dict = {}
-            if self.s.bus is not None:
-                try:
-                    sig = inspect.signature(self.s.factory)
-                    accepts_bus = "bus_config" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_bus = False
-                if accepts_bus:
-                    extra["bus_config"] = {
-                        "sock": self.s.bus.sock_path,
-                        "room_id": self.id,
-                        "config_dir": self.s.paths.context,
-                    }
-            self.adapters[agent] = self.s.factory(
-                agent, self.s.procman, self.s.paths.workspace,
-                session_id=st["session_id"], model=model, effort=effort, web=web, permission=perm,
-                **extra)
-        return self.adapters[agent]
+        with self.s._rooms_lock:
+            if self.deleted or self.s.closed:
+                raise RuntimeError("讨论室已删除或工作室已关闭")
+            if agent not in self.adapters:
+                st = self.s.store.agent_state(self.id, agent)
+                model, effort, web, perm = self.desired(agent)
+                extra: dict = {}
+                if self.s.bus is not None:
+                    try:
+                        sig = inspect.signature(self.s.factory)
+                        accepts_bus = "bus_config" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_bus = False
+                    if accepts_bus:
+                        extra["bus_config"] = {
+                            "sock": self.s.bus.sock_path,
+                            "room_id": self.id,
+                            "config_dir": self.s.paths.context,
+                        }
+                self.adapters[agent] = self.s.factory(
+                    agent, self.s.procman, self.s.paths.workspace,
+                    session_id=st["session_id"], model=model, effort=effort, web=web, permission=perm,
+                    **extra)
+            return self.adapters[agent]
 
     def _sync_settings(self, agent: str, adapter: AgentAdapter) -> None:
         """设置改动（联网、权限级别、默认模型/强度）对已存在的适配器也生效：不同才应用，避免无谓重启。"""
@@ -926,11 +957,45 @@ class RoomRuntime:
                   f"{DISPLAY[agent]} 的上一段会话无法恢复，已开启新会话（之前的上下文已丢失）")
         return True
 
+    async def prewarm(self, agent: str | None = None) -> dict:
+        """进入讨论室时按需预热默认主理 AI（已存活则仅刷新 last_used，不重启）。"""
+        cfg = self.settings()
+        target = agent if agent in AGENTS else (
+            cfg.get("default_agent") if cfg.get("default_agent") in AGENTS else "claude"
+        )
+        if self.deleted or self.s.closed:
+            return {"agent": target, "running": False, "prewarmed": False}
+        ad = self.adapter(target)
+        self._sync_settings(target, ad)
+        if ad.running:
+            self.last_used[target] = time.time()
+            return {"agent": target, "running": True, "prewarmed": False}
+        if target in self._prewarming or target in self.active:
+            return {"agent": target, "running": False, "prewarmed": False, "starting": True}
+        self._prewarming.add(target)
+        try:
+            hook = self.s.before_adapter_start
+            if hook is not None:
+                await hook(exclude=(self.id, target))
+            if self.deleted or self.s.closed:
+                return {"agent": target, "running": False, "prewarmed": False}
+            await asyncio.wait_for(ad.ensure_started(), min(90, cfg.get("turn_timeout_sec", 300)))
+            self.last_used[target] = time.time()
+            self._take_context_reset(target, ad)
+            return {"agent": target, "running": ad.running, "prewarmed": True}
+        except Exception:
+            return {"agent": target, "running": ad.running, "prewarmed": False}
+        finally:
+            self._prewarming.discard(target)
+
     async def run_turn(self, agent: str, body: str | None = None, upto: int | None = None) -> str | None:
         """让一个 AI 回复一次。返回去掉记忆标记后的回复文本；出错且无内容时返回 None。
         upto：本次输入只包含到这条消息（不给则取发送时的最新消息）。
         第一次 await 之前就预留消息行，所以并行回合里各行顺序 = 调用顺序，与谁先完成无关。"""
-        activity = [{"kind": "phase", "text": "正在准备会话"}]
+        adapter = self.adapter(agent)
+        self._sync_settings(agent, adapter)
+        was_running = bool(adapter.running)
+        activity = [{"kind": "phase", "text": "等待模型响应" if was_running else "正在启动会话"}]
         slot = self.post(agent, "chat", "", status="streaming", meta={"activity": activity.copy()})["id"]
         self.active.add(agent)
         self.publish(type="turn_start", agent=agent, message_id=slot)
@@ -942,7 +1007,6 @@ class RoomRuntime:
         finished = False  # 收到 done 事件
         streaming_answer = False
         gen = None
-        adapter = None
         started_at = time.time()
         prompt_sent = ""
         native_sig_sent = ""
@@ -958,10 +1022,10 @@ class RoomRuntime:
                         f"已自动无损拆分为精简主文件（{sp['new_bytes'] / 1024:.1f} KB）+ `{sp['status_path']}` + `{sp['history_path']}`，"
                         f"原文件已备份至 `.studio/backups/{sp['backup_name']}`（可在右侧面板一键还原）。",
                     )
-            adapter = self.adapter(agent)
-            self._sync_settings(agent, adapter)
             timeout = self.settings()["turn_timeout_sec"]
             # 先启动再组织输入：启动时若原会话恢复失败（context_reset），这一轮就要带开场说明
+            if not adapter.running and self.s.before_adapter_start is not None:
+                await self.s.before_adapter_start(exclude=(self.id, agent))
             try:
                 await asyncio.wait_for(adapter.ensure_started(), timeout)
             except asyncio.TimeoutError:
@@ -979,7 +1043,8 @@ class RoomRuntime:
             sent_upto = snap
             prompt_sent = text
             gen = adapter.send(text).__aiter__()
-            self._record_activity(slot, agent, activity, "phase", "等待模型响应")
+            if not was_running:
+                self._record_activity(slot, agent, activity, "phase", "等待模型响应")
             while True:
                 try:
                     ev = await asyncio.wait_for(gen.__anext__(), timeout)

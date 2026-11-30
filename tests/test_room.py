@@ -168,6 +168,33 @@ async def test_context_reset_during_send_resends_preamble_next_time(make_studio)
     assert "讨论室「架构」" not in ad.inputs[3]
 
 
+async def test_context_reset_silent_on_new_room_and_preserved_across_prewarm(make_studio):
+    reg = {}
+    st = make_studio(lambda a, t: "好", reg)
+    # 1) 全新讨论室（数据库从未存过 session_id）：即便底层发生 context_reset 也不误报“之前的上下文已丢失”
+    r_new = st.room(st.store.create_room("新室")["id"])
+    ad_new = r_new.adapter("claude")
+    ad_new.context_reset = True
+    await r_new.handle_user("@claude 首轮你好")
+    sys_new = [m["content"] for m in st.store.messages(r_new.id) if m["kind"] == "system"]
+    assert not any("无法恢复" in s for s in sys_new)
+    assert "讨论室「新室」" in ad_new.inputs[0]
+
+    # 2) 已有历史会话的讨论室：prewarm 阶段若恢复失败，留到真实发言时提示并重发开场 preamble
+    r_old = st.room(st.store.create_room("旧室")["id"])
+    await r_old.handle_user("@claude 第一句")
+    ad_old = reg["claude"][-1]
+    await ad_old.close()
+    ad_old.fail_resume = True
+    await r_old.prewarm("claude")
+    assert ad_old.context_reset is True  # 预热不提前吞掉标记
+    await r_old.handle_user("@claude 第二句")
+    assert ad_old.context_reset is False
+    assert "讨论室「旧室」" in ad_old.inputs[1]
+    sys_old = [m["content"] for m in st.store.messages(r_old.id) if m["kind"] == "system"]
+    assert sum("Claude 的上一段会话无法恢复" in s for s in sys_old) == 1
+
+
 async def test_stop_all_closes_adapters(make_studio):
     reg = {}
     st = make_studio(lambda a, t: "好", reg)

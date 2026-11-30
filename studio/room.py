@@ -949,12 +949,14 @@ class RoomRuntime:
         return "\n\n".join(parts), sent_sig
 
     def _take_context_reset(self, agent: str, adapter: AgentAdapter) -> bool:
-        """适配器换了新会话（原会话无法恢复）时提示用户并清掉标记。"""
+        """适配器换了新会话（原会话无法恢复）时提示用户并清掉标记。
+        仅在数据库已记录过历史会话 ID（即确实有过对话上下文）时才弹“上下文已丢失”提示。"""
         if not adapter.context_reset:
             return False
         adapter.context_reset = False
-        self.post("system", "system",
-                  f"{DISPLAY[agent]} 的上一段会话无法恢复，已开启新会话（之前的上下文已丢失）")
+        if self.s.store.agent_state(self.id, agent).get("session_id"):
+            self.post("system", "system",
+                      f"{DISPLAY[agent]} 的上一段会话无法恢复，已开启新会话（之前的上下文已丢失）")
         return True
 
     async def prewarm(self, agent: str | None = None) -> dict:
@@ -981,7 +983,7 @@ class RoomRuntime:
                 return {"agent": target, "running": False, "prewarmed": False}
             await asyncio.wait_for(ad.ensure_started(), min(90, cfg.get("turn_timeout_sec", 300)))
             self.last_used[target] = time.time()
-            self._take_context_reset(target, ad)
+            # 不在预热阶段消费 ad.context_reset：留给下一次真实 run_turn 统一提示并重发开场 preamble
             return {"agent": target, "running": ad.running, "prewarmed": True}
         except Exception:
             return {"agent": target, "running": ad.running, "prewarmed": False}

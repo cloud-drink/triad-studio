@@ -20,8 +20,8 @@ if os.environ.get("FAKE_LOG"):
         f.write(json.dumps({"argv": argv}) + "\n")
 
 session = argv[argv.index("--resume") + 1] if "--resume" in argv else "sess-new"
-if session == "missing":
-    print("No conversation found with session ID: missing", file=sys.stderr)
+if session in ("missing", "unpersisted-hook-sess"):
+    print(f"No conversation found with session ID: {session}", file=sys.stderr)
     sys.exit(1)
 
 for line in sys.stdin:
@@ -31,6 +31,8 @@ for line in sys.stdin:
         if sub == "initialize":
             if MODE == "hang_init":
                 continue
+            if MODE == "init_hook_session":
+                out({"type": "system", "subtype": "hook_started", "session_id": "unpersisted-hook-sess"})
             out({"type": "control_response", "response": {"subtype": "success", "request_id": "init",
                  "response": {"models": [{"value": "opus", "displayName": "Opus"}]}}})
         elif sub == "interrupt":

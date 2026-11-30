@@ -339,7 +339,9 @@ class ClaudeAdapter(AgentAdapter):
                                      "request": {"subtype": "initialize"}})
         while True:
             msg = await asyncio.wait_for(self._next(), 90)
-            self._capture(msg)
+            # 握手阶段的 SessionStart hook 会提前带出 session_id，但此时尚未发过任何用户消息、
+            # Claude 不会落盘 .jsonl；若在首轮前重启/换模型，绝不能用未落盘 ID 走 --resume。
+            self._capture(msg, persist_session=False)
             if msg.get("type") == "control_response":
                 resp = (msg.get("response") or {}).get("response") or {}
                 self._models = parse_models(resp.get("models") or [])
@@ -351,8 +353,8 @@ class ClaudeAdapter(AgentAdapter):
             raise ConnectionError("Claude 进程已退出")
         return msg
 
-    def _capture(self, msg: dict) -> None:
-        if msg.get("session_id"):
+    def _capture(self, msg: dict, *, persist_session: bool = True) -> None:
+        if persist_session and msg.get("session_id"):
             self.session_id = msg["session_id"]
         if msg.get("type") == "rate_limit_event":
             from .. import quotas

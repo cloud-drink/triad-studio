@@ -147,6 +147,25 @@ async def test_claude_resume_ok_no_reset(pm, fake, tmp_path):
     await a.close()
 
 
+async def test_claude_prewarm_restart_does_not_resume_unpersisted_session(pm, fake, tmp_path):
+    """预热握手阶段 hook 带出的 session_id 尚未落盘，切模型重启后不得带 --resume 或误报 context_reset。"""
+    rec = fake("claude", "init_hook_session")
+    a = make_adapter("claude", pm, tmp_path)
+    await a.ensure_started()
+    assert a.session_id is None
+    assert not a.context_reset
+    # 首轮前切换模型触发重启
+    a.set_model("opus", "high")
+    evs = await collect(a.send("你好"))
+    assert evs[-1].kind == "done"
+    assert not a.context_reset
+    assert a.session_id == "sess-new"
+    spawns = [r["argv"] for r in rec() if "argv" in r]
+    assert len(spawns) == 2
+    assert all("--resume" not in argv for argv in spawns)
+    await a.close()
+
+
 async def test_codex_resume_fail_sets_context_reset(pm, fake, tmp_path):
     fake("codex", "resume_fail")
     a = make_adapter("codex", pm, tmp_path, session_id="old")

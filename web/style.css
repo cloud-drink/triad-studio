@@ -6269,141 +6269,110 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
 
 
 /* ==========================================================================
-   Brand Animated SVG Avatars (Claude / Codex / Antigravity)
+   Brand Animated SVG Avatars (Codex Design V2: Claude / Codex / Gemini)
    ========================================================================== */
+
+:root { --studio-blossom-ink: #000; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="crystal"]) {
+    --studio-blossom-ink: #fff;
+  }
+}
+:root[data-theme="dark"],
+:root[data-theme="obsidian"] {
+  --studio-blossom-ink: #fff;
+}
+:root[data-theme="light"],
+:root[data-theme="crystal"] {
+  --studio-blossom-ink: #000;
+}
 
 .brand-avatar {
   display: inline-grid;
   place-items: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: 0;
   flex: none;
-  background: var(--surface-subtle);
-  border: 1px solid var(--line);
+  background: transparent;
+  border: 0;
   overflow: visible;
 }
-.brand-avatar[data-agent="claude"] {
-  color: var(--claude, #d97757);
-  background: color-mix(in srgb, var(--claude, #d97757) 10%, var(--panel));
-  border-color: color-mix(in srgb, var(--claude, #d97757) 22%, var(--line));
-}
 .brand-avatar[data-agent="codex"] {
-  color: var(--codex, #5b72e6);
-  background: color-mix(in srgb, var(--codex, #5b72e6) 10%, var(--panel));
-  border-color: color-mix(in srgb, var(--codex, #5b72e6) 22%, var(--line));
-}
-.brand-avatar[data-agent="antigravity"] {
-  color: var(--antigravity, #38b8cc);
-  background: color-mix(in srgb, var(--antigravity, #38b8cc) 10%, var(--panel));
-  border-color: color-mix(in srgb, var(--antigravity, #38b8cc) 22%, var(--line));
+  color: var(--studio-blossom-ink);
 }
 .brand-svg {
-  width: 78%;
-  height: 78%;
+  width: 100%;
+  height: 100%;
   display: block;
   overflow: visible;
 }
 
-/* 静态默认几何位置 */
-.brand-claude .c-spin,
-.brand-claude .c-ray,
-.brand-codex .g-spin,
-.brand-codex .g-arm,
-.brand-antigravity .a-spin,
-.brand-antigravity .a-star,
-.brand-antigravity .a-halo {
+/* 静态默认几何位置与隐藏拆分层 */
+.brand-claude { --brand-dur: 1.9s; }
+.brand-codex { --brand-dur: 2.15s; color: var(--studio-blossom-ink); }
+.brand-antigravity { --brand-dur: 1.85s; }
+
+.brand-svg .mark-spin,
+.brand-svg .piece {
   transform-box: view-box;
-  transform-origin: 14px 14px;
+  transform-origin: 40px 40px;
 }
-.brand-claude .c-ray { transform: rotate(var(--ang)); }
-.brand-claude .c-petal { transform-box: fill-box; transform-origin: center bottom; transition: transform .35s ease; }
-.brand-codex .g-arm { transform: rotate(var(--ang)); }
-.brand-codex .g-petal { transform-box: fill-box; transform-origin: center bottom; transition: transform .35s ease; }
-.brand-antigravity .a-halo { opacity: 0; filter: blur(2.6px); transition: opacity .35s ease; }
-.brand-antigravity .a-spark { opacity: 0.72; transform-box: fill-box; transform-origin: center; }
+.brand-svg .parts { opacity: 0; }
+.brand-antigravity .shine { opacity: 0; }
 
-/* 活跃流式回复态：Claude & Codex 旋转+分散再组合；Antigravity/Gemini 旋转+闪亮 */
-:is(.msg.streaming, .agent-row.busy) .brand-claude .c-spin {
-  animation: brand-claude-spin 6.2s linear infinite;
+/* 活跃流式回复态（循环播放，回复结束平滑回位） */
+:is(.msg.streaming, .agent-row.busy) .brand-claude .mark-spin {
+  animation: studio-v2-claude-turn var(--brand-dur) infinite;
 }
-:is(.msg.streaming, .agent-row.busy) .brand-claude .c-petal {
-  animation: brand-claude-disperse 2.1s cubic-bezier(.45, .05, .55, .95) infinite;
-  animation-delay: var(--delay, 0s);
+:is(.msg.streaming, .agent-row.busy) .brand-codex .mark-spin {
+  animation: studio-v2-codex-turn var(--brand-dur) infinite;
 }
-:is(.msg.streaming, .agent-row.busy) .brand-claude .c-core {
-  animation: brand-core-breathe 2.1s ease-in-out infinite;
-  transform-box: fill-box;
-  transform-origin: center;
+:is(.msg.streaming, .agent-row.busy) :is(.brand-claude, .brand-codex) .whole {
+  animation: studio-v2-lock var(--brand-dur) infinite;
 }
-
-:is(.msg.streaming, .agent-row.busy) .brand-codex .g-spin {
-  animation: brand-codex-spin 5.4s linear infinite;
+:is(.msg.streaming, .agent-row.busy) :is(.brand-claude, .brand-codex) .parts {
+  animation: studio-v2-open var(--brand-dur) infinite;
 }
-:is(.msg.streaming, .agent-row.busy) .brand-codex .g-petal {
-  animation: brand-codex-disperse 2.2s cubic-bezier(.45, .05, .55, .95) infinite;
-  animation-delay: var(--delay, 0s);
+:is(.msg.streaming, .agent-row.busy) :is(.brand-claude, .brand-codex) .piece {
+  animation: studio-v2-separate var(--brand-dur) cubic-bezier(.35, 0, .28, 1) infinite;
 }
-:is(.msg.streaming, .agent-row.busy) .brand-codex .g-core {
-  animation: brand-core-breathe 2.2s ease-in-out infinite;
-  transform-box: fill-box;
-  transform-origin: center;
+:is(.msg.streaming, .agent-row.busy) .brand-antigravity .mark-spin {
+  animation: studio-v2-gemini-turn var(--brand-dur) cubic-bezier(.45, .05, .27, 1) infinite;
+}
+:is(.msg.streaming, .agent-row.busy) .brand-antigravity .shine {
+  animation: studio-v2-gemini-shine var(--brand-dur) cubic-bezier(.42, 0, .34, 1) infinite;
 }
 
-:is(.msg.streaming, .agent-row.busy) .brand-antigravity .a-spin {
-  animation: brand-gemini-spin 4.6s cubic-bezier(.42, 0, .58, 1) infinite;
+@keyframes studio-v2-claude-turn {
+  0%, 100% { transform: rotate(0deg); }
+  46% { transform: rotate(94deg); }
 }
-:is(.msg.streaming, .agent-row.busy) .brand-antigravity .a-star {
-  animation: brand-gemini-shine 1.8s ease-in-out infinite;
+@keyframes studio-v2-codex-turn {
+  0%, 100% { transform: rotate(0deg); }
+  46% { transform: rotate(-57deg); }
 }
-:is(.msg.streaming, .agent-row.busy) .brand-antigravity .a-halo {
-  animation: brand-gemini-halo 1.8s ease-in-out infinite;
+@keyframes studio-v2-lock {
+  0%, 13%, 83%, 100% { opacity: 1; }
+  24%, 76% { opacity: 0; }
 }
-:is(.msg.streaming, .agent-row.busy) .brand-antigravity .a-spark-1 {
-  animation: brand-spark-twinkle 1.4s ease-in-out infinite;
+@keyframes studio-v2-open {
+  0%, 13%, 83%, 100% { opacity: 0; }
+  24%, 76% { opacity: 1; }
 }
-:is(.msg.streaming, .agent-row.busy) .brand-antigravity .a-spark-2 {
-  animation: brand-spark-twinkle 1.4s ease-in-out .7s infinite;
+@keyframes studio-v2-separate {
+  0%, 13%, 83%, 100% { transform: translate(0, 0) rotate(0deg); }
+  48%, 56% { transform: translate(var(--dx), var(--dy)) rotate(var(--twist)); }
 }
-
-@keyframes brand-claude-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+@keyframes studio-v2-gemini-turn {
+  0% { transform: rotate(0deg) scale(1); }
+  44% { transform: rotate(155deg) scale(1.08); }
+  100% { transform: rotate(360deg) scale(1); }
 }
-@keyframes brand-claude-disperse {
-  0%, 100% { transform: translateY(0) scaleY(1); opacity: 1; }
-  45% { transform: translateY(-2.9px) scaleY(0.76); opacity: 0.72; }
-  58% { transform: translateY(-2.4px) scaleY(0.82); opacity: 0.85; }
-}
-@keyframes brand-codex-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-@keyframes brand-codex-disperse {
-  0%, 100% { transform: translateY(0) scale(1); opacity: 1; }
-  46% { transform: translateY(-2.7px) scale(0.84); opacity: 0.76; }
-  62% { transform: translateY(-1.6px) scale(0.92); opacity: 0.9; }
-}
-@keyframes brand-core-breathe {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(0.55); opacity: 0.42; }
-}
-@keyframes brand-gemini-spin {
-  0% { transform: rotate(0deg); }
-  50% { transform: rotate(180deg); }
-  100% { transform: rotate(360deg); }
-}
-@keyframes brand-gemini-shine {
-  0%, 100% { transform: scale(0.88); filter: brightness(1) drop-shadow(0 0 0px transparent); }
-  50% { transform: scale(1.1); filter: brightness(1.32) drop-shadow(0 0 4.5px rgba(96, 198, 255, .68)); }
-}
-@keyframes brand-gemini-halo {
-  0%, 100% { opacity: 0.08; transform: scale(0.78); }
-  50% { opacity: 0.34; transform: scale(1.16); }
-}
-@keyframes brand-spark-twinkle {
-  0%, 100% { opacity: 0.25; transform: scale(0.6); }
-  50% { opacity: 1; transform: scale(1.28); }
+@keyframes studio-v2-gemini-shine {
+  0%, 19% { transform: translateX(-58px); opacity: 0; }
+  48% { opacity: .82; }
+  78%, 100% { transform: translateX(58px); opacity: 0; }
 }
 
 /* ==========================================================================
@@ -6690,17 +6659,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
 .project-room .room-del:hover { color: var(--danger); background: var(--panel); }
 
 @media (prefers-reduced-motion: reduce) {
-  .brand-claude .c-spin,
-  .brand-claude .c-petal,
-  .brand-claude .c-core,
-  .brand-codex .g-spin,
-  .brand-codex .g-petal,
-  .brand-codex .g-core,
-  .brand-antigravity .a-spin,
-  .brand-antigravity .a-star,
-  .brand-antigravity .a-halo,
-  .brand-antigravity .a-spark-1,
-  .brand-antigravity .a-spark-2,
+  .brand-svg *,
   .act-spinner,
   .act-check {
     animation: none !important;

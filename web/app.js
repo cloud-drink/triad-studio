@@ -44,78 +44,198 @@ function _svgEl(tag, attrs = {}) {
   return node;
 }
 
-let _brandGradSeq = 0;
+let _brandSvgSeq = 0;
+
+const _CLAUDE_MARK_D = "M39.3 34.4 C40.4 30.6 40.4 24.2 41.3 20 C41.6 18.3 42.5 17.5 43.5 17.6 C44.9 17.7 45.4 19 45.1 20.7 L43.2 32.1 C43 33.2 43.6 33.5 44.3 32.7 C47.3 29.4 49.4 24 52.2 22.6 C53.8 21.6 55.3 22.0 56.1 23.3 C57.1 24.9 56.1 26.2 55.3 27.4 L49.1 35.8 C48.6 36.5 49 37.3 50 37.2 L59.8 35.2 C61.3 34.9 62.6 35.5 62.5 36.7 C62.4 37.8 61.7 38.2 60.4 38.5 L48.8 40.8 C47.9 41 47.7 41.6 48.8 41.7 L59.7 42.7 C61.4 42.9 62.6 44.1 62.6 45.2 C62.5 46.7 60.8 46.9 59.3 46.6 L48.4 44.4 C47.4 44.2 47 44.9 47.9 45.6 L56.6 53.3 C57.6 54.2 58.0 55.1 57.4 55.7 C56.9 56.3 55.9 55.9 55.1 55.2 L48 49.2 C47.3 48.6 46.9 49.1 47.3 49.9 L51.6 56.4 C52.4 57.7 52.2 59 51.4 59.5 C50.4 60.2 49.4 59.7 48.5 58.5 L42.7 49.7 C42.2 48.8 41.6 48.8 41.4 49.8 L40.2 60.9 C40 62.5 39.3 63.2 38.4 63.1 C37.3 63.1 36.5 62.3 36.7 60.6 L38.5 48 C38.6 47.3 38 47.1 37.6 47.7 L29.1 58.7 C28.5 59.6 27.5 60 26.9 59.5 C26.2 59 26.4 58 27.1 57.1 L34.7 47.5 C35.5 46.5 34.8 45.8 33.9 46.4 L24.1 52.6 C22.9 53.4 21.8 53.3 21.2 52.5 C20.7 51.7 21.4 50.7 22.4 49.9 L33.5 43.1 C34.2 42.6 34 42.1 33 42 L18.3 41.3 C16.9 41.2 16 40.6 16 39.7 C16.1 38.7 17.1 38.3 18.5 38.4 L33 39.6 C34.2 39.7 34 38.9 33.3 38.3 L21.3 30 C19.8 29 19.4 27.5 20.1 26.4 C20.7 25.4 22 25.1 23.4 26 L32.7 33.8 C33.5 34.5 34 34 33.5 33.1 C31.2 29.1 28.3 24.3 27.2 21.2 C26.5 19.5 27.1 17.6 28.7 17 C30.4 16.4 31.7 17.3 32.5 18.9 L38.6 34.2 C38.8 34.7 39.1 34.8 39.3 34.4 Z";
+
+const _CLAUDE_RAYS = [
+  ["M40 41 L-26.94 20.53 L-7.74 -10.19 Z", "-5.60px", "-3.50px"],
+  ["M40 41 L-7.74 -10.19 L30.26 -28.32 Z", "-2.84px", "-5.96px"],
+  ["M40 41 L30.26 -28.32 L69.58 -22.44 Z", "0.98px", "-6.53px"],
+  ["M40 41 L69.58 -22.44 L103.44 11.42 Z", "4.67px", "-4.67px"],
+  ["M40 41 L103.44 11.42 L109.96 43.44 Z", "6.47px", "-1.32px"],
+  ["M40 41 L109.96 43.44 L101.22 74.94 Z", "6.36px", "1.76px"],
+  ["M40 41 L101.22 74.94 L85.92 93.83 Z", "5.13px", "4.15px"],
+  ["M40 41 L85.92 93.83 L56.93 108.92 Z", "3.05px", "5.85px"],
+  ["M40 41 L56.93 108.92 L21.88 108.61 Z", "-0.06px", "6.60px"],
+  ["M40 41 L21.88 108.61 L-7.74 92.19 Z", "-3.20px", "5.77px"],
+  ["M40 41 L-7.74 92.19 L-27.61 59.12 Z", "-5.66px", "3.40px"],
+  ["M40 41 L-27.61 59.12 L-26.94 20.53 Z", "-6.60px", "-0.12px"],
+];
+
+const _CODEX_MARK_D = "M54.0593 52.4423V44.7925C54.0593 44.1482 54.3011 43.6649 54.8645 43.3432L70.2451 34.4855C72.3387 33.2777 74.835 32.7143 77.4114 32.7143C87.0741 32.7143 93.1945 40.2032 93.1945 48.1748C93.1945 48.7383 93.1945 49.3826 93.1137 50.0269L77.1698 40.6859C76.2036 40.1225 75.237 40.1225 74.2708 40.6859L54.0593 52.4423ZM89.9731 82.2365V63.9572C89.9731 62.8296 89.4896 62.0243 88.5236 61.4608L68.3121 49.7043L74.9151 45.9194C75.4786 45.5977 75.9619 45.5977 76.5255 45.9194L91.9059 54.7771C96.3351 57.3542 99.3141 62.8296 99.3141 68.1438C99.3141 74.2635 95.6908 79.9005 89.9731 82.2359V82.2365ZM49.3084 66.1318L42.7054 62.2668C42.142 61.9451 41.9002 61.4616 41.9002 60.8174V43.1022C41.9002 34.4864 48.5032 27.9634 57.4416 27.9634C60.824 27.9634 63.9638 29.091 66.6218 31.1041L50.7585 40.2841C49.7926 40.8475 49.3092 41.6527 49.3092 42.7805V66.1325L49.3084 66.1318ZM63.5211 74.345L54.0593 69.0306V57.7576L63.5211 52.4432L72.9823 57.7576V69.0306L63.5211 74.345ZM69.6006 98.8248C66.2183 98.8248 63.0786 97.6972 60.4206 95.6843L76.2837 86.5041C77.2498 85.9407 77.7331 85.1355 77.7331 84.0077V60.6557L84.417 64.5207C84.9804 64.8424 85.2222 65.3257 85.2222 65.9702V83.6854C85.2222 92.3012 78.5384 98.8241 69.6006 98.8241V98.8248ZM50.5162 80.8679L35.1356 72.0104C30.7064 69.4332 27.7274 63.958 27.7274 58.6436C27.7274 52.4432 31.4316 46.8871 37.1485 44.5517V62.9111C37.1485 64.0387 37.632 64.8439 38.598 65.4075L58.7294 77.0831L52.1265 80.8679C51.5631 81.1897 51.0796 81.1897 50.5162 80.8679ZM49.6309 94.0739C40.5316 94.0739 33.8479 87.2293 33.8479 78.7742C33.8479 78.1299 33.9286 77.4857 34.0087 76.8414L49.8719 86.0214C50.8379 86.585 51.8047 86.585 52.7707 86.0214L72.9823 74.3459V81.9957C72.9823 82.64 72.7406 83.1233 72.177 83.445L56.7966 92.3027C54.7029 93.5105 52.2065 94.0739 49.6301 94.0739H49.6309ZM69.6006 103.656C79.3442 103.656 87.4767 96.731 89.3295 87.551C98.3481 85.2156 104.146 76.7605 104.146 68.1447C104.146 62.5077 101.73 57.0325 97.382 53.0866C97.7846 51.3955 98.0262 49.7043 98.0262 48.014C98.0262 36.4992 88.6852 27.8825 77.8948 27.8825C75.7211 27.8825 73.6274 28.2043 71.5336 28.9294C67.9095 25.3862 62.9169 23.1317 57.4416 23.1317C47.6981 23.1317 39.5656 30.0563 37.7129 39.2364C28.6942 41.5718 22.8965 50.0269 22.8965 58.6427C22.8965 64.2797 25.312 69.7549 29.6604 73.7008C29.2578 75.3919 29.0161 77.0831 29.0161 78.7735C29.0161 90.2883 38.3571 98.9048 49.1474 98.9048C51.3212 98.9048 53.415 98.5831 55.5088 97.858C59.132 101.401 64.1246 103.656 69.6006 103.656Z";
+
+const _CODEX_RIBBON_D = "M71.534 28.929 C67.91 25.386 62.917 23.132 57.442 23.132 C46.15 23.132 37.149 32.31 37.149 43.102 V62.911 C37.149 64.039 37.632 64.844 38.598 65.408 L62.52 79.28 L67.30 76.52 L42.705 62.267 C42.142 61.945 41.900 61.462 41.900 60.817 V43.102 C41.900 34.486 48.503 27.963 57.442 27.963 C60.824 27.963 63.964 29.091 66.622 31.104 Z";
+
+const _CODEX_PETALS = [
+  [0, "-5.20px", "-9.01px"],
+  [60, "5.20px", "-9.01px"],
+  [120, "10.40px", "0.00px"],
+  [180, "5.20px", "9.01px"],
+  [240, "-5.20px", "9.01px"],
+  [300, "-10.40px", "0.00px"],
+];
+
+const _GEMINI_OUTLINE_D = "M57.8647 29.0109C52.865 26.8587 48.4905 23.9061 44.7393 20.1567C40.99 16.4074 38.0373 12.031 35.8851 7.03132C35.0589 5.11516 34.395 3.14552 33.886 1.12608C33.72 0.465846 33.128 0.00109863 32.4475 0.00109863C31.7669 0.00109863 31.1749 0.465846 31.009 1.12608C30.4999 3.14552 29.836 5.11332 29.0098 7.03132C26.8576 12.031 23.905 16.4074 20.1556 20.1567C16.4063 23.9061 12.0299 26.8587 7.03022 29.0109C5.11406 29.8371 3.14442 30.501 1.12498 31.0101C0.464747 31.176 0 31.768 0 32.4486C0 33.1291 0.464747 33.7211 1.12498 33.8871C3.14442 34.3961 5.11222 35.06 7.03022 35.8862C12.0299 38.0384 16.4045 40.9911 20.1556 44.7404C23.9068 48.4897 26.8576 52.8661 29.0098 57.8658C29.836 59.782 30.4999 61.7516 31.009 63.771C31.1749 64.4313 31.7669 64.896 32.4475 64.896C33.128 64.896 33.72 64.4313 33.886 63.771C34.395 61.7516 35.0589 59.7838 35.8851 57.8658C38.0373 52.8661 40.99 48.4916 44.7393 44.7404C48.4886 40.9911 52.865 38.0384 57.8647 35.8862C59.7809 35.06 61.7505 34.3961 63.7699 33.8871C64.4302 33.7211 64.8949 33.1291 64.8949 32.4486C64.8949 31.768 64.4302 31.176 63.7699 31.0101C61.7505 30.501 59.7827 29.8371 57.8647 29.0109Z";
+
+const _GEMINI_MASK_D = "M32.4473 0C33.1278 0 33.7197 0.464783 33.8857 1.125C34.3947 3.14441 35.0586 5.11414 35.8848 7.03027C38.0369 12.0299 40.99 16.406 44.7393 20.1553C48.4903 23.9045 52.8647 26.8576 57.8643 29.0098C59.7821 29.8359 61.7502 30.4998 63.7695 31.0088C64.4297 31.1748 64.8944 31.7668 64.8945 32.4473C64.8945 33.1278 64.4298 33.7198 63.7695 33.8857C61.7502 34.3947 59.7803 35.0586 57.8643 35.8848C52.8646 38.037 48.4885 40.99 44.7393 44.7393C40.99 48.4904 38.037 52.8646 35.8848 57.8643C35.0586 59.7822 34.3947 61.7502 33.8857 63.7695C33.7198 64.4298 33.1278 64.8945 32.4473 64.8945C31.7668 64.8944 31.1748 64.4297 31.0088 63.7695C30.4998 61.7502 29.8359 59.7803 29.0098 57.8643C26.8576 52.8647 23.9063 48.4885 20.1553 44.7393C16.4041 40.99 12.0299 38.0369 7.03027 35.8848C5.1123 35.0586 3.14441 34.3947 1.125 33.8857C0.464783 33.7197 0 33.1278 0 32.4473C8.67651e-05 31.7668 0.464826 31.1748 1.125 31.0088C3.14442 30.4998 5.11413 29.836 7.03027 29.0098C12.03 26.8575 16.406 23.9046 20.1553 20.1553C23.9046 16.406 26.8575 12.03 29.0098 7.03027C29.836 5.11229 30.4998 3.14442 31.0088 1.125C31.1748 0.464826 31.7668 8.67651e-05 32.4473 0Z";
+
+const _GEMINI_FILTERS = [
+  [1, "-19.8236", "13.1523", "39.2739", "43.2171", "2.45965"],
+  [2, "-15.001", "-40.257", "84.8677", "85.6878", "11.8911"],
+  [3, "-20.7758", "11.9273", "79.454", "90.9166", "10.1086"],
+  [4, "-20.7758", "11.9273", "79.454", "90.9166", "10.1086"],
+  [5, "-19.8449", "15.459", "79.7306", "81.5048", "10.1086"],
+  [6, "29.8324", "-11.5524", "75.1172", "73.7582", "9.60613"],
+  [7, "-38.5827", "-16.2526", "78.1352", "78.7578", "8.70591"],
+  [8, "8.1068", "-5.96578", "78.877", "77.5394", "7.77473"],
+  [9, "13.5873", "-18.4881", "56.2718", "51.8102", "6.95694"],
+  [10, "-15.5259", "-31.297", "70.8565", "69.3059", "5.87598"],
+  [11, "-14.1676", "20.9644", "55.5015", "51.5714", "7.27253"],
+];
+
+const _GEMINI_BLOBS = [
+  [1, "ellipse", { cx: "14.4072", cy: "16.9504", rx: "14.4072", ry: "16.9504", transform: "matrix(0.942341 0.334654 -0.334652 0.942342 -8.09058 13.9664)", fill: "#FFE432" }],
+  [2, "ellipse", { cx: "27.4329", cy: "2.5869", rx: "18.6516", ry: "19.0617", fill: "#FC413D" }],
+  [3, "ellipse", { cx: "18.9512", cy: "57.3856", rx: "19.4934", ry: "25.2529", transform: "rotate(-2.79865 18.9512 57.3856)", fill: "#00B95C" }],
+  [4, "ellipse", { cx: "18.9512", cy: "57.3856", rx: "19.4934", ry: "25.2529", transform: "rotate(-2.79865 18.9512 57.3856)", fill: "#00B95C" }],
+  [5, "ellipse", { cx: "20.0204", cy: "56.2114", rx: "19.1065", ry: "21.0345", transform: "rotate(-31.3178 20.0204 56.2114)", fill: "#00B95C" }],
+  [6, "ellipse", { cx: "67.391", cy: "25.3267", rx: "18.3463", ry: "17.6668", fill: "#3186FF" }],
+  [7, "ellipse", { cx: "21.222", cy: "22.3842", rx: "21.222", ry: "22.3842", transform: "matrix(0.795985 0.605316 -0.605314 0.795987 -2.85815 -7.53723)", fill: "#FBBC04" }],
+  [8, "ellipse", { cx: "24.4687", cy: "22.6039", rx: "24.4687", ry: "22.6039", transform: "matrix(0.824033 0.566542 -0.566539 0.824035 40.1882 0.315002)", fill: "#3186FF" }],
+  [9, "path", { d: "M54.9838 -2.33625C57.8168 1.51558 54.1765 9.00477 46.8529 14.3913C39.5293 19.7779 31.2957 21.022 28.4627 17.1702C25.6296 13.3184 29.27 5.82919 36.5935 0.442635C43.9171 -4.94392 52.1507 -6.18807 54.9838 -2.33625Z", fill: "#749BFF" }],
+  [10, "ellipse", { cx: "19.9023", cy: "3.35597", rx: "27.9712", ry: "17.3877", transform: "rotate(-42.848 19.9023 3.35597)", fill: "#FC413D" }],
+  [11, "ellipse", { cx: "13.5831", cy: "46.7501", rx: "14.9887", ry: "8.71667", transform: "rotate(35.592 13.5831 46.7501)", fill: "#FFEE48" }],
+];
 
 function agentAvatar(agent) {
+  const uid = ++_brandSvgSeq;
   const wrap = el("span", "agent-avatar brand-avatar");
   wrap.dataset.agent = agent;
   wrap.setAttribute("aria-hidden", "true");
-  const svg = _svgEl("svg", { viewBox: "0 0 28 28", class: `brand-svg brand-${agent}` });
+  const svg = _svgEl("svg", { viewBox: "0 0 80 80", class: `brand-svg brand-${agent}` });
+  const defs = _svgEl("defs");
 
   if (agent === "claude") {
-    // Claude 12 瓣暖陶土星芒：回复时旋转 + 径向分散再聚拢组合
-    const spin = _svgEl("g", { class: "c-spin" });
-    for (let i = 0; i < 12; i++) {
-      const ang = i * 30;
-      const ray = _svgEl("g", { class: "c-ray", style: `--ang:${ang}deg;--delay:${(i % 4) * 0.08}s` });
-      ray.appendChild(_svgEl("rect", {
-        class: "c-petal",
-        x: "12.85",
-        y: "3.2",
-        width: "2.3",
-        height: i % 2 === 0 ? "8.2" : "6.8",
-        rx: "1.15",
-        fill: "currentColor",
-      }));
-      spin.appendChild(ray);
-    }
-    spin.appendChild(_svgEl("circle", { class: "c-core", cx: "14", cy: "14", r: "2.6", fill: "currentColor" }));
-    svg.appendChild(spin);
-  } else if (agent === "codex") {
-    // GPT / Codex 六瓣几何交织花结：回复时旋转 + 六瓣分散展开再精密咬合组合
-    const spin = _svgEl("g", { class: "g-spin" });
-    for (let i = 0; i < 6; i++) {
-      const ang = i * 60;
-      const arm = _svgEl("g", { class: "g-arm", style: `--ang:${ang}deg;--delay:${(i % 3) * 0.1}s` });
-      arm.appendChild(_svgEl("path", {
-        class: "g-petal",
-        d: "M14 5.2 C16.9 5.2 18.6 7.3 18.0 10.1 C17.5 12.1 15.6 13.0 14 13.0 C12.4 13.0 10.7 11.7 10.7 9.6 C10.7 7.2 12.1 5.2 14 5.2 Z",
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "1.85",
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-      }));
-      spin.appendChild(arm);
-    }
-    spin.appendChild(_svgEl("circle", { class: "g-core", cx: "14", cy: "14", r: "2.0", fill: "currentColor" }));
-    svg.appendChild(spin);
-  } else {
-    // Antigravity / Gemini 四角星芒 + 双星点：回复时旋转 + 呼吸闪亮高光
-    const gid = `agy-grad-${++_brandGradSeq}`;
-    const defs = _svgEl("defs");
-    const grad = _svgEl("linearGradient", { id: gid, x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
-    grad.appendChild(_svgEl("stop", { offset: "0%", "stop-color": "#39d0e0" }));
-    grad.appendChild(_svgEl("stop", { offset: "52%", "stop-color": "#5f88f8" }));
-    grad.appendChild(_svgEl("stop", { offset: "100%", "stop-color": "#a974ff" }));
-    defs.appendChild(grad);
+    // Claude 透明底橙黄渐变星芒：回复时旋转 + 12 瓣径向拆分重组
+    const gradId = `c-org-${uid}`;
+    const markId = `c-mrk-${uid}`;
+    const grad = _svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+    grad.append(
+      _svgEl("stop", { "stop-color": "#d97757" }),
+      _svgEl("stop", { offset: ".91", "stop-color": "#da6945" }),
+      _svgEl("stop", { offset: "1", "stop-color": "#df6d47" }),
+    );
+    defs.append(grad, _svgEl("path", { id: markId, fill: `url(#${gradId})`, d: _CLAUDE_MARK_D }));
+    _CLAUDE_RAYS.forEach(([clipD], idx) => {
+      const cp = _svgEl("clipPath", { id: `c-ray-${uid}-${idx}` });
+      cp.appendChild(_svgEl("path", { d: clipD }));
+      defs.appendChild(cp);
+    });
     svg.appendChild(defs);
 
-    const halo = _svgEl("circle", { class: "a-halo", cx: "14", cy: "14", r: "9.5", fill: `url(#${gid})` });
-    const starWrap = _svgEl("g", { class: "a-spin" });
-    starWrap.appendChild(_svgEl("path", {
-      class: "a-star",
-      d: "M14 3.4 C15.2 9.4 18.6 12.8 24.6 14 C18.6 15.2 15.2 18.6 14 24.6 C12.8 18.6 9.4 15.2 3.4 14 C9.4 12.8 12.8 9.4 14 3.4 Z",
-      fill: `url(#${gid})`,
-    }));
-    const sparks = _svgEl("g", { class: "a-sparks" });
-    sparks.appendChild(_svgEl("path", {
-      class: "a-spark a-spark-1",
-      d: "M22.2 4.2 C22.5 5.6 23.2 6.3 24.6 6.6 C23.2 6.9 22.5 7.6 22.2 9.0 C21.9 7.6 21.2 6.9 19.8 6.6 C21.2 6.3 21.9 5.6 22.2 4.2 Z",
-      fill: "#5ee7f2",
-    }));
-    sparks.appendChild(_svgEl("circle", { class: "a-spark a-spark-2", cx: "6.4", cy: "21.6", r: "1.35", fill: "#b58dff" }));
-    svg.append(halo, starWrap, sparks);
+    const spin = _svgEl("g", { class: "mark-spin" });
+    const whole = _svgEl("g", { class: "whole", transform: "translate(-7.2 -7.2) scale(1.18)" });
+    whole.appendChild(_svgEl("use", { href: `#${markId}` }));
+    const parts = _svgEl("g", { class: "parts" });
+    _CLAUDE_RAYS.forEach(([, dx, dy], idx) => {
+      const piece = _svgEl("g", { class: "piece", style: `--dx:${dx};--dy:${dy};--twist:0deg` });
+      const inner = _svgEl("g", { transform: "translate(-7.2 -7.2) scale(1.18)" });
+      inner.appendChild(_svgEl("use", { href: `#${markId}`, "clip-path": `url(#c-ray-${uid}-${idx})` }));
+      piece.appendChild(inner);
+      parts.appendChild(piece);
+    });
+    spin.append(whole, parts);
+    svg.appendChild(spin);
+  } else if (agent === "codex") {
+    // Codex ChatGPT Blossom 六瓣花结：浅色黑、深色白，回复时旋转 + 六瓣独立展开再扣合
+    const markId = `g-mrk-${uid}`;
+    const ribId = `g-rib-${uid}`;
+    defs.append(
+      _svgEl("path", { id: markId, d: _CODEX_MARK_D }),
+      _svgEl("path", { id: ribId, d: _CODEX_RIBBON_D }),
+    );
+    svg.appendChild(defs);
+
+    const spin = _svgEl("g", { class: "mark-spin" });
+    const whole = _svgEl("g", { class: "whole", fill: "currentColor", transform: "translate(-2.94 -2.86) scale(.676)" });
+    whole.appendChild(_svgEl("use", { href: `#${markId}` }));
+    const parts = _svgEl("g", { class: "parts", fill: "currentColor" });
+    _CODEX_PETALS.forEach(([deg, dx, dy]) => {
+      const piece = _svgEl("g", { class: "piece", style: `--dx:${dx};--dy:${dy};--twist:-7deg` });
+      const inner = _svgEl("g", { transform: "translate(-2.94 -2.86) scale(.676)" });
+      inner.appendChild(_svgEl("use", { href: `#${ribId}`, transform: `rotate(${deg} 63.521 63.394)` }));
+      piece.appendChild(inner);
+      parts.appendChild(piece);
+    });
+    spin.append(whole, parts);
+    svg.appendChild(spin);
+  } else {
+    // Antigravity 标准 Gemini 四色星芒：旋转时斜向高光扫过
+    const outId = `a-out-${uid}`;
+    const clipId = `a-clp-${uid}`;
+    const maskId = `a-msk-${uid}`;
+    const g12Id = `a-g12-${uid}`;
+    const glossId = `a-gls-${uid}`;
+
+    defs.appendChild(_svgEl("path", { id: outId, d: _GEMINI_OUTLINE_D }));
+    const glossClip = _svgEl("clipPath", { id: clipId });
+    glossClip.appendChild(_svgEl("use", { href: `#${outId}` }));
+    defs.appendChild(glossClip);
+
+    const mask = _svgEl("mask", {
+      id: maskId, style: "mask-type:alpha", maskUnits: "userSpaceOnUse",
+      x: "0", y: "0", width: "65", height: "65",
+    });
+    mask.append(
+      _svgEl("path", { d: _GEMINI_MASK_D, fill: "black" }),
+      _svgEl("path", { d: _GEMINI_MASK_D, fill: `url(#${g12Id})` }),
+    );
+    defs.appendChild(mask);
+
+    _GEMINI_FILTERS.forEach(([idx, x, y, w, h, std]) => {
+      const flt = _svgEl("filter", {
+        id: `a-flt-${uid}-${idx}`, x, y, width: w, height: h,
+        filterUnits: "userSpaceOnUse", "color-interpolation-filters": "sRGB",
+      });
+      flt.append(
+        _svgEl("feFlood", { "flood-opacity": "0", result: "BackgroundImageFix" }),
+        _svgEl("feBlend", { mode: "normal", in: "SourceGraphic", in2: "BackgroundImageFix", result: "shape" }),
+        _svgEl("feGaussianBlur", { stdDeviation: std, result: "blur" }),
+      );
+      defs.appendChild(flt);
+    });
+
+    const g12 = _svgEl("linearGradient", { id: g12Id, x1: "18.4474", y1: "43.4202", x2: "52.1528", y2: "15.0035", gradientUnits: "userSpaceOnUse" });
+    g12.append(
+      _svgEl("stop", { "stop-color": "#4893FC" }),
+      _svgEl("stop", { offset: "0.27", "stop-color": "#4893FC" }),
+      _svgEl("stop", { offset: "0.776981", "stop-color": "#969DFF" }),
+      _svgEl("stop", { offset: "1", "stop-color": "#BD99FE" }),
+    );
+    const gloss = _svgEl("linearGradient", { id: glossId, gradientUnits: "userSpaceOnUse", x1: "10", y1: "0", x2: "48", y2: "9" });
+    gloss.append(
+      _svgEl("stop", { offset: ".12", "stop-color": "#fff", "stop-opacity": "0" }),
+      _svgEl("stop", { offset: ".50", "stop-color": "#fff", "stop-opacity": ".69" }),
+      _svgEl("stop", { offset: ".88", "stop-color": "#fff", "stop-opacity": "0" }),
+    );
+    defs.append(g12, gloss);
+    svg.appendChild(defs);
+
+    const spin = _svgEl("g", { class: "mark-spin" });
+    const stage = _svgEl("g", { transform: "translate(12.4 12.4) scale(.85)" });
+    stage.appendChild(_svgEl("use", { href: `#${outId}`, fill: "#fff" }));
+    const colorLayer = _svgEl("g", { mask: `url(#${maskId})` });
+    _GEMINI_BLOBS.forEach(([idx, tag, attrs]) => {
+      const grp = _svgEl("g", { filter: `url(#a-flt-${uid}-${idx})` });
+      grp.appendChild(_svgEl(tag, attrs));
+      colorLayer.appendChild(grp);
+    });
+    const shineWrap = _svgEl("g", { "clip-path": `url(#${clipId})` });
+    shineWrap.appendChild(_svgEl("rect", { class: "shine", x: "7", y: "-6", width: "44", height: "77", fill: `url(#${glossId})` }));
+    stage.append(colorLayer, shineWrap);
+    spin.appendChild(stage);
+    svg.appendChild(spin);
   }
 
   wrap.appendChild(svg);

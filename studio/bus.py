@@ -31,6 +31,8 @@ BUS_HISTORY_FILE = STUDIO_HOME / "bus_history.json"
 DESKTOP_MAILBOX_FILE = STUDIO_HOME / "desktop_mailbox.json"
 
 DESKTOP_PEER_TTL = 1800.0  # 外部桌面会话 30 分钟无活动自动过期
+DESKTOP_INBOX_TTL = 86400.0  # 未领消息 24 小时后自动过期清理
+MAX_INBOX_PER_KEY = 30  # 单信箱 / 单项目待收槽最多保留最新 30 条
 MAX_FLIGHTS = 120
 MAX_SUMMARY_LEN = 2000
 
@@ -282,11 +284,25 @@ class MessageBus:
     # ---- desktop 域会话管理 ----
 
     def _prune_desktop_peers(self) -> None:
-        cutoff = time.time() - DESKTOP_PEER_TTL
+        now = time.time()
+        cutoff = now - DESKTOP_PEER_TTL
         stale = [pid for pid, info in self._desktop_peers.items() if info.get("last_seen", 0) < cutoff]
         for pid in stale:
             self._desktop_peers.pop(pid, None)
             self._desktop_inbox.pop(pid, None)
+        # 清理所有信箱（含按项目待收槽）中超过 24 小时未领的消息，并截断至单箱上限
+        msg_cutoff = now - DESKTOP_INBOX_TTL
+        for key in list(self._desktop_inbox.keys()):
+            items = [
+                f for f in (self._desktop_inbox.get(key) or ())
+                if isinstance(f, dict) and float(f.get("created") or 0) >= msg_cutoff
+            ]
+            if len(items) > MAX_INBOX_PER_KEY:
+                items = items[-MAX_INBOX_PER_KEY:]
+            if items:
+                self._desktop_inbox[key] = items
+            else:
+                self._desktop_inbox.pop(key, None)
 
     def touch_desktop_peer(self, caller: dict[str, Any]) -> dict[str, Any]:
         self._prune_desktop_peers()
@@ -450,7 +466,10 @@ class MessageBus:
             }
             if request_id:
                 self._receipts[request_id] = (fp, flight)
-            self._desktop_inbox.setdefault(target_id, []).append(flight)
+            box = self._desktop_inbox.setdefault(target_id, [])
+            box.append(flight)
+            if len(box) > MAX_INBOX_PER_KEY:
+                del box[:-MAX_INBOX_PER_KEY]
             if reply_to:
                 self.update_flight(reply_to, status="replied")
             self._record_flight(flight)

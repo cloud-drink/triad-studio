@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80" role="img" aria-label="Claude 橙黄色星芒" class="studio-v2-logo studio-v2-claude">
+  <style>
+    .studio-v2-claude { --duration: 1.9s; }
+    .studio-v2-claude .mark-spin { transform-box: view-box; transform-origin: 40px 40px; }
+    .studio-v2-claude .piece { transform-box: view-box; transform-origin: 40px 40px; }
+    .studio-v2-claude .parts { opacity: 0; }
+    .studio-v2-claude.playing .mark-spin { animation: studio-v2-claude-turn var(--duration) 1; }
+    .studio-v2-claude.playing .whole { animation: studio-v2-lock var(--duration) 1; }
+    .studio-v2-claude.playing .parts { animation: studio-v2-open var(--duration) 1; }
+    .studio-v2-claude.playing .piece { animation: studio-v2-separate var(--duration) cubic-bezier(.35,0,.28,1) 1; }
+
+    @keyframes studio-v2-claude-turn {
+      0%, 100% { transform: rotate(0deg); }
+      46% { transform: rotate(94deg); }
+    }
+    @keyframes studio-v2-lock {
+      0%, 13%, 83%, 100% { opacity: 1; }
+      24%, 76% { opacity: 0; }
+    }
+    @keyframes studio-v2-open {
+      0%, 13%, 83%, 100% { opacity: 0; }
+      24%, 76% { opacity: 1; }
+    }
+    @keyframes studio-v2-separate {
+      0%, 13%, 83%, 100% { transform: translate(0, 0) rotate(0deg); }
+      48%, 56% { transform: translate(var(--dx), var(--dy)) rotate(var(--twist)); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .studio-v2-claude.playing * { animation: none !important; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="claude-v2-def-orange" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#d97757"/><stop offset=".91" stop-color="#da6945"/><stop offset="1" stop-color="#df6d47"/>
+    </linearGradient>
+    <path id="claude-v2-def-mark" fill="url(#claude-v2-def-orange)" d="M39.3 34.4 C40.4 30.6 40.4 24.2 41.3 20 C41.6 18.3 42.5 17.5 43.5 17.6 C44.9 17.7 45.4 19 45.1 20.7 L43.2 32.1 C43 33.2 43.6 33.5 44.3 32.7 C47.3 29.4 49.4 24 52.2 22.6 C53.8 21.6 55.3 22.0 56.1 23.3 C57.1 24.9 56.1 26.2 55.3 27.4 L49.1 35.8 C48.6 36.5 49 37.3 50 37.2 L59.8 35.2 C61.3 34.9 62.6 35.5 62.5 36.7 C62.4 37.8 61.7 38.2 60.4 38.5 L48.8 40.8 C47.9 41 47.7 41.6 48.8 41.7 L59.7 42.7 C61.4 42.9 62.6 44.1 62.6 45.2 C62.5 46.7 60.8 46.9 59.3 46.6 L48.4 44.4 C47.4 44.2 47 44.9 47.9 45.6 L56.6 53.3 C57.6 54.2 58.0 55.1 57.4 55.7 C56.9 56.3 55.9 55.9 55.1 55.2 L48 49.2 C47.3 48.6 46.9 49.1 47.3 49.9 L51.6 56.4 C52.4 57.7 52.2 59 51.4 59.5 C50.4 60.2 49.4 59.7 48.5 58.5 L42.7 49.7 C42.2 48.8 41.6 48.8 41.4 49.8 L40.2 60.9 C40 62.5 39.3 63.2 38.4 63.1 C37.3 63.1 36.5 62.3 36.7 60.6 L38.5 48 C38.6 47.3 38 47.1 37.6 47.7 L29.1 58.7 C28.5 59.6 27.5 60 26.9 59.5 C26.2 59 26.4 58 27.1 57.1 L34.7 47.5 C35.5 46.5 34.8 45.8 33.9 46.4 L24.1 52.6 C22.9 53.4 21.8 53.3 21.2 52.5 C20.7 51.7 21.4 50.7 22.4 49.9 L33.5 43.1 C34.2 42.6 34 42.1 33 42 L18.3 41.3 C16.9 41.2 16 40.6 16 39.7 C16.1 38.7 17.1 38.3 18.5 38.4 L33 39.6 C34.2 39.7 34 38.9 33.3 38.3 L21.3 30 C19.8 29 19.4 27.5 20.1 26.4 C20.7 25.4 22 25.1 23.4 26 L32.7 33.8 C33.5 34.5 34 34 33.5 33.1 C31.2 29.1 28.3 24.3 27.2 21.2 C26.5 19.5 27.1 17.6 28.7 17 C30.4 16.4 31.7 17.3 32.5 18.9 L38.6 34.2 C38.8 34.7 39.1 34.8 39.3 34.4 Z"/>
+    <clipPath id="claude-v2-def-ray-0"><path d="M40 41 L-26.94 20.53 L-7.74 -10.19 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-1"><path d="M40 41 L-7.74 -10.19 L30.26 -28.32 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-2"><path d="M40 41 L30.26 -28.32 L69.58 -22.44 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-3"><path d="M40 41 L69.58 -22.44 L103.44 11.42 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-4"><path d="M40 41 L103.44 11.42 L109.96 43.44 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-5"><path d="M40 41 L109.96 43.44 L101.22 74.94 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-6"><path d="M40 41 L101.22 74.94 L85.92 93.83 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-7"><path d="M40 41 L85.92 93.83 L56.93 108.92 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-8"><path d="M40 41 L56.93 108.92 L21.88 108.61 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-9"><path d="M40 41 L21.88 108.61 L-7.74 92.19 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-10"><path d="M40 41 L-7.74 92.19 L-27.61 59.12 Z"/></clipPath>
+    <clipPath id="claude-v2-def-ray-11"><path d="M40 41 L-27.61 59.12 L-26.94 20.53 Z"/></clipPath>
+  </defs>
+  <g class="mark-spin">
+    <g class="whole" transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark"/></g>
+    <g class="parts">
+      <g class="piece" style="--dx:-5.60px;--dy:-3.50px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-0)"/></g></g>
+      <g class="piece" style="--dx:-2.84px;--dy:-5.96px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-1)"/></g></g>
+      <g class="piece" style="--dx:0.98px;--dy:-6.53px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-2)"/></g></g>
+      <g class="piece" style="--dx:4.67px;--dy:-4.67px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-3)"/></g></g>
+      <g class="piece" style="--dx:6.47px;--dy:-1.32px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-4)"/></g></g>
+      <g class="piece" style="--dx:6.36px;--dy:1.76px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-5)"/></g></g>
+      <g class="piece" style="--dx:5.13px;--dy:4.15px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-6)"/></g></g>
+      <g class="piece" style="--dx:3.05px;--dy:5.85px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-7)"/></g></g>
+      <g class="piece" style="--dx:-0.06px;--dy:6.60px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-8)"/></g></g>
+      <g class="piece" style="--dx:-3.20px;--dy:5.77px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-9)"/></g></g>
+      <g class="piece" style="--dx:-5.66px;--dy:3.40px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-10)"/></g></g>
+      <g class="piece" style="--dx:-6.60px;--dy:-0.12px;--twist:0deg"><g transform="translate(-7.2 -7.2) scale(1.18)"><use href="#claude-v2-def-mark" clip-path="url(#claude-v2-def-ray-11)"/></g></g>
+    </g>
+  </g>
+</svg>

@@ -393,3 +393,22 @@ def test_desktop_project_scoped_pending_and_reply_pinning(tmp_path: Path):
     )
     assert a2_got2["ok"] and len(a2_got2["inbox"]) == 1
     assert a2_got2["inbox"][0]["summary"] == "两处都修好了，请再看一眼"
+
+
+def test_desktop_inbox_ttl_and_cap(tmp_path: Path):
+    """验证未领消息超过 24 小时自动过期，且单箱最多保留最新 30 条。"""
+    import time as _time
+    from studio.bus import DESKTOP_INBOX_TTL, MAX_INBOX_PER_KEY, MessageBus
+
+    bus = MessageBus(tmp_path / "bus.sock")
+    key = f"codex:pending:{tmp_path.resolve()}"
+    now = _time.time()
+    # 放入 1 条超期消息 + 35 条有效消息
+    bus._desktop_inbox[key] = [{"id": "old", "created": now - DESKTOP_INBOX_TTL - 10, "summary": "expired"}] + [
+        {"id": f"m-{i}", "created": now - 10 + i * 0.01, "summary": f"msg {i}"} for i in range(35)
+    ]
+    bus._prune_desktop_peers()
+    kept = bus._desktop_inbox[key]
+    assert len(kept) == MAX_INBOX_PER_KEY
+    assert all(m["id"] != "old" for m in kept)
+    assert kept[0]["id"] == "m-5" and kept[-1]["id"] == "m-34"

@@ -42,9 +42,13 @@ def _norm_project(cwd: str) -> str:
     if not raw:
         return ""
     try:
-        return str(Path(raw).expanduser().resolve())
+        p = Path(raw).expanduser().resolve()
     except (OSError, RuntimeError):
-        return raw
+        p = Path(raw)
+    # 根目录（如 "/"，某些桌面客户端默认 MCP 工作目录）不视为具体项目路径
+    if p.parent == p:
+        return ""
+    return str(p)
 
 
 def _pending_key(client: str, project_path: str) -> str:
@@ -82,42 +86,9 @@ def handle_desktop_file_rpc(
     history_path: Path = BUS_HISTORY_FILE,
 ) -> dict[str, Any]:
     """无后台常驻的桌面端文件信箱：AI 脑力工作室关闭时，外部桌面 Claude/Codex/Agy 仍可直接互通。"""
-    mailbox_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = mailbox_path.with_suffix(".lock")
-    with open(lock_path, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            try:
-                state = json.loads(mailbox_path.read_text(encoding="utf-8")) if mailbox_path.is_file() else {}
-            except (OSError, ValueError):
-                state = {}
-            if not isinstance(state, dict):
-                state = {}
-
-            bus = MessageBus(DESKTOP_BUS_SOCK, history_path=history_path)
-            # 载入桌面会话与未读收件箱
-            if isinstance(state.get("peers"), dict):
-                bus._desktop_peers = state["peers"]
-            if isinstance(state.get("inbox"), dict):
-                bus._desktop_inbox = state["inbox"]
-            if isinstance(state.get("receipts"), dict):
-                bus._receipts = {
-                    k: (v[0], v[1]) for k, v in state["receipts"].items()
-                    if isinstance(v, list) and len(v) == 2
-                }
-
-            action = str(req.get("action") or "")
-            res = bus._handle_desktop(action, req)
-
-            new_state = {
-                "peers": bus._desktop_peers,
-                "inbox": bus._desktop_inbox,
-                "receipts": {k: [v[0], v[1]] for k, v in list(bus._receipts.items())[-120:]},
-            }
-            _atomic_write_json(mailbox_path, new_state)
-            return res
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    bus = MessageBus(DESKTOP_BUS_SOCK, history_path=history_path, mailbox_path=mailbox_path)
+    action = str(req.get("action") or "")
+    return bus._run_desktop_action(action, req)
 
 
 def is_socket_alive(sock_path: Path, timeout: float = 0.4) -> bool:
@@ -164,13 +135,17 @@ class MessageBus:
         sock_path: Path | None = None,
         *,
         get_studio: Callable[[], Any] | None = None,
+        get_studio_for: Callable[[str | None], Any] | None = None,
         mirror_to: Path | None = None,
         history_path: Path | None = None,
+        mailbox_path: Path | None = None,
     ) -> None:
         self.sock_path = sock_path or DESKTOP_BUS_SOCK
         self._get_studio = get_studio
+        self._get_studio_for = get_studio_for
         self._mirror_to = mirror_to
         self._history_path = history_path
+        self._mailbox_path = mailbox_path
         self._server: asyncio.AbstractServer | None = None
         self._flights: deque[dict[str, Any]] = deque(maxlen=MAX_FLIGHTS)
         self._flight_by_id: dict[str, dict[str, Any]] = {}
@@ -178,9 +153,69 @@ class MessageBus:
         # desktop 域：独立于工作室讨论室的外部 CLI 会话表与收件箱
         self._desktop_peers: dict[str, dict[str, Any]] = {}
         self._desktop_inbox: dict[str, list[dict[str, Any]]] = {}
-        # 全局总线事件订阅（供前端 /ws/bus 与独立 macOS 桌面小组件使用）
+        # 全局总线事件订阅（供前端 /ws/bus 使用）
         self._subs: set[asyncio.Queue] = set()
         self._load_history()
+        if self._mailbox_path is not None:
+            self._load_mailbox_locked()
+
+    def _load_mailbox_state(self) -> None:
+        if not self._mailbox_path or not self._mailbox_path.is_file():
+            return
+        try:
+            state = json.loads(self._mailbox_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(state, dict):
+            return
+        if isinstance(state.get("peers"), dict):
+            self._desktop_peers = state["peers"]
+        if isinstance(state.get("inbox"), dict):
+            self._desktop_inbox = state["inbox"]
+        if isinstance(state.get("receipts"), dict):
+            self._receipts = {
+                k: (v[0], v[1]) for k, v in state["receipts"].items()
+                if isinstance(v, list) and len(v) == 2
+            }
+
+    def _save_mailbox_state(self) -> None:
+        if not self._mailbox_path:
+            return
+        new_state = {
+            "peers": self._desktop_peers,
+            "inbox": self._desktop_inbox,
+            "receipts": {k: [v[0], v[1]] for k, v in list(self._receipts.items())[-120:]},
+        }
+        _atomic_write_json(self._mailbox_path, new_state)
+
+    def _load_mailbox_locked(self) -> None:
+        if not self._mailbox_path:
+            return
+        self._mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._mailbox_path.with_suffix(".lock")
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                self._load_mailbox_state()
+                self._prune_desktop_peers()
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _run_desktop_action(self, action: str, req: dict[str, Any]) -> dict[str, Any]:
+        """在共享文件信箱模式下持 flock 加载→执行→落盘，确保工作室开关期间与外部文件模式完全同步不丢消息。"""
+        if not self._mailbox_path:
+            return self._handle_desktop(action, req)
+        self._mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._mailbox_path.with_suffix(".lock")
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                self._load_mailbox_state()
+                res = self._handle_desktop(action, req)
+                self._save_mailbox_state()
+                return res
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def _load_history(self) -> None:
         if not self._history_path or not self._history_path.is_file():
@@ -269,12 +304,24 @@ class MessageBus:
         self._mirror_flight(flight)
         return flight
 
-    def recent_flights(self, scope: str | None = None, room_id: int | None = None, limit: int = 40) -> list[dict[str, Any]]:
+    def recent_flights(
+        self,
+        scope: str | None = None,
+        room_id: int | None = None,
+        limit: int = 40,
+        *,
+        peer_id: str | None = None,
+        exclude_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         out = []
         for f in reversed(self._flights):
             if scope and f.get("scope") != scope:
                 continue
             if room_id is not None and f.get("room_id") != room_id:
+                continue
+            if peer_id is not None and f.get("from_peer") != peer_id and f.get("to_peer") != peer_id:
+                continue
+            if exclude_ids and f.get("id") in exclude_ids:
                 continue
             out.append(dict(f))
             if len(out) >= limit:
@@ -288,8 +335,19 @@ class MessageBus:
         cutoff = now - DESKTOP_PEER_TTL
         stale = [pid for pid, info in self._desktop_peers.items() if info.get("last_seen", 0) < cutoff]
         for pid in stale:
+            # 仅从在线会话表移除；未读信箱交由下方 24 小时 TTL 统一管理，绝不在 30 分钟时误删未读消息
             self._desktop_peers.pop(pid, None)
-            self._desktop_inbox.pop(pid, None)
+        # 兼容迁移旧版遗留的 "<client>:pending:/" 键至全局待收槽 "<client>:pending"（跳过已回复/已送达的旧项）
+        for key in list(self._desktop_inbox.keys()):
+            if key.endswith(":pending:/"):
+                migrated = [
+                    f for f in self._desktop_inbox.pop(key, [])
+                    if isinstance(f, dict)
+                    and (self._flight_by_id.get(f.get("id", ""), {}).get("status") not in ("delivered", "replied"))
+                ]
+                if migrated:
+                    dst = key[:-2]  # 去掉末尾 ":/"
+                    self._desktop_inbox.setdefault(dst, []).extend(migrated)
         # 清理所有信箱（含按项目待收槽）中超过 24 小时未领的消息，并截断至单箱上限
         msg_cutoff = now - DESKTOP_INBOX_TTL
         for key in list(self._desktop_inbox.keys()):
@@ -310,14 +368,17 @@ class MessageBus:
         client = str(caller.get("client") or "unknown").lower()
         if not peer_id:
             peer_id = f"{client}:{caller.get('pid') or uuid.uuid4().hex[:8]}"
+        now = time.time()
+        existed = peer_id in self._desktop_peers
+        info = self._desktop_peers.get(peer_id) or {"peer_id": peer_id, "created": now}
         cwd = _norm_project(str(caller.get("cwd") or ""))
+        # 若客户端默认工作目录为根目录（norm 后为空），但此前显式传过项目目录，保留上次记录的项目路径
+        if not cwd:
+            cwd = _norm_project(str(info.get("cwd") or ""))
         proj = Path(cwd).name if cwd else ""
         label = DISPLAY.get(client, client.title())
         if proj:
             label = f"{label} · {proj}"
-        now = time.time()
-        existed = peer_id in self._desktop_peers
-        info = self._desktop_peers.get(peer_id) or {"peer_id": peer_id, "created": now}
         info.update({
             "client": client,
             "label": label,
@@ -349,25 +410,34 @@ class MessageBus:
         reply_to: str | None = None,
     ) -> dict[str, Any] | None:
         """桌面端精确路由：仅命中显式 peer_id、或由 reply_to 自动锁定回原对方会话；
+        若调用方显式指定了不同客户端名（如原消息来自 claude，但显式写 to='codex'），尊重显式 to 不劫持。
         泛指品牌名（如 to='codex'）返回 None，交由按项目隔离的待收槽让用户切到哪个会话就由哪个会话领走。"""
         self._prune_desktop_peers()
         raw = (to or "").strip()
         if raw and raw in self._desktop_peers and raw != sender_id:
             return self._desktop_peers[raw]
+        low = raw.lower()
+        alias = {"agy": "antigravity", "gemini": "antigravity"}.get(low, low)
         if reply_to:
             orig = self._flight_by_id.get(reply_to)
             if isinstance(orig, dict) and orig.get("scope") == "desktop":
                 cand_id = orig.get("from_peer") if orig.get("from_peer") != sender_id else orig.get("to_peer")
                 if cand_id and not _is_pending_peer(cand_id):
-                    if cand_id in self._desktop_peers:
-                        return self._desktop_peers[cand_id]
-                    # 对方虽暂时不在活跃表但已有明确 peer_id：仍锁定回该会话专属信箱
-                    client = str(cand_id).split(":", 1)[0].lower()
-                    return {
-                        "peer_id": str(cand_id),
-                        "client": client if client in AGENTS else str(orig.get("from_agent") or "claude"),
-                        "label": orig.get("from_label") if orig.get("from_peer") == cand_id else (orig.get("to_label") or str(cand_id)),
-                    }
+                    cand_client = str(cand_id).split(":", 1)[0].lower()
+                    if cand_client not in AGENTS:
+                        cand_client = str(
+                            orig.get("from_agent") if orig.get("from_peer") == cand_id else orig.get("to_agent") or "claude"
+                        ).lower()
+                    # 仅当未指定 to、指定了该 peer_id、或指定了同品牌别名时，才用 reply_to 锁定
+                    if not raw or raw == cand_id or (alias in AGENTS and alias == cand_client):
+                        if cand_id in self._desktop_peers:
+                            return self._desktop_peers[cand_id]
+                        # 对方虽暂时不在活跃表但已有明确 peer_id：仍锁定回该会话专属信箱
+                        return {
+                            "peer_id": str(cand_id),
+                            "client": cand_client,
+                            "label": orig.get("from_label") if orig.get("from_peer") == cand_id else (orig.get("to_label") or str(cand_id)),
+                        }
         return None
 
     # ---- 请求分发（Unix Socket & 进程内共用） ----
@@ -397,7 +467,7 @@ class MessageBus:
             return {"ok": False, "error": f"不支持的域：{scope}"}
 
         if scope == "desktop":
-            return self._handle_desktop(action, req)
+            return self._run_desktop_action(action, req)
         return await self._handle_studio(action, req)
 
     def _handle_desktop(self, action: str, req: dict[str, Any]) -> dict[str, Any]:
@@ -411,6 +481,8 @@ class MessageBus:
 
         if action == "send_message":
             to = str(req.get("to") or "").strip()
+            if to == my_id:
+                return {"ok": False, "error": "不能给自己发送消息"}
             summary = str(req.get("summary") or req.get("content") or "").strip()
             if not summary:
                 return {"ok": False, "error": "消息内容 summary 不能为空"}
@@ -460,7 +532,7 @@ class MessageBus:
                 "refs": refs,
                 "reply_to": reply_to,
                 "expect_reply": bool(req.get("expect_reply", True)),
-                "status": "delivered" if target else "queued",
+                "status": "queued",
                 "created": now,
                 "updated": now,
             }
@@ -485,10 +557,22 @@ class MessageBus:
                 return {"ok": True, "message": dict(f)}
             inbox = list(self._desktop_inbox.pop(my_id, []))
             my_cwd = me.get("cwd") or ""
-            pending_keys = [_pending_key(me["client"], my_cwd)] if my_cwd else []
+            pending_keys: list[str] = []
+            pending_projects: list[str] = []
             global_pending = f"{me['client']}:pending"
-            if global_pending not in pending_keys:
+            if my_cwd:
+                pending_keys.append(_pending_key(me["client"], my_cwd))
                 pending_keys.append(global_pending)
+            else:
+                pending_keys.append(global_pending)
+                # 客户端未继承项目目录（如根目录 "/"）且未传 cwd：
+                # 若全机仅有 1 个项目的待收槽有未领消息则自动领走；若 >=2 个项目同时等待则提示传 cwd，绝不跨项目混领
+                prefix = f"{me['client']}:pending:"
+                proj_slots = [k for k, v in self._desktop_inbox.items() if k.startswith(prefix) and v]
+                if len(proj_slots) == 1:
+                    pending_keys.append(proj_slots[0])
+                elif len(proj_slots) > 1:
+                    pending_projects = [k[len(prefix):] for k in sorted(proj_slots)]
             claimed: list[dict[str, Any]] = []
             for pkey in pending_keys:
                 if pkey in self._desktop_inbox:
@@ -497,21 +581,37 @@ class MessageBus:
                 # 谁领走就记录实际接收会话 peer_id，后续 reply_to 自动锁定回该会话
                 f["to_peer"] = my_id
                 f["to_label"] = me["label"]
+                f["status"] = "delivered"
                 self.update_flight(f["id"], status="delivered", to_peer=my_id, to_label=me["label"])
             for f in inbox:
+                f["status"] = "delivered"
                 self.update_flight(f["id"], status="delivered")
             inbox.extend(claimed)
             self._broadcast({"type": "bus_peers", "desktop_peers": self.desktop_peers()})
             recent = int(req.get("recent") or 0)
-            hist = self.recent_flights(scope="desktop", limit=min(20, recent)) if recent > 0 else []
-            return {"ok": True, "inbox": inbox, "recent": hist}
+            inbox_ids = {f["id"] for f in inbox if f.get("id")}
+            hist = (
+                self.recent_flights(scope="desktop", limit=min(20, recent), peer_id=my_id, exclude_ids=inbox_ids)
+                if recent > 0
+                else []
+            )
+            res: dict[str, Any] = {"ok": True, "inbox": inbox, "recent": hist}
+            if pending_projects:
+                res["pending_projects"] = pending_projects
+                res["hint"] = "存在多个项目的待领消息，请传入 cwd 参数领取对应项目的消息"
+            return res
 
         return {"ok": False, "error": f"desktop 域不支持操作：{action}"}
 
     async def _handle_studio(self, action: str, req: dict[str, Any]) -> dict[str, Any]:
-        studio = self._get_studio() if self._get_studio else None
+        ws_raw = str(req.get("workspace") or "").strip() or None
+        if self._get_studio_for is not None:
+            studio = self._get_studio_for(ws_raw)
+        else:
+            studio = self._get_studio() if self._get_studio else None
         if studio is None:
-            return {"ok": False, "error": "工作室实例未就绪"}
+            return {"ok": False, "error": "工作室实例未就绪或对应工作区未打开"}
+        ws_resolved = str(Path(studio.paths.workspace).resolve())
         room_id = req.get("room_id")
         sender = str(req.get("agent") or "").strip().lower()
         if not isinstance(room_id, int) or sender not in AGENTS:
@@ -558,7 +658,7 @@ class MessageBus:
             expect_reply = bool(req.get("expect_reply", True))
             request_id = str(req.get("request_id") or "").strip() or None
 
-            fp = _fingerprint(f"studio:{room_id}", sender, to_agent, summary, refs, reply_to)
+            fp = _fingerprint(f"studio:{ws_resolved}:{room_id}", sender, to_agent, summary, refs, reply_to)
             if request_id and request_id in self._receipts:
                 old_fp, old_flight = self._receipts[request_id]
                 if old_fp != fp:
@@ -577,6 +677,7 @@ class MessageBus:
                 "room_id": room_id,
                 "room_name": room.name,
                 "workspace_name": studio.paths.workspace.name,
+                "workspace_path": ws_resolved,
                 "from_agent": sender,
                 "to_agent": to_agent,
                 "from_label": DISPLAY[sender],
@@ -604,7 +705,11 @@ class MessageBus:
                 sid = str(msg_id).strip()
                 if sid.startswith("bus-"):
                     f = self._flight_by_id.get(sid)
-                    if not f or f.get("room_id") != room_id:
+                    if (
+                        not f
+                        or f.get("room_id") != room_id
+                        or (f.get("workspace_path") and f.get("workspace_path") != ws_resolved)
+                    ):
                         return {"ok": False, "error": f"跨端消息不存在：{sid}"}
                     return {"ok": True, "message": dict(f)}
                 try:

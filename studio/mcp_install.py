@@ -32,6 +32,7 @@ def bus_command(
     sock_path: Path | None = None,
     room_id: int | None = None,
     agent: str = "",
+    workspace: Path | str | None = None,
 ) -> tuple[str, list[str], dict[str, str]]:
     """返回启动 triad_bus stdio MCP 服务的 (command, args, env)。"""
     python_exe = sys.executable
@@ -41,6 +42,8 @@ def bus_command(
         args += ["--room", str(room_id)]
     if agent:
         args += ["--agent", agent]
+    if workspace:
+        args += ["--workspace", str(Path(workspace).expanduser().resolve())]
     env = {"PYTHONPATH": str(PROJECT_ROOT)}
     return python_exe, args, env
 
@@ -51,10 +54,13 @@ def write_claude_bus_config(
     sock_path: Path,
     room_id: int,
     agent: str = "claude",
+    workspace: Path | str | None = None,
 ) -> Path:
     """为工作室内 Claude 写入专属 mcp-config JSON（配合 --strict-mcp-config 只放行 triad_bus）。"""
     target_dir.mkdir(parents=True, exist_ok=True)
-    cmd, args, env = bus_command(scope="studio", sock_path=sock_path, room_id=room_id, agent=agent)
+    cmd, args, env = bus_command(
+        scope="studio", sock_path=sock_path, room_id=room_id, agent=agent, workspace=workspace
+    )
     cfg = {
         "mcpServers": {
             MCP_SERVER_NAME: {
@@ -71,9 +77,17 @@ def write_claude_bus_config(
     return path
 
 
-def codex_bus_flags(*, sock_path: Path, room_id: int, agent: str = "codex") -> list[str]:
+def codex_bus_flags(
+    *,
+    sock_path: Path,
+    room_id: int,
+    agent: str = "codex",
+    workspace: Path | str | None = None,
+) -> list[str]:
     """生成给 codex app-server 挂载 triad_bus 的 -c 参数（TOML 字面量）。"""
-    cmd, args, env = bus_command(scope="studio", sock_path=sock_path, room_id=room_id, agent=agent)
+    cmd, args, env = bus_command(
+        scope="studio", sock_path=sock_path, room_id=room_id, agent=agent, workspace=workspace
+    )
     args_toml = "[" + ", ".join(json.dumps(a) for a in args) + "]"
     env_toml = "{" + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in env.items()) + "}"
     return [
@@ -84,9 +98,17 @@ def codex_bus_flags(*, sock_path: Path, room_id: int, agent: str = "codex") -> l
     ]
 
 
-def agy_bus_server(*, sock_path: Path, room_id: int, agent: str = "antigravity") -> dict[str, Any]:
+def agy_bus_server(
+    *,
+    sock_path: Path,
+    room_id: int,
+    agent: str = "antigravity",
+    workspace: Path | str | None = None,
+) -> dict[str, Any]:
     """生成传给 agy acp session/new|load 的 mcpServers 条目。"""
-    cmd, args, env = bus_command(scope="studio", sock_path=sock_path, room_id=room_id, agent=agent)
+    cmd, args, env = bus_command(
+        scope="studio", sock_path=sock_path, room_id=room_id, agent=agent, workspace=workspace
+    )
     return {
         "name": MCP_SERVER_NAME,
         "command": cmd,

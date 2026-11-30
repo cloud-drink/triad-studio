@@ -101,7 +101,16 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
         {
             "name": "list_peers",
             "description": "查看当前本机已接入 triad_bus 的其他外部桌面/终端 AI 会话（与工作室讨论室严格隔离）。",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": {
+                        "type": "string",
+                        "description": "可选：当前项目工作区绝对路径（若客户端未自动传递工作区目录时可显式传入）。",
+                    },
+                },
+                "additionalProperties": False,
+            },
         },
         {
             "name": "send_message",
@@ -117,6 +126,10 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
                     "refs": {"type": "array", "items": {"type": "string"}, "description": "可选：关联文件路径列表。"},
                     "reply_to": {"type": "string", "description": "可选：回复的消息 ID（bus-xxx）。"},
                     "request_id": {"type": "string", "description": "可选：幂等请求 ID。"},
+                    "cwd": {
+                        "type": "string",
+                        "description": "可选：当前项目工作区绝对路径（用于按项目隔离待领消息）。",
+                    },
                 },
                 "required": ["to", "summary"],
                 "additionalProperties": False,
@@ -124,12 +137,19 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
         },
         {
             "name": "read_message",
-            "description": "拉取发给当前外部桌面会话的未读消息收件箱，或按 msg_id 读取某条历史消息。",
+            "description": "拉取发给当前外部桌面会话的未读消息收件箱（默认不传参数即可），或按 msg_id 读取某条历史消息。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "msg_id": {"type": "string", "description": "可选：指定消息 ID（bus-xxx）。"},
-                    "recent": {"type": "integer", "description": "可选：附带返回最近几条外部域消息（1-20）。"},
+                    "recent": {
+                        "type": "integer",
+                        "description": "可选：仅在需要回溯本会话早前的收发历史时传入（1-20，仅限本会话且自动排除 inbox 重复项）；平时拉未读消息请勿传。",
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "可选：当前项目工作区绝对路径（若客户端默认目录为 `/` 时可显式传入以精准领取同项目消息）。",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -137,7 +157,7 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
     ]
 
 
-def _extract_caller(client_hint: str, meta: dict[str, Any] | None) -> dict[str, Any]:
+def _extract_caller(client_hint: str, meta: dict[str, Any] | None, cwd_override: Any = None) -> dict[str, Any]:
     m = meta if isinstance(meta, dict) else {}
     client = (client_hint or "").lower()
     peer_id = ""
@@ -153,11 +173,12 @@ def _extract_caller(client_hint: str, meta: dict[str, Any] | None) -> dict[str, 
     else:
         client = client or "unknown"
         peer_id = f"{client}:pid-{os.getppid()}"
+    eff_cwd = cwd_override.strip() if isinstance(cwd_override, str) and cwd_override.strip() else os.getcwd()
     return {
         "client": client,
         "peer_id": peer_id,
         "pid": os.getppid(),
-        "cwd": os.getcwd(),
+        "cwd": eff_cwd,
     }
 
 
@@ -233,7 +254,13 @@ def _write_message(stream, msg: dict[str, Any], framing: str) -> None:
     stream.flush()
 
 
-def serve_stdio(scope: str, sock_path: Path, room_id: int | None, agent: str) -> None:
+def serve_stdio(
+    scope: str,
+    sock_path: Path,
+    room_id: int | None,
+    agent: str,
+    workspace: str = "",
+) -> None:
     tools = _tools_for(scope)
     valid_tools = {t["name"] for t in tools}
     in_bin = sys.stdin.buffer
@@ -291,8 +318,10 @@ def serve_stdio(scope: str, sock_path: Path, room_id: int | None, agent: str) ->
             if scope == "studio":
                 rpc_req["room_id"] = room_id
                 rpc_req["agent"] = agent
+                if workspace:
+                    rpc_req["workspace"] = workspace
             else:
-                rpc_req["caller"] = _extract_caller(agent, meta)
+                rpc_req["caller"] = _extract_caller(agent, meta, cwd_override=args.get("cwd"))
             res = _call_bus(sock_path, rpc_req)
             is_err = not bool(res.get("ok"))
             _write_message(out_bin, {
@@ -317,10 +346,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--room", type=int, default=None)
     p.add_argument("--agent", default="")
     p.add_argument("--sock", default="")
+    p.add_argument("--workspace", default="")
     ns = p.parse_args(argv)
     default_sock = STUDIO_SOCK if ns.scope == "studio" else DESKTOP_SOCK
     sock_path = Path(ns.sock).expanduser() if ns.sock else default_sock
-    serve_stdio(ns.scope, sock_path, ns.room, ns.agent)
+    serve_stdio(ns.scope, sock_path, ns.room, ns.agent, workspace=ns.workspace)
 
 
 if __name__ == "__main__":

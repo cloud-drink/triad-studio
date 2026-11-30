@@ -245,7 +245,22 @@ def create_app(workspace: Path, studio: Studio | None = None,
         eff_sock = (Path(workspace) / ".studio" / "studio-bus.sock") if is_test else bus_mod.STUDIO_BUS_SOCK
     mirror_target = None if (is_test or bus_sock is not None) else bus_mod.DESKTOP_BUS_SOCK
     hist_file = None if (is_test or bus_sock is not None) else bus_mod.BUS_HISTORY_FILE
-    bus = bus_mod.MessageBus(eff_sock, get_studio=cur, mirror_to=mirror_target, history_path=hist_file)
+    def studio_for(ws: str | None) -> Studio | None:
+        if not ws:
+            return cur()
+        try:
+            key = Path(ws).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
+        return pool.get(key)
+
+    bus = bus_mod.MessageBus(
+        eff_sock,
+        get_studio=cur,
+        get_studio_for=studio_for,
+        mirror_to=mirror_target,
+        history_path=hist_file,
+    )
     desktop_fallback_bus: bus_mod.MessageBus | None = None
 
     def _wire_studio(st: Studio) -> None:
@@ -274,6 +289,7 @@ def create_app(workspace: Path, studio: Studio | None = None,
                 desktop_fallback_bus = bus_mod.MessageBus(
                     bus_mod.DESKTOP_BUS_SOCK,
                     history_path=bus_mod.BUS_HISTORY_FILE,
+                    mailbox_path=bus_mod.DESKTOP_MAILBOX_FILE,
                 )
                 await desktop_fallback_bus.start()
         await _prepare(cur())

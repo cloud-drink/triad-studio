@@ -724,6 +724,7 @@ class RoomRuntime:
                             "sock": self.s.bus.sock_path,
                             "room_id": self.id,
                             "config_dir": self.s.paths.context,
+                            "workspace": str(self.s.paths.workspace.resolve()),
                         }
                 self.adapters[agent] = self.s.factory(
                     agent, self.s.procman, self.s.paths.workspace,

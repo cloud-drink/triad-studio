@@ -298,6 +298,7 @@ class ClaudeAdapter(AgentAdapter):
                 sock_path=Path(self.bus_config["sock"]),
                 room_id=int(self.bus_config["room_id"]),
                 agent="claude",
+                workspace=self.bus_config.get("workspace") or self.workspace,
             )
         bus_tools = list(STUDIO_MCP_TOOLS) if bus_cfg_path else []
         cmd = [CLI_PATHS["claude"], "-p",

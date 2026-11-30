@@ -412,3 +412,289 @@ def test_desktop_inbox_ttl_and_cap(tmp_path: Path):
     assert len(kept) == MAX_INBOX_PER_KEY
     assert all(m["id"] != "old" for m in kept)
     assert kept[0]["id"] == "m-5" and kept[-1]["id"] == "m-34"
+
+
+def test_desktop_recent_isolated_to_peer_and_deduplicated_from_inbox(tmp_path: Path):
+    """验证桌面端 read_message(recent=N) 仅返回与当前会话相关的历史，不串其他会话/项目，且不与 inbox 重复。"""
+    from studio.bus import handle_desktop_file_rpc
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    mailbox = tmp_path / "desktop_mailbox.json"
+    hist = tmp_path / "bus_history.json"
+
+    # 项目 A：Antigravity-A 和 Codex-A 互发一条（属于项目 A）
+    m_other = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "antigravity", "peer_id": "antigravity:a1", "cwd": str(proj_a)},
+            "to": "codex", "summary": "项目A的SVG协作消息",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert m_other["ok"]
+
+    # 项目 B：Antigravity-B 发给 Claude-B，Claude-B 领取后连回两条
+    m_b1 = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "antigravity", "peer_id": "antigravity:b1", "cwd": str(proj_b)},
+            "to": "claude", "summary": "项目B的首条讨论",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert m_b1["ok"]
+    fid_b1 = m_b1["flight"]["id"]
+    handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "claude", "peer_id": "claude:b1", "cwd": str(proj_b)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    m_b2 = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:b1", "cwd": str(proj_b)},
+            "to": "antigravity", "reply_to": fid_b1, "summary": "项目B的回复1",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert m_b2["ok"]
+
+    # Antigravity-B 带 recent=10 拉取：
+    # - inbox 拿到 m_b2
+    # - recent 只包含它自己发出的 m_b1（不包含 m_b2 重复项，更绝不包含项目 A 的 m_other）
+    got = handle_desktop_file_rpc(
+        {
+            "action": "read_message", "scope": "desktop",
+            "caller": {"client": "antigravity", "peer_id": "antigravity:b1", "cwd": str(proj_b)},
+            "recent": 10,
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert got["ok"]
+    assert [m["id"] for m in got["inbox"]] == [m_b2["flight"]["id"]]
+    assert [m["id"] for m in got["recent"]] == [fid_b1]
+    assert all("项目A" not in m["summary"] for m in got["recent"])
+
+
+def test_desktop_root_cwd_normalization_and_multi_project_pending(tmp_path: Path):
+    """验证修复 1：
+    - 根目录 '/' 规范化为未知工作区，不再卡死在 'claude:pending:/'；
+    - Antigravity(cwd='/') 与项目内 Claude 双向首条消息均可正常领取；
+    - 当两个不同项目同时发给 Antigravity 且 Antigravity 未传 cwd 时，不混领并返回 pending_projects 提示传 cwd。"""
+    from studio.bus import handle_desktop_file_rpc
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    mailbox = tmp_path / "desktop_mailbox.json"
+    hist = tmp_path / "bus_history.json"
+
+    # 1. Antigravity 在 cwd="/" 下发给 claude -> 进 claude:pending（而非 claude:pending:/）
+    s1 = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "antigravity", "peer_id": "antigravity:root1", "cwd": "/"},
+            "to": "claude", "summary": "从根目录发出的首条消息",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert s1["ok"] and s1["flight"]["to_peer"] == "claude:pending"
+    assert s1["flight"]["status"] == "queued"
+
+    # 项目 A 里的 Claude 能顺利领走
+    c_got = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "claude", "peer_id": "claude:pa", "cwd": str(proj_a)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert c_got["ok"] and len(c_got["inbox"]) == 1
+    assert c_got["inbox"][0]["id"] == s1["flight"]["id"]
+    assert c_got["inbox"][0]["status"] == "delivered"
+
+    # 2. 反向：项目 A 里的 Claude 发给 antigravity -> 进 antigravity:pending:<proj_a>
+    s2 = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:pa", "cwd": str(proj_a)},
+            "to": "antigravity", "summary": "项目A发给Agy的首条消息",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert s2["ok"] and s2["flight"]["to_peer"] == f"antigravity:pending:{proj_a.resolve()}"
+
+    # 单项目等待时，cwd="/" 的 Antigravity 可直接自动领走
+    a_got = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "antigravity", "peer_id": "antigravity:root1", "cwd": "/"}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert a_got["ok"] and len(a_got["inbox"]) == 1
+    assert a_got["inbox"][0]["summary"] == "项目A发给Agy的首条消息"
+
+    # 3. 两个不同项目同时发给 antigravity -> cwd="/" 的新 Agy 会话不会跨项目混领，而是拿到 pending_projects
+    handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:pa", "cwd": str(proj_a)},
+            "to": "antigravity", "summary": "来自项目A",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:pb", "cwd": str(proj_b)},
+            "to": "antigravity", "summary": "来自项目B",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    ambig = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "antigravity", "peer_id": "antigravity:root2", "cwd": "/"}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert ambig["ok"] and ambig["inbox"] == []
+    assert set(ambig.get("pending_projects") or []) == {str(proj_a.resolve()), str(proj_b.resolve())}
+
+    # 传入显式 cwd=proj_b 后精准只领走项目 B
+    exact = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "antigravity", "peer_id": "antigravity:root2", "cwd": str(proj_b)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert exact["ok"] and [m["summary"] for m in exact["inbox"]] == ["来自项目B"]
+
+
+async def test_desktop_mailbox_continuity_idle_inbox_retention_and_reply_rules(tmp_path: Path):
+    """验证修复 2 / 3 / 5：
+    - 开关工作室（文件信箱 <-> 在线 MessageBus）无缝共享未读消息；
+    - 会话空闲超 30 分钟被移出在线表时，不删除其 24 小时内的未读收件箱；
+    - reply_to 不劫持显式指定的不同客户端 to；发送时状态为 queued、读取后才变 delivered。"""
+    import time as _time
+    from studio.bus import DESKTOP_PEER_TTL, handle_desktop_file_rpc
+
+    mailbox = tmp_path / "desktop_mailbox.json"
+    hist = tmp_path / "bus_history.json"
+
+    # 1. 工作室关闭时用文件信箱发一条未读消息
+    s1 = handle_desktop_file_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "claude", "peer_id": "claude:c1", "cwd": str(tmp_path)},
+            "to": "codex", "summary": "工作室关闭时发出的未读消息",
+        },
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert s1["ok"] and s1["flight"]["status"] == "queued"
+
+    # 2. 工作室打开，在线 MessageBus 加载同一个 mailbox_path -> 顺利领到刚才的未读消息
+    online_bus = MessageBus(tmp_path / "desktop.sock", history_path=hist, mailbox_path=mailbox)
+    got1 = await online_bus.handle_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:x1", "cwd": str(tmp_path)}}
+    )
+    assert got1["ok"] and len(got1["inbox"]) == 1
+    assert got1["inbox"][0]["summary"] == "工作室关闭时发出的未读消息"
+
+    # 3. 修复 5：带 reply_to（来自 claude:c1）但显式写 to="antigravity"，绝不能被劫持回 claude:c1
+    cross = await online_bus.handle_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "codex", "peer_id": "codex:x1", "cwd": str(tmp_path)},
+            "to": "antigravity", "reply_to": s1["flight"]["id"], "summary": "转给 Agy 复核",
+        }
+    )
+    assert cross["ok"]
+    assert cross["flight"]["to_agent"] == "antigravity"
+    assert cross["flight"]["to_peer"].startswith("antigravity:pending")
+    assert cross["flight"]["status"] == "queued"
+
+    # 不能给自己发消息
+    self_err = await online_bus.handle_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "codex", "peer_id": "codex:x1", "cwd": str(tmp_path)},
+            "to": "codex:x1", "summary": "自言自语",
+        }
+    )
+    assert not self_err["ok"] and "不能给自己" in self_err["error"]
+
+    # 4. 在线时发给 claude:c1 一条未读消息（初始 queued）
+    s2 = await online_bus.handle_rpc(
+        {
+            "action": "send_message", "scope": "desktop",
+            "caller": {"client": "codex", "peer_id": "codex:x1", "cwd": str(tmp_path)},
+            "to": "claude:c1", "summary": "在线期间发出的未读消息",
+        }
+    )
+    assert s2["ok"] and s2["flight"]["status"] == "queued"
+
+    # 5. 修复 3：模拟 claude:c1 空闲超过 30 分钟被踢出活跃表，但其刚收到的未读消息必须保留
+    online_bus._desktop_peers["claude:c1"]["last_seen"] = _time.time() - DESKTOP_PEER_TTL - 60
+    online_bus._prune_desktop_peers()
+    assert "claude:c1" not in online_bus._desktop_peers
+    assert len(online_bus._desktop_inbox.get("claude:c1") or []) == 1
+    online_bus._save_mailbox_state()
+
+    # 6. 工作室关闭后切回文件信箱 -> claude:c1 依然完整领到在线期间发出的未读消息
+    got2 = handle_desktop_file_rpc(
+        {"action": "read_message", "scope": "desktop", "caller": {"client": "claude", "peer_id": "claude:c1", "cwd": str(tmp_path)}},
+        mailbox_path=mailbox, history_path=hist,
+    )
+    assert got2["ok"] and [m["summary"] for m in got2["inbox"]] == ["在线期间发出的未读消息"]
+    assert got2["inbox"][0]["status"] == "delivered"
+
+
+async def test_studio_bus_routes_by_workspace_in_multi_project_pool(tmp_path: Path):
+    """验证修复 4：多项目热池切换前台项目后，后台项目里的 AI 调 triad_bus 仍准确路由回原项目。"""
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    def make_fake(agent, procman, ws, **kw):
+        return FakeAdapter(agent, lambda a, t: f"{ws.name}:{a}:ok", **kw)
+
+    st_a = Studio(proj_a, adapter_factory=make_fake, lock=False)
+    st_b = Studio(proj_b, adapter_factory=make_fake, lock=False)
+    pool = {proj_a.resolve(): st_a, proj_b.resolve(): st_b}
+    active = {"studio": st_b}  # 前台已经切到了 proj_b
+
+    r_a = st_a.store.create_room("项目A讨论室")["id"]
+    r_b = st_b.store.create_room("项目B讨论室")["id"]
+    assert r_a == r_b == 1  # 同 room_id 碰撞场景
+
+    bus = MessageBus(
+        tmp_path / "studio.sock",
+        get_studio=lambda: active["studio"],
+        get_studio_for=lambda ws: pool.get(Path(ws).resolve()) if ws else active["studio"],
+    )
+    st_a.bus = bus
+    st_b.bus = bus
+
+    try:
+        # 后台项目 A 的讨论室 1 调 list_peers 与 send_message（带 workspace=proj_a）
+        lp = await bus.handle_rpc({
+            "action": "list_peers", "scope": "studio",
+            "room_id": r_a, "agent": "claude", "workspace": str(proj_a.resolve()),
+        })
+        assert lp["ok"] and lp["room_name"] == "项目A讨论室"
+
+        sent = await bus.handle_rpc({
+            "action": "send_message", "scope": "studio",
+            "room_id": r_a, "agent": "claude", "workspace": str(proj_a.resolve()),
+            "to": "codex", "summary": "仅属于项目A的内部协作",
+        })
+        assert sent["ok"] and sent["flight"]["workspace_path"] == str(proj_a.resolve())
+        fid = sent["flight"]["id"]
+
+        # 项目 B 的讨论室 1 不能读到项目 A 同 room_id 的 bus 消息
+        leak = await bus.handle_rpc({
+            "action": "read_message", "scope": "studio",
+            "room_id": r_b, "agent": "claude", "workspace": str(proj_b.resolve()),
+            "msg_id": fid,
+        })
+        assert not leak["ok"]
+        assert not any(m["kind"] == "bus" for m in st_b.store.messages(r_b))
+        assert any(m["kind"] == "bus" for m in st_a.store.messages(r_a))
+    finally:
+        await st_a.shutdown()
+        await st_b.shutdown()

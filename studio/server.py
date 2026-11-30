@@ -194,12 +194,6 @@ def create_app(workspace: Path, studio: Studio | None = None,
                     history_path=bus_mod.BUS_HISTORY_FILE,
                 )
                 await desktop_fallback_bus.start()
-            bus_mod.publish_widget_snapshot(
-                flights=bus.recent_flights(limit=60),
-                desktop_peers=bus.desktop_peers(),
-                studio_online=True,
-                reload_widget=True,
-            )
         await _prepare(cur())
         _remember(cur().paths.workspace, recent_file)
         reaper = asyncio.create_task(_reaper(cur))
@@ -211,13 +205,6 @@ def create_app(workspace: Path, studio: Studio | None = None,
                 await desktop_fallback_bus.close()
                 desktop_fallback_bus = None
             await bus.close()
-            if not is_test and bus_sock is None:
-                bus_mod.publish_widget_snapshot(
-                    flights=bus.recent_flights(limit=60),
-                    desktop_peers=bus.desktop_peers(),
-                    studio_online=False,
-                    reload_widget=True,
-                )
             await cur().shutdown()
             for old in list(retiring):
                 await old.shutdown()

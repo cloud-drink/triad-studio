@@ -19,7 +19,7 @@
   - `trash.py`：回收站（讨论室与结论的恢复、彻底删除）
   - `server.py`：FastAPI 接口与 WebSocket；`workspaces.py`：最近工作区列表与系统选文件夹
 - `web/`：工作室前端（接口见 `docs/api.md`）；`workbench.js` 提供右侧 `状态 / 改动 / 文件` 三 Tab、工作区文档预览编辑、左下角配额条、外部桌面会话与 `A ✈ B` 总线飞递卡片，`coding.js` 提供第二期协作写代码面板与终端风格按文件可折叠 Diff 审阅合并，`extensions.js` 提供项目/全局权限隔离的通栏目录扩展中心与玻璃详情抽屉，`model-menu.js` 提供模型与推理档位菜单，`dropdown.js` 提供 Top Layer `popover` 玻璃下拉菜单，`assets/` 存放本地图标，`markdown.js` 和 `vendor/` 提供离线 Markdown 渲染（markdown-it 15.0.3）
-- `desktop/`：macOS 原生桌面壳（`StudioApp.swift`，AppKit + WKWebView，含 `--reload-widgets` 无界面即时刷新模式，关窗即清光全部 AI 子进程）与原生 WidgetKit 桌面小组件扩展（`AIBusWidgetExtension.swift`）；构建脚本见 `scripts/build_mac_app.py`（产物 `dist/AI 脑力工作室.app` / `/Applications/AI 脑力工作室.app`）
+- `desktop/`：macOS 原生桌面壳（`StudioApp.swift`，AppKit + WKWebView，无第三方 GUI 依赖，关窗即清光全部 AI 子进程）；构建脚本见 `scripts/build_mac_app.py`（产物 `dist/AI 脑力工作室.app` / `/Applications/AI 脑力工作室.app`）
 - `tests/`：pytest（不调用真实 AI）；`scripts/smoke.py`：真实连通测试（耗少量额度）
 - `docs/`：调研（`research.md`）、协议笔记（`protocols.md`）、接口文档（`api.md`）、进度与待办（`progress.md`）
 
@@ -58,4 +58,4 @@
 | 2026-11-28 | 记忆条对齐、三列布局、协作 UI 与规则超 20KB 自动无损拆分 | 对齐消息流记忆提示条并新增顶栏「三列并排 / 流式单列」双布局；重构协作写代码任务列表（状态筛选 + 细线面板）与 Top Layer `popover` 自定义玻璃下拉框；Claude 只读去 `plan` 改 `dontAsk`、Antigravity 按真实 ACP 模式改用 `default`/`accept-edits`/`auto` 消除每轮 ~800 token 计划指令注入；新增记忆作者轻量 `id` 回执及规则文件超 20KB 自动无损三层拆分（`.studio/backups/` 备份与右侧面板一键还原） | Gemini |
 | 2026-11-28 | 修复多线程并发读写 SQLite 导致的 500 `Internal Server Error` | 为 `Store` 补齐 `threading.RLock` + `WAL` + `busy_timeout=5000`，为 `Studio.room()` 加并发初始化锁，将调用 `hub.publish` 的 `PUT /api/rooms/{id}/native-memory` 改为 `async def`，并增加兜底 500 异常明细与 stderr 日志（338 tests 全通过） | Gemini |
 | 2026-11-29 | 跨端 MCP 消息总线、方案 C 精简记忆、工作台三栏升级与 macOS 悬浮 HUD | 新增 `studio/bus.py` / `studio/mcp_bus.py` / `studio/mcp_install.py`（`triad_bus` MCP，严格隔离 `studio` 讨论室域与 `desktop` 外部桌面域，随工作室启停零残留）；日常默认固定主理 AI（默认 Claude，设置可改），取消暴力全量互注与 `@` 自动接力（保留 `/讨论` 全量互评），按方案 C 彻底移除自建 `<memory>` 注入与记忆面板；新增 `studio/quotas.py` 零 Token 配额与工作区文件预览/编辑接口；升级前端三栏（右侧 `状态 / 改动 / 文件` 三 Tab 直达 `AGENTS.md`、左下角配额条、外部桌面会话区、聊天流 `A ✈ B` 飞递卡片、设置页零原生 `<select>` 与外部 MCP 一键注册）；在 `desktop/StudioApp.swift` + `web/hud.html` 落地原生毛玻璃悬浮 HUD 小组件并重装 `/Applications/AI 脑力工作室.app`（339 tests 全通过 + 浏览器 E2E 零报错验收） | Gemini |
-| 2026-11-29 | 原生 macOS WidgetKit 桌面小组件扩展与无常驻桌面端信箱 | 用 SwiftUI + WidgetKit + AppIntents 编译原生 `.appex` 扩展（`desktop/AIBusWidgetExtension.swift`），内嵌进 `/Applications/AI 脑力工作室.app/Contents/PlugIns/` 并注册至 `com.apple.widgetkit-extension`，提供「AI 总线 · 全部消息 / 桌面端 / CLI 端」三款小/中/大原生桌面小组件（带右上角一键即时刷新按钮）；在 `StudioApp.swift` 增加 `--reload-widgets` 模式匹配 `CFBundleExecutable` 实现 95ms `chronod` 秒级推送刷新，并为 `desktop` 域补齐基于 `flock` 的无常驻文件信箱（`handle_desktop_file_rpc`）与容器快照原子写入，工作室关闭后外部桌面端 MCP 仍可互通并即时刷新小组件 | Gemini |
+| 2026-11-29 | 清理原生 macOS 桌面小组件并保留无常驻桌面端信箱 | 按用户需求彻底移除 `AIBusWidgetExtension.swift`、WidgetKit 扩展打包/注册与快照推送逻辑，重装纯净版 `/Applications/AI 脑力工作室.app` 并清理系统插件注册与沙箱容器；保留 `triad_bus` MCP 双域消息总线与无常驻桌面端文件信箱（`handle_desktop_file_rpc`） | Gemini |

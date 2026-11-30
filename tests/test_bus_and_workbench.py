@@ -269,24 +269,22 @@ def test_real_adapters_build_with_bus_config(tmp_path: Path):
     assert srv["name"] == "triad_bus" and "--room" in srv["args"]
 
 
-def test_desktop_file_mailbox_and_widget_snapshot_without_daemon(tmp_path: Path):
-    """验证工作室关闭时，桌面端通过无常驻文件信箱互通，并原子写入原生 macOS WidgetKit 快照。"""
-    from studio.bus import handle_desktop_file_rpc, publish_widget_snapshot
+def test_desktop_file_mailbox_without_daemon(tmp_path: Path):
+    """验证工作室关闭时，桌面端通过无常驻文件信箱照常互通。"""
+    from studio.bus import handle_desktop_file_rpc
 
     mailbox = tmp_path / "desktop_mailbox.json"
     hist = tmp_path / "bus_history.json"
-    snap_home = tmp_path / "home_snapshot.json"
-    snap_container = tmp_path / "container_snapshot.json"
 
     # 1. 桌面端 Claude & Codex 各自上线
     r1 = handle_desktop_file_rpc(
         {"action": "list_peers", "scope": "desktop", "caller": {"client": "claude", "peer_id": "claude:d1", "cwd": str(tmp_path)}},
-        mailbox_path=mailbox, history_path=hist, sync_widget=False,
+        mailbox_path=mailbox, history_path=hist,
     )
     assert r1["ok"] and r1["peers"] == []
     r2 = handle_desktop_file_rpc(
         {"action": "list_peers", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:d2", "cwd": str(tmp_path)}},
-        mailbox_path=mailbox, history_path=hist, sync_widget=False,
+        mailbox_path=mailbox, history_path=hist,
     )
     assert r2["ok"] and len(r2["peers"]) == 1
 
@@ -297,33 +295,14 @@ def test_desktop_file_mailbox_and_widget_snapshot_without_daemon(tmp_path: Path)
             "caller": {"client": "claude", "peer_id": "claude:d1", "cwd": str(tmp_path)},
             "to": "codex", "summary": "工作室关闭状态下桌面端照常互通", "refs": ["AGENTS.md"],
         },
-        mailbox_path=mailbox, history_path=hist, sync_widget=False,
+        mailbox_path=mailbox, history_path=hist,
     )
     assert sent["ok"] and sent["flight"]["scope"] == "desktop"
 
     # 3. 桌面端 Codex 拉取收件箱
     got = handle_desktop_file_rpc(
         {"action": "read_message", "scope": "desktop", "caller": {"client": "codex", "peer_id": "codex:d2", "cwd": str(tmp_path)}},
-        mailbox_path=mailbox, history_path=hist, sync_widget=False,
+        mailbox_path=mailbox, history_path=hist,
     )
     assert got["ok"] and len(got["inbox"]) == 1
     assert got["inbox"][0]["summary"] == "工作室关闭状态下桌面端照常互通"
-
-    # 4. 生成供原生 WidgetKit 读取的快照（同时包含桌面端与 CLI 端）
-    flights = [
-        sent["flight"],
-        {
-            "id": "bus-cli-1", "scope": "studio", "from_agent": "claude", "to_agent": "antigravity",
-            "from_label": "Claude", "to_label": "Antigravity", "summary": "CLI 端讨论室消息",
-            "preview": "CLI 端讨论室消息", "refs": [], "status": "delivered",
-            "created": 1795941000.0, "updated": 1795941001.0,
-        },
-    ]
-    publish_widget_snapshot(
-        flights=flights, desktop_peers=r2["peers"], studio_online=False,
-        reload_widget=False, snapshot_paths=(snap_home, snap_container),
-    )
-    for p in (snap_home, snap_container):
-        d = json.loads(p.read_text("utf-8"))
-        assert {f["scope"] for f in d["flights"]} == {"desktop", "studio"}
-        assert d["studio_online"] is False

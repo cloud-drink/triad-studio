@@ -1,6 +1,5 @@
 import Cocoa
 import WebKit
-import WidgetKit
 import Darwin
 
 final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
@@ -21,7 +20,6 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         setupMainMenu()
         setupWindow()
         showLoadingScreen()
-        WidgetCenter.shared.reloadAllTimelines()
         startBackend()
     }
 
@@ -148,9 +146,6 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "+")
         viewMenu.addItem(withTitle: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
         viewMenu.addItem(withTitle: "实际大小", action: #selector(zoomReset), keyEquivalent: "0")
-        viewMenu.addItem(.separator())
-        let widgetItem = viewMenu.addItem(withTitle: "刷新 macOS 桌面小组件", action: #selector(reloadDesktopWidgets), keyEquivalent: "h")
-        widgetItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(.separator())
         let fs = viewMenu.addItem(withTitle: "进入全屏幕", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fs.keyEquivalentModifierMask = [.command, .control]
@@ -294,10 +289,6 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         webView.load(URLRequest(url: url))
     }
 
-    @objc private func reloadDesktopWidgets() {
-        WidgetCenter.shared.reloadAllTimelines()
-    }
-
     private func stopBackend() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
@@ -389,12 +380,6 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         alert.addButton(withTitle: "取消")
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
-}
-
-if CommandLine.arguments.contains("--reload-widgets") {
-    WidgetCenter.shared.reloadAllTimelines()
-    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
-    exit(0)
 }
 
 let app = NSApplication.shared

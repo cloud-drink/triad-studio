@@ -15,7 +15,6 @@ import hashlib
 import json
 import os
 import socket as _socket
-import subprocess
 import time
 import uuid
 from collections import deque
@@ -30,13 +29,6 @@ STUDIO_BUS_SOCK = STUDIO_HOME / "studio-bus.sock"
 DEFAULT_BUS_SOCK = DESKTOP_BUS_SOCK  # 兼容旧引用
 BUS_HISTORY_FILE = STUDIO_HOME / "bus_history.json"
 DESKTOP_MAILBOX_FILE = STUDIO_HOME / "desktop_mailbox.json"
-WIDGET_BUNDLE_ID = "local.ai-brain-studio.desktop.widget"
-WIDGET_CONTAINER_SNAPSHOT = (
-    Path.home() / "Library" / "Containers" / WIDGET_BUNDLE_ID / "Data" / "Documents" / "bus_snapshot.json"
-)
-WIDGET_HOME_SNAPSHOT = STUDIO_HOME / "bus_snapshot.json"
-# 必须调用与主应用 CFBundleExecutable 一致的二进制（AIStudio），macOS chronod 才会放行 WidgetCenter XPC 即时刷新
-RELOAD_WIDGETS_BIN = Path("/Applications/AI 脑力工作室.app/Contents/MacOS/AIStudio")
 
 DESKTOP_PEER_TTL = 1800.0  # 外部桌面会话 30 分钟无活动自动过期
 MAX_FLIGHTS = 120
@@ -63,44 +55,13 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         pass
 
 
-def publish_widget_snapshot(
-    *,
-    flights: list[dict[str, Any]],
-    desktop_peers: list[dict[str, Any]],
-    studio_online: bool | None = None,
-    reload_widget: bool = True,
-    snapshot_paths: tuple[Path, ...] | None = None,
-) -> None:
-    """将最新跨端传递快照原子写入原生 macOS WidgetKit 小组件容器，并触发 WidgetCenter 即时刷新。"""
-    if studio_online is None:
-        studio_online = is_socket_alive(STUDIO_BUS_SOCK, timeout=0.15)
-    payload = {
-        "updated_at": time.time(),
-        "studio_online": bool(studio_online),
-        "desktop_peers": desktop_peers[:20],
-        "flights": flights[:60],
-    }
-    targets = snapshot_paths if snapshot_paths is not None else (WIDGET_HOME_SNAPSHOT, WIDGET_CONTAINER_SNAPSHOT)
-    for p in targets:
-        _atomic_write_json(p, payload)
-    if reload_widget and RELOAD_WIDGETS_BIN.is_file():
-        with contextlib.suppress(OSError):
-            subprocess.Popen(
-                [str(RELOAD_WIDGETS_BIN), "--reload-widgets"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-
-
 def handle_desktop_file_rpc(
     req: dict[str, Any],
     *,
     mailbox_path: Path = DESKTOP_MAILBOX_FILE,
     history_path: Path = BUS_HISTORY_FILE,
-    sync_widget: bool = True,
 ) -> dict[str, Any]:
-    """无后台常驻的桌面端文件信箱：AI 脑力工作室关闭时，外部桌面 Claude/Codex/Agy 仍可直接互通并刷新原生桌面小组件。"""
+    """无后台常驻的桌面端文件信箱：AI 脑力工作室关闭时，外部桌面 Claude/Codex/Agy 仍可直接互通。"""
     mailbox_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = mailbox_path.with_suffix(".lock")
     with open(lock_path, "a+", encoding="utf-8") as lf:
@@ -134,12 +95,6 @@ def handle_desktop_file_rpc(
                 "receipts": {k: [v[0], v[1]] for k, v in list(bus._receipts.items())[-120:]},
             }
             _atomic_write_json(mailbox_path, new_state)
-            if sync_widget:
-                publish_widget_snapshot(
-                    flights=bus.recent_flights(limit=60),
-                    desktop_peers=bus.desktop_peers(),
-                    reload_widget=True,
-                )
             return res
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -225,14 +180,6 @@ class MessageBus:
         if not self._history_path:
             return
         _atomic_write_json(self._history_path, list(self._flights)[-80:])
-        # 仅当写入的是正式历史路径时，同步更新原生 macOS WidgetKit 小组件快照并触发刷新
-        if self._history_path == BUS_HISTORY_FILE:
-            publish_widget_snapshot(
-                flights=self.recent_flights(limit=60),
-                desktop_peers=self.desktop_peers(),
-                studio_online=self._get_studio is not None,
-                reload_widget=True,
-            )
 
     def set_studio_getter(self, getter: Callable[[], Any]) -> None:
         self._get_studio = getter

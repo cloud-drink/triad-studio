@@ -114,17 +114,24 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
         },
         {
             "name": "send_message",
-            "description": "向另一外部桌面/终端 AI 会话发送一条精简协作消息（仅在外部桌面域内传递）。",
+            "description": (
+                "向另一外部桌面/终端 AI 会话发送一条精简协作消息（仅在外部桌面域内传递）。"
+                "带 reply_to 会自动锁定回原对方会话；若用户说明对方换了新会话、旧会话已删除或收不到消息，"
+                "请省略 reply_to 并直接把 to 设为客户端名（claude / codex / antigravity）投递到同项目待领槽。"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "目标会话 peer_id（来自 list_peers），或客户端名 claude / codex / antigravity。",
+                        "description": "目标会话 peer_id（来自 list_peers），或客户端名 claude / codex / antigravity（切换新会话时请直接传客户端名）。",
                     },
                     "summary": {"type": "string", "description": "精炼的消息正文。"},
                     "refs": {"type": "array", "items": {"type": "string"}, "description": "可选：关联文件路径列表。"},
-                    "reply_to": {"type": "string", "description": "可选：回复的消息 ID（bus-xxx）。"},
+                    "reply_to": {
+                        "type": "string",
+                        "description": "可选：回复的消息 ID（bus-xxx，用于继续与同一会话 1 对 1 通信；若对方换了新会话请勿传）。",
+                    },
                     "request_id": {"type": "string", "description": "可选：幂等请求 ID。"},
                     "cwd": {
                         "type": "string",

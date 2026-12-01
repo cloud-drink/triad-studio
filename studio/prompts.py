@@ -154,6 +154,13 @@ def _extra_note_block(extra_note: str) -> str:
     return f"用户给你的额外提示与要求（请务必遵守）：\n{note}" if note else ""
 
 
+def _user_notes_block(user_notes: list[str] | None) -> str:
+    notes = [n.strip() for n in (user_notes or []) if isinstance(n, str) and n.strip()]
+    if not notes:
+        return ""
+    return "【用户中途补充建议（请务必优先采纳并在汇报中回应）】\n" + "\n".join(f"- {n}" for n in notes)
+
+
 BRIEF_REPORT_RULE = (
     "汇报精简原则：代码已保存在工作区文件中，禁止在回复里粘贴大段完整源码；"
     "请聚焦改动文件、核心思路、验证结果与风险（建议 300–500 字）。"
@@ -170,7 +177,8 @@ def _legacy_diff_block(diff_stat: str, diff_excerpt: str, title: str = "当前�
 
 
 def coding_planner(task: str, room_name: str, mode: str,
-                   extra_note: str = "", permission: str = "read-only") -> str:
+                   extra_note: str = "", permission: str = "read-only",
+                   user_notes: list[str] | None = None) -> str:
     """规划架构师提示词（默认只读勘察代码库，产出清晰实现方案供后续编写者执行）。"""
     parts = [
         f"【协作写代码 · 方案规划】讨论室「{room_name}」",
@@ -178,6 +186,8 @@ def coding_planner(task: str, room_name: str, mode: str,
     ]
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     parts.append(
         f"你担任**规划架构师**（当前为{_perm_desc(permission)}）。请先阅读相关代码，然后输出一份精炼、可直接指导编码的实现计划：\n"
         f"1) 涉及修改/新增的文件与模块职责；\n"
@@ -191,7 +201,8 @@ def coding_planner(task: str, room_name: str, mode: str,
 def coding_serial_author(task: str, round_no: int, feedback: list[str], room_name: str,
                          plan: str = "", prior_work: str = "",
                          extra_note: str = "", permission: str = "edit",
-                         resumed: bool = False) -> str:
+                         resumed: bool = False,
+                         user_notes: list[str] | None = None) -> str:
     """串行写代码：编写者提示词（直接在工作区实现；续聊轮次只发本轮增量反馈）。"""
     if resumed and round_no > 1:
         parts = [f"【协作写代码 · 代码编写 · 第 {round_no} 轮（延续本任务会话）】"]
@@ -199,6 +210,8 @@ def coding_serial_author(task: str, round_no: int, feedback: list[str], room_nam
             parts.append(f"本轮前序编写者更新：\n{prior_work}")
         if feedback:
             parts.append("上一轮测试/评审意见（请逐条评估并修改代码）：\n" + "\n\n".join(feedback))
+        if unote := _user_notes_block(user_notes):
+            parts.append(unote)
         parts.append(
             f"请直接在工作区按意见修改代码并运行相关测试验证。{BRIEF_REPORT_RULE}"
         )
@@ -210,6 +223,8 @@ def coding_serial_author(task: str, round_no: int, feedback: list[str], room_nam
     ]
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     if plan:
         parts.append(f"架构规划方案（请据此落实，如有更优调整请说明）：\n{plan}")
     if prior_work:
@@ -226,7 +241,8 @@ def coding_serial_author(task: str, round_no: int, feedback: list[str], room_nam
 def coding_tester(task: str, author_summary: str, diff_stat: str = "", diff_excerpt: str = "",
                   round_no: int = 1, plan: str = "", extra_note: str = "",
                   permission: str = "edit", diff_context: str = "",
-                  resumed: bool = False) -> str:
+                  resumed: bool = False,
+                  user_notes: list[str] | None = None) -> str:
     """测试验证工程师提示词（按需读文件/增量 Diff；续聊轮次只发本轮变更）。"""
     diff_block = diff_context or _legacy_diff_block(diff_stat, diff_excerpt)
     if resumed and round_no > 1:
@@ -235,6 +251,8 @@ def coding_tester(task: str, author_summary: str, diff_stat: str = "", diff_exce
             parts.append(f"本轮编写者修复说明：\n{author_summary}")
         if diff_block:
             parts.append(diff_block)
+        if unote := _user_notes_block(user_notes):
+            parts.append(unote)
         parts.append(
             f"请针对本轮新增改动重新验证并运行测试套件；{BRIEF_REPORT_RULE}\n"
             "最后一行单独输出 `[APPROVE]`（通过）或 `[CHANGES_REQUESTED: 简短理由]`（仍需修复）。"
@@ -247,6 +265,8 @@ def coding_tester(task: str, author_summary: str, diff_stat: str = "", diff_exce
     ]
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     if plan:
         parts.append(f"架构规划要点：\n{plan}")
     if author_summary:
@@ -268,7 +288,8 @@ def coding_serial_reviewer(task: str, author_name: str, author_summary: str,
                            diff_stat: str = "", diff_excerpt: str = "", round_no: int = 1,
                            plan: str = "", test_summary: str = "",
                            extra_note: str = "", permission: str = "read-only",
-                           diff_context: str = "", resumed: bool = False) -> str:
+                           diff_context: str = "", resumed: bool = False,
+                           user_notes: list[str] | None = None) -> str:
     """串行写代码：评审者提示词（大改动推文件清单 + 归档指针，续聊轮次只审增量）。"""
     diff_block = diff_context or _legacy_diff_block(diff_stat, diff_excerpt)
     if resumed and round_no > 1:
@@ -278,6 +299,8 @@ def coding_serial_reviewer(task: str, author_name: str, author_summary: str,
             parts.append(f"本轮测试验证汇报：\n{test_summary}")
         if diff_block:
             parts.append(diff_block)
+        if unote := _user_notes_block(user_notes):
+            parts.append(unote)
         parts.append(
             f"请重点复查上一轮意见是否已妥善修复及本轮新增改动是否引入新问题（按需读取相关文件）。{BRIEF_REPORT_RULE}\n"
             "**最后一行必须单独输出**：`[APPROVE]`（评审通过）或 `[CHANGES_REQUESTED: 简短理由]`（需要退回修改）。"
@@ -290,6 +313,8 @@ def coding_serial_reviewer(task: str, author_name: str, author_summary: str,
     ]
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     if plan:
         parts.append(f"原定规划蓝图：\n{plan}")
     parts.append(f"{author_name} 的实现说明：\n{author_summary}")
@@ -310,7 +335,8 @@ def coding_serial_reviewer(task: str, author_name: str, author_summary: str,
 def coding_documenter(task: str, diff_stat: str = "", diff_excerpt: str = "",
                       work_summary: str = "", writable: bool = True,
                       extra_note: str = "", permission: str | None = None,
-                      diff_context: str = "") -> str:
+                      diff_context: str = "",
+                      user_notes: list[str] | None = None) -> str:
     """文档整理与变更总结提示词。"""
     eff_perm = permission or ("edit" if writable else "read-only")
     can_write = eff_perm != "read-only"
@@ -321,6 +347,8 @@ def coding_documenter(task: str, diff_stat: str = "", diff_excerpt: str = "",
     ]
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     if work_summary:
         parts.append(f"实现与评审摘要：\n{work_summary}")
     if diff_block:
@@ -337,28 +365,32 @@ def coding_documenter(task: str, diff_stat: str = "", diff_excerpt: str = "",
 
 def coding_leader_dispatch(goal: str, leader: str, workers: list[str], room_name: str,
                            worker_notes: dict[str, str] | None = None,
-                           leader_note: str = "", permission: str = "read-only") -> str:
-    """领导模式 · 第 1 轮：总负责人统筹规划，并通过 @ 成员名 向各位执行成员派发具体任务。"""
+                           leader_note: str = "", permission: str = "read-only",
+                           user_notes: list[str] | None = None) -> str:
+    """领导模式 · 第 1 轮：总负责人统筹规划，并通过 triad_bus.send_message 向各位执行成员派发精简任务。"""
     worker_notes = worker_notes or {}
     roster_lines = []
     for w in workers:
         note = (worker_notes.get(w) or "").strip()
         extra = f"（用户注明擅长/要求：{note}）" if note else ""
-        roster_lines.append(f"- {DISPLAY[w]}（呼叫标记：`{AGENT_MENTION[w]}`）{extra}")
+        roster_lines.append(f"- {DISPLAY[w]}（成员 ID：`{w}`）{extra}")
     parts = [
         f"【串行协作 · 领导模式 · 统筹派活】讨论室「{room_name}」",
         f"用户总目标：\n{goal}",
     ]
     if note := _extra_note_block(leader_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     parts.append("你麾下的执行成员：\n" + "\n".join(roster_lines))
     parts.append(
         f"你是本次协作的**总负责人（{DISPLAY[leader]}）**，当前为{_perm_desc(permission)}。\n"
-        f"请先阅读工作区相关代码、理解上下文，然后进行任务拆解与分工：\n"
-        f"1) 用简洁的架构思路说明整体方案（不要在消息中贴大段源码）；\n"
-        f"2) **直接通过 `@` 成员标记（例如 `{AGENT_MENTION[workers[0]]}`）下达具体子任务**，按执行顺序把每个成员要改的文件、接口契约与验收标准写在其 `@` 标记下方；\n"
-        f"3) 成员将按你 `@` 的顺序在工作区串行执行，完成后会用 `{AGENT_MENTION[leader]}` 向你汇报，届时由你统一验收；\n"
-        f"4) 如无需任何成员改动代码，请直接面向用户作答并在最后一行单独输出 `[DONE]`。"
+        f"请先阅读工作区相关代码、理解上下文，然后通过消息总线完成任务拆解与分工：\n"
+        f"1) **请直接调用 MCP 工具 `triad_bus.send_message(to=\"<成员ID>\", summary=\"...\", refs=[...])`** 逐个向需要执行的成员派发任务（例如 `to=\"{workers[0]}\"`），"
+        f"在 `summary` 中写清具体改动要求、接口契约与验收标准，关联文件路径填进 `refs`；\n"
+        f"2) 成员将按你发消息的顺序串行执行，完成后同样通过 `triad_bus.send_message` 把改动摘要与文件路径回传给你，届时由你统一验收；\n"
+        f"3) 派完消息后，在正文里用 2–4 句简洁中文向用户说明整体思路与分工即可（无需在正文重复粘贴大段源码或用 `@` 点名）；\n"
+        f"4) 如无需任何成员改动代码，请不要调用 `send_message`，直接面向用户作答并在最后一行单独输出 `[DONE]`。"
     )
     return "\n\n".join(parts)
 
@@ -366,37 +398,56 @@ def coding_leader_dispatch(goal: str, leader: str, workers: list[str], room_name
 def coding_leader_worker(goal: str, leader: str, worker: str, leader_dispatch: str,
                          assigned_task: str, round_no: int, prior_reports: str = "",
                          extra_note: str = "", permission: str = "edit",
-                         resumed: bool = False) -> str:
-    """领导模式：执行成员按老大 @ 派活完成任务，并以 @老大 开头汇报结果（续聊轮次只发本轮新指令）。"""
-    leader_tag = AGENT_MENTION[leader]
+                         resumed: bool = False,
+                         dispatch_flight_id: str | None = None,
+                         dispatch_refs: list[str] | None = None,
+                         user_notes: list[str] | None = None) -> str:
+    """领导模式：执行成员接收总负责人消息并落地修改，完成后通过 triad_bus.send_message 回传结果。"""
+    refs_line = (
+        "关联文件（请按需自行读取）：" + "、".join(f"`{r}`" for r in (dispatch_refs or []) if r)
+        if dispatch_refs
+        else ""
+    )
+    reply_hint = f'（建议带上 `reply_to="{dispatch_flight_id}"`）' if dispatch_flight_id else ""
+    bus_report_rule = (
+        f"完成后请**调用 MCP 工具 `triad_bus.send_message(to=\"{leader}\", summary=\"...\", refs=[...])`**{reply_hint} "
+        f"向总负责人 {DISPLAY[leader]} 回传精简汇报（改动要点、验证结果、风险）并把改动文件路径填进 `refs`，"
+        f"同时在正文里简明交代完成情况。{BRIEF_REPORT_RULE}"
+    )
+
     if resumed and round_no > 1:
         parts = [
             f"【串行协作 · 领导模式 · 第 {round_no} 轮继续执行（延续本任务会话）】",
-            f"总负责人 {DISPLAY[leader]} 给你的新一轮指令：\n{assigned_task or leader_dispatch}",
+            f"总负责人 {DISPLAY[leader]} 发给你的新一轮消息：\n{assigned_task or leader_dispatch}",
         ]
+        if refs_line:
+            parts.append(refs_line)
         if prior_reports:
-            parts.append(f"本轮前序成员已向 {DISPLAY[leader]} 提交的汇报：\n{prior_reports}")
-        parts.append(
-            f"请直接在工作区按指令落实修改并运行验证；完成后**务必以 `{leader_tag}` 开头**向总负责人简明汇报改动文件与验证结果。{BRIEF_REPORT_RULE}"
-        )
+            parts.append(f"本轮前序成员已向 {DISPLAY[leader]} 回传的汇报：\n{prior_reports}")
+        if unote := _user_notes_block(user_notes):
+            parts.append(unote)
+        parts.append(f"请直接在工作区按指令落实修改并运行验证；{bus_report_rule}")
         return "\n\n".join(parts)
 
     parts = [
         f"【串行协作 · 领导模式 · 第 {round_no} 轮执行】",
         f"项目总目标：\n{goal}",
-        f"总负责人 {DISPLAY[leader]} 的最新统筹指令：\n{leader_dispatch}",
+        f"总负责人 {DISPLAY[leader]} 发给你的任务消息：\n{assigned_task or leader_dispatch}",
     ]
-    if assigned_task and assigned_task.strip() != leader_dispatch.strip():
-        parts.append(f"重点分配给你的任务（{DISPLAY[worker]}）：\n{assigned_task}")
+    if refs_line:
+        parts.append(refs_line)
+    if leader_dispatch and assigned_task and assigned_task.strip() != leader_dispatch.strip():
+        parts.append(f"总负责人整体统筹背景：\n{leader_dispatch}")
     if prior_reports:
-        parts.append(f"本轮前序成员已向 {DISPLAY[leader]} 提交的汇报（请在此基础上继续，避免覆盖其成果）：\n{prior_reports}")
+        parts.append(f"本轮前序成员已向 {DISPLAY[leader]} 回传的汇报（请在此基础上继续，避免覆盖其成果）：\n{prior_reports}")
     if note := _extra_note_block(extra_note):
         parts.append(note)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     parts.append(
         f"你是执行成员 **{DISPLAY[worker]}**，当前拥有**{_perm_desc(permission)}**。\n"
         f"请严格按总负责人 {DISPLAY[leader]} 的要求在工作区落实改动并尽量运行验证/测试；\n"
-        f"完成后**务必以 `{leader_tag}` 开头**向总负责人汇报：1) 改动文件与核心修改；2) 测试/验证结果；3) 阻塞点或待确认事项。\n"
-        f"{BRIEF_REPORT_RULE}"
+        f"{bus_report_rule}"
     )
     return "\n\n".join(parts)
 
@@ -407,10 +458,10 @@ def coding_leader_review(goal: str, leader: str, workers: list[str], round_no: i
                          worker_notes: dict[str, str] | None = None,
                          leader_note: str = "", is_final: bool = False,
                          permission: str = "read-only", diff_context: str = "",
-                         resumed: bool = False) -> str:
-    """领导模式：总负责人收到成员 @汇报 后验收（复用老大本任务会话时只传本轮汇报与增量改动清单）。"""
+                         resumed: bool = False,
+                         user_notes: list[str] | None = None) -> str:
+    """领导模式：总负责人收到成员消息汇报后验收，按需通过 triad_bus.send_message 继续派活或向用户交付。"""
     worker_notes = worker_notes or {}
-    handles = "、".join(f"`{AGENT_MENTION[w]}`（{DISPLAY[w]}）" for w in workers)
     diff_block = diff_context or _legacy_diff_block(diff_stat, diff_excerpt)
     tag = "最终验收与用户汇报" if is_final else f"第 {round_no}/{max_rounds} 轮验收"
     parts = [f"【串行协作 · 领导模式 · {tag}{'（延续本任务会话）' if resumed else ''}】"]
@@ -419,27 +470,29 @@ def coding_leader_review(goal: str, leader: str, workers: list[str], round_no: i
         if note := _extra_note_block(leader_note):
             parts.append(note)
     if reports:
-        rep_blocks = [f"### {DISPLAY[w]} 向你汇报：\n{txt}" for w, txt in reports]
+        rep_blocks = [f"### {DISPLAY[w]} 回传的协作消息：\n{txt}" for w, txt in reports]
         parts.append("本轮成员汇报汇总：\n\n" + "\n\n".join(rep_blocks))
     if diff_block:
         parts.append(diff_block)
+    if unote := _user_notes_block(user_notes):
+        parts.append(unote)
     if is_final:
         parts.append(
-            f"已达本任务最后一轮协调，请勿再 `@` 成员派活，直接面向**用户**提交简洁清晰的最终交付汇报：\n"
+            f"已达本任务最后一轮协调，请勿再调用 `triad_bus.send_message` 派活，直接面向**用户**提交简洁清晰的最终交付汇报：\n"
             f"1) 总体完成情况与核心改动文件；\n"
             f"2) 各位执行成员的产出与验证状态；\n"
-            f"3) 潜在风险或建议用户关注的后续事项。{BRIEF_REPORT_RULE}"
+            f"3) 潜在风险、用户建议回应或建议关注的后续事项。{BRIEF_REPORT_RULE}"
         )
     else:
         worker_hint = "\n".join(
-            f"- {AGENT_MENTION[w]}（{DISPLAY[w]}）" + (f"：{worker_notes[w]}" if worker_notes.get(w) else "")
+            f"- `{w}`（{DISPLAY[w]}）" + (f"：{worker_notes[w]}" if worker_notes.get(w) else "")
             for w in workers
         )
         parts.append(
-            f"可调度成员：\n{worker_hint}\n\n"
-            f"请结合成员汇报与工作区真实改动（按需读取文件核对）严格验收，二选一：\n"
-            f"- **需要继续修正 / 补充测试 / 下一步任务**：直接在回复中用 {handles} 点名需要执行的成员并写明具体要求，最后一行单独输出 `[CONTINUE]`；\n"
-            f"- **已全部达标可向用户交付**：不要 `@` 任何成员，直接面向**用户**输出完整最终汇报（总览、改动文件、各成员贡献、验证结果与风险提示），并在最后一行单独输出 `[DONE]`。\n"
+            f"可调度成员（`triad_bus.send_message` 的 `to` 参数）：\n{worker_hint}\n\n"
+            f"请结合成员汇报、用户中途建议与工作区真实改动（按需读取文件核对）严格验收，二选一：\n"
+            f"- **需要继续修正 / 补充测试 / 落实用户新建议**：直接调用 `triad_bus.send_message(to=\"<成员ID>\", summary=\"...\", refs=[...])` 给对应成员派发下一轮精简任务，并在正文最后一行单独输出 `[CONTINUE]`；\n"
+            f"- **已全部达标可向用户交付**：不要调用 `send_message`，直接面向**用户**输出完整最终汇报（总览、改动文件、各成员贡献、验证结果与风险提示），并在最后一行单独输出 `[DONE]`。\n"
             f"{BRIEF_REPORT_RULE}"
         )
     return "\n\n".join(parts)

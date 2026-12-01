@@ -40,8 +40,8 @@ const CodingUI = (() => {
     { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only", desc: "本次流水线不调用该 AI" },
   ];
   const LEADER_ROLES = [
-    { id: "leader", label: "总负责人", short: "老大", done: "已验收", active: "统筹中", defaultPerm: "read-only", desc: "统筹拆解并 @ 成员派活，最后验收汇报" },
-    { id: "worker", label: "执行成员", short: "成员", done: "已汇报", active: "执行中", defaultPerm: "edit", desc: "按总负责人指令落地修改并 @老大 汇报" },
+    { id: "leader", label: "总负责人", short: "老大", done: "已验收", active: "统筹中", defaultPerm: "read-only", desc: "统筹拆解并通过消息总线派活，最后验收汇报" },
+    { id: "worker", label: "执行成员", short: "成员", done: "已汇报", active: "执行中", defaultPerm: "edit", desc: "按总负责人消息落地修改并通过消息总线回传汇报" },
     { id: "skip", label: "不参与", short: "不参与", done: "", active: "", defaultPerm: "read-only", desc: "本次协作不调用该 AI" },
   ];
   const ROLE_BY_ID = Object.fromEntries([...SERIAL_ROLES, ...LEADER_ROLES].map((r) => [r.id, r]));
@@ -434,7 +434,7 @@ const CodingUI = (() => {
             id: "leader",
             icon: "crown",
             title: "串行 · 领导模式",
-            desc: "1 位总负责人 @ 派活统筹，成员落地后 @老大 汇报，最后向你总结。",
+            desc: "1 位总负责人通过消息总线派活统筹，成员落地后回传汇报（支持你随时插话提建议）。",
             disabled: false,
           },
           {
@@ -569,7 +569,7 @@ const CodingUI = (() => {
               isError = true;
               valid = false;
             } else {
-              previewText = `协作链路：${NAMES[lead]}(老大) @派活 → ${workers.map((w) => NAMES[w]).join(" → ")} 执行并 @${NAMES[lead]} 汇报 → ${NAMES[lead]} 验收并向你汇总`;
+              previewText = `协作链路：${NAMES[lead]}(老大) 消息派活 → ${workers.map((w) => NAMES[w]).join(" → ")} 执行并回传消息 → ${NAMES[lead]} 验收并向你汇总`;
               valid = Boolean(globalPrompt);
             }
           } else {
@@ -652,7 +652,7 @@ const CodingUI = (() => {
             spin.sync();
           } else if (mode === "leader") {
             promptLabel.textContent = "总任务目标（交付给总负责人统筹）";
-            promptInput.placeholder = "描述最终要达成的目标；总负责人会自动拆解并 @ 成员逐项落实，完成后向你汇总汇报…";
+            promptInput.placeholder = "描述最终要达成的目标；总负责人会自动拆解并通过消息总线派给成员落实（进行中你也可随时插话提建议）…";
             presetWrap.classList.remove("hidden");
             presetTitle.textContent = "指定总负责人（老大）";
             presetBar.replaceChildren();
@@ -785,7 +785,7 @@ const CodingUI = (() => {
                 if (mode === "leader") {
                   noteInput.placeholder = leaderRoles[id] === "leader"
                     ? `给总负责人 ${NAMES[id]} 的统筹要求（可选，如：先拆接口契约、要求成员跑完测试再汇报）`
-                    : `给成员 ${NAMES[id]} 的擅长方向或约束（可选，老大 @ 派活时会参考，如：负责前端与样式）`;
+                    : `给成员 ${NAMES[id]} 的擅长方向或约束（可选，总负责人派活时会参考，如：负责前端与样式）`;
                 } else {
                   noteInput.placeholder = `给 ${NAMES[id]}（${ROLE_BY_ID[serialRoles[id]]?.short || ""}）的额外提示（可选，如：保持向后兼容、重点检查边界条件）`;
                 }
@@ -928,7 +928,7 @@ const CodingUI = (() => {
       const h2 = el("h3"); h2.append(icon("crown"), el("span", "", "串行 · 领导模式"));
       const b2 = el("button", "", "发起领导模式"); b2.type = "button";
       b2.onclick = () => openModal("leader");
-      m2.append(h2, el("p", "", "选定 1 位总负责人统领全局并 @ 成员派活，成员落地后 @老大 汇报，最终由老大验收并向你汇总。"), b2);
+      m2.append(h2, el("p", "", "选定 1 位总负责人统领全局并通过消息总线派活，成员落地后回传精简汇报，进行中你可随时插话提建议。"), b2);
 
       const m3 = el("div", "coding-mode-card");
       const h3 = el("h3"); h3.append(icon("git-branch"), el("span", "", "并行 · 独立任务"));

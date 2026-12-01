@@ -789,6 +789,7 @@ class RoomRuntime:
 
     def status(self) -> dict:
         return {"discussion": self.discussion is not None,
+                "coding": self.coding is not None,
                 "busy": [a for a in AGENTS if a in self.active]}
 
     # 一次 AI 回复
@@ -830,7 +831,9 @@ class RoomRuntime:
         return lines
 
     def enqueue_bus_flight(self, flight: dict) -> None:
-        """在讨论室落盘一条跨端消息飞递卡片，并异步唤醒目标 AI 处理该精简消息。"""
+        """在讨论室落盘一条跨端消息飞递卡片；
+        - 普通聊天室模式：异步唤醒目标 AI 处理该精简消息；
+        - 协作写代码模式（self.coding 进行中）：交给当前写代码编排器统一调度，不抢占讨论室锁。"""
         if self.deleted or self.s.closed:
             return
         msg = self.post(
@@ -841,7 +844,53 @@ class RoomRuntime:
             meta={"flight": dict(flight)},
         )
         self.bus_msg_ids[flight["id"]] = msg["id"]
+        if self.coding is not None and hasattr(self.coding, "bus_queue"):
+            self.coding.bus_queue.append(dict(flight))
+            return
         self.s.spawn(self._deliver_bus_flight(dict(flight)), room_id=self.id)
+
+    def post_coding_bus(
+        self,
+        from_agent: str,
+        to_agent: str,
+        summary: str,
+        *,
+        refs: list[str] | None = None,
+        reply_to: str | None = None,
+        status: str = "queued",
+    ) -> dict:
+        """协作写代码阶段兜底生成一条可视化的总线交接卡片（当 AI 未显式调用 triad_bus.send_message 时使用）。"""
+        import uuid as _uuid
+        now = time.time()
+        clean = (summary or "").strip()
+        short = " ".join(clean.split())
+        preview = short if len(short) <= 96 else short[:95] + "…"
+        fid = f"bus-{_uuid.uuid4().hex[:10]}"
+        flight = {
+            "id": fid,
+            "scope": "studio",
+            "room_id": self.id,
+            "room_name": self.name,
+            "workspace_name": self.s.paths.workspace.name,
+            "workspace_path": str(self.s.paths.workspace.resolve()),
+            "from_agent": from_agent,
+            "to_agent": to_agent,
+            "from_label": DISPLAY.get(from_agent, from_agent),
+            "to_label": DISPLAY.get(to_agent, to_agent),
+            "summary": clean[:2000],
+            "preview": preview,
+            "refs": [r for r in (refs or []) if isinstance(r, str) and r.strip()][:10],
+            "reply_to": reply_to,
+            "expect_reply": False,
+            "status": status,
+            "created": now,
+            "updated": now,
+        }
+        if self.s.bus is not None:
+            self.s.bus._record_flight(flight)
+        msg = self.post(from_agent, "bus", flight["summary"], status="done", meta={"flight": dict(flight)})
+        self.bus_msg_ids[fid] = msg["id"]
+        return flight
 
     def _sync_bus_msg(self, flight_id: str, **updates) -> None:
         if self.s.bus is not None:
@@ -1190,10 +1239,27 @@ class RoomRuntime:
                             except Exception:
                                 pass
             if adapter is None:
+                extra: dict = {}
+                if self.s.bus is not None:
+                    try:
+                        sig = inspect.signature(self.s.factory)
+                        accepts_bus = "bus_config" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_bus = False
+                    if accepts_bus:
+                        extra["bus_config"] = {
+                            "sock": self.s.bus.sock_path,
+                            "room_id": self.id,
+                            "config_dir": self.s.paths.context,
+                            "workspace": str(self.s.paths.workspace.resolve()),
+                        }
                 adapter = self.s.factory(
                     agent, self.s.procman, cwd,
                     session_id=prev_sid, model=model, effort=effort, web=web,
                     writable=eff_perm != "read-only", permission=eff_perm,
+                    **extra,
                 )
             if state is not None:
                 state.adapters[agent] = adapter
@@ -1301,6 +1367,15 @@ class RoomRuntime:
         if self.discussion is not None:
             self.post("user", "chat", text)
             self.discussion.notes.append(text)
+            return
+        if self.coding is not None:
+            self.post("user", "chat", text)
+            if hasattr(self.coding, "user_notes"):
+                self.coding.user_notes.append(text)
+            if getattr(self.coding, "mode", "") == "parallel":
+                self.post("system", "system", "已记录你的建议（并行分支已在独立执行中，建议将在汇总与合并审阅阶段保留）。")
+            else:
+                self.post("system", "system", "已收到你的中途建议，将在下一个协作节点自动带给执行/评审 AI。")
             return
         if text.startswith("/讨论"):
             from .discussion import DiscussionState, parse_command, run_discussion

@@ -11,7 +11,7 @@ const MENTIONS = [
 let COMMANDS = [
   { name: "/讨论", aliases: [], category: "协作", insert: "/讨论 ", hint: "问题 轮数=3", desc: "三方结构化讨论并沉淀结论" },
   { name: "/写代码", aliases: [], category: "协作", insert: "/写代码 ", hint: "任务 轮数=2", desc: "串行多角色流水线（默认隔离 Worktree）" },
-  { name: "/领导写代码", aliases: [], category: "协作", insert: "/领导写代码 ", hint: "任务 @老大 轮数=3", desc: "总负责人统筹 @ 成员协作" },
+  { name: "/领导写代码", aliases: [], category: "协作", insert: "/领导写代码 ", hint: "任务 @老大 轮数=3", desc: "总负责人通过消息总线统筹协作（支持中途插话）" },
   { name: "/并行写代码", aliases: [], category: "协作", insert: "/并行写代码 ", hint: "任务", desc: "独立 git worktree 并行开发" },
   { name: "/压缩", aliases: ["/compact"], category: "上下文", insert: "/压缩 ", hint: "@ai 保留重点", desc: "压缩摘要并重置窗口，释放上下文限额" },
   { name: "/清空", aliases: ["/clear", "/reset", "/new"], category: "上下文", insert: "/清空 ", hint: "@ai", desc: "重置 AI 会话上下文与窗口计量" },

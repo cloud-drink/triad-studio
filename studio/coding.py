@@ -59,10 +59,39 @@ class CodingRunState:
     adapters: dict[str, object] = field(default_factory=dict)
     pool: dict[tuple[str, str, str | None, str | None, bool, str], object] = field(default_factory=dict)
     sessions: dict[str, tuple[str, Path, str]] = field(default_factory=dict)
+    user_notes: list[str] = field(default_factory=list)
+    bus_queue: list[dict] = field(default_factory=list)
 
     def can_resume(self, agent: str, cwd: Path, permission: str) -> bool:
         saved = self.sessions.get(agent)
         return bool(saved and saved[0] and saved[1] == cwd and saved[2] == permission)
+
+    def drain_user_notes(self) -> list[str]:
+        if not self.user_notes:
+            return []
+        notes = list(self.user_notes)
+        self.user_notes.clear()
+        return notes
+
+    def take_bus_flights(
+        self,
+        *,
+        from_agent: str | None = None,
+        to_agents: list[str] | set[str] | None = None,
+    ) -> list[dict]:
+        """取出并消费本阶段通过 triad_bus 发出的匹配消息（保持发送顺序）。"""
+        allowed = set(to_agents) if to_agents is not None else None
+        matched: list[dict] = []
+        remain: list[dict] = []
+        for f in self.bus_queue:
+            ok_from = from_agent is None or f.get("from_agent") == from_agent
+            ok_to = allowed is None or f.get("to_agent") in allowed
+            if ok_from and ok_to:
+                matched.append(f)
+            else:
+                remain.append(f)
+        self.bus_queue = remain
+        return matched
 
     async def close_pool(self) -> None:
         """关闭本次写代码任务内复用的全部 AI 适配器进程，确保退出/取消/出错零残留。"""
@@ -260,6 +289,63 @@ def extract_leader_dispatches(text: str, workers: list[str]) -> list[tuple[str, 
         if seg:
             segments[agent].append(seg)
     return [(a, "\n\n".join(segments[a]) or text.strip()) for a in order]
+
+
+def _group_bus_dispatches(flights: list[dict]) -> list[dict]:
+    """按发送顺序合并总负责人通过 triad_bus 发给各成员的任务消息。"""
+    order: list[str] = []
+    grouped: dict[str, dict] = {}
+    for f in flights:
+        w = f.get("to_agent")
+        if not w:
+            continue
+        if w not in grouped:
+            order.append(w)
+            grouped[w] = {"worker": w, "summaries": [], "refs": [], "flight_ids": []}
+        entry = grouped[w]
+        s = (f.get("summary") or "").strip()
+        if s:
+            entry["summaries"].append(s)
+        for r in (f.get("refs") or []):
+            if isinstance(r, str) and r.strip() and r.strip() not in entry["refs"]:
+                entry["refs"].append(r.strip())
+        if f.get("id"):
+            entry["flight_ids"].append(f["id"])
+    return [
+        {
+            "worker": w,
+            "summary": "\n\n".join(grouped[w]["summaries"]),
+            "refs": grouped[w]["refs"],
+            "flight_ids": grouped[w]["flight_ids"],
+        }
+        for w in order
+    ]
+
+
+def _format_bus_report(flights: list[dict]) -> tuple[str, list[str]]:
+    """将成员通过 triad_bus 回传给总负责人的精简消息与文件引用汇总成文本。"""
+    parts: list[str] = []
+    refs: list[str] = []
+    fids: list[str] = []
+    for f in flights:
+        s = (f.get("summary") or "").strip()
+        if s:
+            parts.append(s)
+        for r in (f.get("refs") or []):
+            if isinstance(r, str) and r.strip() and r.strip() not in refs:
+                refs.append(r.strip())
+        if f.get("id"):
+            fids.append(f["id"])
+    text = "\n\n".join(parts)
+    if refs:
+        text += ("\n\n" if text else "") + "关联文件：" + "、".join(f"`{r}`" for r in refs)
+    return text, fids
+
+
+def _sync_bus_ids(room, flight_ids: list[str], status: str) -> None:
+    for fid in flight_ids:
+        if fid:
+            room._sync_bus_msg(fid, status=status)
 
 
 def new_task_id() -> str:
@@ -562,17 +648,25 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
         if state.cancelled or room.cancelled:
             break
         perm = _resolve_perm(p, "planner", perms, global_perm)
+        u_notes = state.drain_user_notes()
         room.post("system", "round", f"── 方案规划（{DISPLAY[p]}）──")
         room.s.store.upsert_coding_candidate(task_id, p, role="planner", status="running")
         _publish_task(room.s, room.id, task_id)
         reply = await room.run_coding_turn(
             p, prompts.coding_planner(task["prompt"], room.name, "serial",
-                                      extra_note=extra_notes.get(p, ""), permission=perm),
+                                      extra_note=extra_notes.get(p, ""), permission=perm,
+                                      user_notes=u_notes),
             cwd=ws, permission=perm, state=state, phase_label="正在规划架构与实现方案",
         )
         if state.cancelled or room.cancelled:
             break
-        if reply:
+        bus_plan = state.take_bus_flights(from_agent=p)
+        if bus_plan:
+            bus_txt, bus_fids = _format_bus_report(bus_plan)
+            _sync_bus_ids(room, bus_fids, "delivered")
+            plan_chunks.append(f"[{DISPLAY[p]} 规划]\n{bus_txt}")
+            room.s.store.upsert_coding_candidate(task_id, p, role="planner", status="ready", summary=(reply or bus_txt)[:2500])
+        elif reply:
             compact_plan = context.compact_text(
                 reply, archive_dir=ctx_dir, workspace=ws, rel_name=f"plan-{p}.md",
             )
@@ -602,6 +696,7 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                 break
             perm = _resolve_perm(c, "coder", perms, global_perm)
             resumed = state.can_resume(c, ws, perm)
+            u_notes = state.drain_user_notes()
             stage_title = (
                 f"第 {round_no} 轮 · 代码编写（{DISPLAY[c]}）"
                 if round_no == 1
@@ -614,11 +709,13 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                 task["prompt"], round_no, feedback_notes, room.name,
                 plan=plan_text, prior_work="\n\n".join(prior_work_parts),
                 extra_note=extra_notes.get(c, ""), permission=perm, resumed=False,
+                user_notes=u_notes,
             )
             author_prompt = (
                 prompts.coding_serial_author(
                     task["prompt"], round_no, feedback_notes, room.name,
                     prior_work="\n\n".join(prior_work_parts), permission=perm, resumed=True,
+                    user_notes=u_notes,
                 )
                 if resumed and round_no > 1
                 else full_prompt
@@ -630,7 +727,8 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
             )
             if state.cancelled or room.cancelled:
                 break
-            if not reply:
+            bus_code = state.take_bus_flights(from_agent=c)
+            if not reply and not bus_code:
                 room.s.store.upsert_coding_candidate(task_id, c, role="coder", status="error", error="未能完成本轮输出")
                 if len(coders) == 1:
                     room.s.store.update_coding_task(task_id, status="failed", error=f"{DISPLAY[c]} 未返回编写结果")
@@ -638,13 +736,18 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                     _publish_task(room.s, room.id, task_id)
                     return
             else:
-                last_coder_summaries[c] = reply
-                compact_reply = context.compact_text(
-                    reply, archive_dir=ctx_dir, workspace=ws, rel_name=f"r{round_no}-coder-{c}.md",
-                )
+                if bus_code:
+                    compact_reply, bus_fids = _format_bus_report(bus_code)
+                    _sync_bus_ids(room, bus_fids, "delivered")
+                    last_coder_summaries[c] = reply or compact_reply
+                else:
+                    last_coder_summaries[c] = reply
+                    compact_reply = context.compact_text(
+                        reply, archive_dir=ctx_dir, workspace=ws, rel_name=f"r{round_no}-coder-{c}.md",
+                    )
                 last_coder_compact[c] = compact_reply
                 prior_work_parts.append(f"[{DISPLAY[c]}]\n{compact_reply}")
-                room.s.store.upsert_coding_candidate(task_id, c, role="coder", status="ready", summary=reply[:2500])
+                room.s.store.upsert_coding_candidate(task_id, c, role="coder", status="ready", summary=last_coder_summaries[c][:2500])
             _publish_task(room.s, room.id, task_id)
 
         if state.cancelled or room.cancelled:
@@ -666,6 +769,7 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                 break
             perm = _resolve_perm(t_agent, "tester", perms, global_perm)
             resumed = state.can_resume(t_agent, ws, perm)
+            u_notes = state.drain_user_notes()
             diff_info, _ = await _collect_round_diff(ws, git_ok, round_start_tree)
             diff_title = f"第 {round_no} 轮新增改动" if (resumed and round_no > 1) else "当前工作区改动"
             diff_ctx = context.format_diff_context(
@@ -678,12 +782,13 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
             full_t = prompts.coding_tester(
                 task["prompt"], combined_author, round_no=round_no, plan=plan_text,
                 extra_note=extra_notes.get(t_agent, ""), permission=perm,
-                diff_context=diff_ctx, resumed=False,
+                diff_context=diff_ctx, resumed=False, user_notes=u_notes,
             )
             t_prompt = (
                 prompts.coding_tester(
                     task["prompt"], combined_author, round_no=round_no,
                     permission=perm, diff_context=diff_ctx, resumed=True,
+                    user_notes=u_notes,
                 )
                 if resumed and round_no > 1
                 else full_t
@@ -695,6 +800,10 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
             )
             if state.cancelled or room.cancelled:
                 break
+            bus_t = state.take_bus_flights(from_agent=t_agent)
+            if bus_t:
+                _, bus_fids = _format_bus_report(bus_t)
+                _sync_bus_ids(room, bus_fids, "delivered")
             if not t_reply:
                 room.s.store.upsert_coding_candidate(task_id, t_agent, role="tester", status="error", error="测试验证未返回内容")
             else:
@@ -720,6 +829,7 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                     break
                 perm = _resolve_perm(rev, "reviewer", perms, global_perm)
                 resumed = state.can_resume(rev, ws, perm)
+                u_notes = state.drain_user_notes()
                 diff_info, _ = await _collect_round_diff(ws, git_ok, round_start_tree)
                 diff_title = f"第 {round_no} 轮新增改动" if (resumed and round_no > 1) else "当前工作区改动"
                 diff_ctx = context.format_diff_context(
@@ -733,13 +843,13 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                     task["prompt"], author_name=author_names, author_summary=combined_author,
                     round_no=round_no, plan=plan_text, test_summary=last_test_summary,
                     extra_note=extra_notes.get(rev, ""), permission=perm,
-                    diff_context=diff_ctx, resumed=False,
+                    diff_context=diff_ctx, resumed=False, user_notes=u_notes,
                 )
                 rev_prompt = (
                     prompts.coding_serial_reviewer(
                         task["prompt"], author_name=author_names, author_summary=combined_author,
                         round_no=round_no, test_summary=last_test_summary, permission=perm,
-                        diff_context=diff_ctx, resumed=True,
+                        diff_context=diff_ctx, resumed=True, user_notes=u_notes,
                     )
                     if resumed and round_no > 1
                     else full_rev
@@ -751,6 +861,10 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
                 )
                 if state.cancelled or room.cancelled:
                     break
+                bus_rev = state.take_bus_flights(from_agent=rev)
+                if bus_rev:
+                    _, bus_fids = _format_bus_report(bus_rev)
+                    _sync_bus_ids(room, bus_fids, "delivered")
                 if not rev_reply:
                     room.s.store.upsert_coding_candidate(task_id, rev, role="reviewer", status="error", error="评审未返回内容")
                 else:
@@ -792,12 +906,14 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
             if state.cancelled or room.cancelled:
                 break
             perm = _resolve_perm(doc_agent, "documenter", perms, global_perm)
+            u_notes = state.drain_user_notes()
             room.post("system", "round", f"── 文档整理（{DISPLAY[doc_agent]}）──")
             room.s.store.upsert_coding_candidate(task_id, doc_agent, role="documenter", status="running")
             _publish_task(room.s, room.id, task_id)
             d_prompt = prompts.coding_documenter(
                 task["prompt"], work_summary=work_summary, writable=perm != "read-only",
                 extra_note=extra_notes.get(doc_agent, ""), permission=perm, diff_context=diff_ctx,
+                user_notes=u_notes,
             )
             d_reply = await room.run_coding_turn(
                 doc_agent, d_prompt, cwd=ws, permission=perm, state=state, phase_label="正在整理文档与变更说明",
@@ -831,8 +947,8 @@ async def _run_serial(room, task: dict, state: CodingRunState) -> None:
 
 
 async def _run_leader(room, task: dict, state: CodingRunState) -> None:
-    """串行领导模式：总负责人统筹 @ 派活 → 成员串行执行并 @老大 汇报 → 老大验收复核/继续派活或向用户总汇报。
-    复用总负责人与成员的任务内会话，轮次间只传增量改动与精简汇报。"""
+    """串行领导模式（消息总线驱动）：总负责人通过 triad_bus.send_message 派活 → 成员执行并通过消息总线回传汇报 → 老大验收决策或交付。
+    兼容未调用 MCP 工具时的文本回退解析；全程支持用户中途插话提建议并自动带入下一协作节点。"""
     task_id = task["id"]
     agents: list[str] = task["agents"]
     role_map = _role_map_for(task)
@@ -855,17 +971,19 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
     iso_label = f" ｜ 隔离分支 {task_wt['branch']}" if task_wt else " ｜ 直接写入工作区"
     room.post("system", "round", f"领导模式协作开始：{task['prompt']}（总负责人：{DISPLAY[leader]} ｜ 成员：{worker_names}{iso_label}）")
 
-    # 第 1 步：总负责人统筹拆解并 @ 派活
+    # 第 1 步：总负责人统筹拆解并通过 triad_bus.send_message 派活
     room.post("system", "round", f"── 第 1 轮 · 总负责人统筹派活（{DISPLAY[leader]}）──")
     room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="running")
     _publish_task(room.s, room.id, task_id)
+    init_notes = state.drain_user_notes()
     dispatch_prompt = prompts.coding_leader_dispatch(
         task["prompt"], leader, workers, room.name,
         worker_notes=worker_notes, leader_note=extra_notes.get(leader, ""), permission=leader_perm,
+        user_notes=init_notes,
     )
     leader_reply = await room.run_coding_turn(
         leader, dispatch_prompt, cwd=ws, permission=leader_perm, state=state,
-        phase_label="正在统筹规划并 @ 成员派活",
+        phase_label="正在统筹规划并通过消息总线派活",
     )
     if state.cancelled or room.cancelled:
         await _finalize_task_workdir(
@@ -874,7 +992,8 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
             cancelled=True, done_summary="", mode_cn="领导模式协作",
         )
         return
-    if not leader_reply:
+    bus_dispatches = state.take_bus_flights(from_agent=leader, to_agents=workers)
+    if not leader_reply and not bus_dispatches:
         if task_wt is not None:
             await worktree.remove_worktree(repo_root, ws, task_wt["branch"], room.s.paths.worktrees)
         room.s.store.upsert_coding_candidate(task_id, leader, role="leader", branch=None, worktree_path=None,
@@ -884,20 +1003,32 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
         _publish_task(room.s, room.id, task_id)
         return
 
-    final_leader_report = leader_reply
-    room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="ready", summary=leader_reply[:2500])
+    final_leader_report = leader_reply or "\n\n".join(f.get("summary") or "" for f in bus_dispatches)
+    room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="ready", summary=final_leader_report[:2500])
     _publish_task(room.s, room.id, task_id)
 
-    initial_verdict = parse_leader_verdict(leader_reply)
-    dispatches = extract_leader_dispatches(leader_reply, workers)
-    if initial_verdict == "done" and not dispatches:
+    def _fallback_dispatches(text: str, *, allow_broadcast: bool) -> list[dict]:
+        raw = extract_leader_dispatches(text, workers)
+        if not raw and allow_broadcast and text:
+            raw = [(w, text) for w in workers]
+        out: list[dict] = []
+        for w, seg in raw:
+            compact_seg = context.compact_text(seg, archive_dir=ctx_dir, workspace=ws, rel_name=f"dispatch-{w}.md")
+            fl = room.post_coding_bus(leader, w, compact_seg, status="queued")
+            out.append({"worker": w, "summary": seg, "refs": [], "flight_ids": [fl["id"]]})
+        return out
+
+    initial_verdict = parse_leader_verdict(leader_reply or "")
+    if bus_dispatches:
+        dispatches = _group_bus_dispatches(bus_dispatches)
+    elif initial_verdict == "done" and not extract_leader_dispatches(leader_reply or "", workers):
         dispatches = []
-    elif not dispatches:
-        dispatches = [(w, leader_reply) for w in workers]
+    else:
+        dispatches = _fallback_dispatches(leader_reply or "", allow_broadcast=True)
 
     latest_dispatch_compact = context.compact_text(
-        leader_reply, archive_dir=ctx_dir, workspace=ws, rel_name="r1-leader-dispatch.md",
-    )
+        leader_reply or "", archive_dir=ctx_dir, workspace=ws, rel_name="r1-leader-dispatch.md",
+    ) if leader_reply else ""
     completed_rounds = 0
 
     for round_no in range(1, max_rounds + 1):
@@ -907,20 +1038,30 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
         round_start_tree = prev_tree
         round_reports: list[tuple[str, str]] = []
         prior_blocks: list[str] = []
+        round_user_notes: list[str] = []
+        pending_report_fids: list[str] = []
 
-        for worker, assigned in dispatches:
+        for disp in dispatches:
             if state.cancelled or room.cancelled:
                 break
+            worker = disp["worker"]
+            assigned = disp["summary"]
+            disp_refs = disp["refs"]
+            disp_fids = disp["flight_ids"]
             w_perm = _resolve_perm(worker, "worker", perms, global_perm)
             resumed = state.can_resume(worker, ws, w_perm)
-            leader_tag = prompts.AGENT_MENTION[leader]
+            new_notes = state.drain_user_notes()
+            if new_notes:
+                round_user_notes.extend(new_notes)
             assigned_compact = context.compact_text(
                 assigned, archive_dir=ctx_dir, workspace=ws,
                 rel_name=f"r{round_no}-assign-{worker}.md",
             )
-            room.post("system", "round", f"── 第 {round_no} 轮 · {DISPLAY[worker]} 执行并向 {leader_tag} 汇报 ──")
+            _sync_bus_ids(room, disp_fids, "processing")
+            room.post("system", "round", f"── 第 {round_no} 轮 · {DISPLAY[worker]} 执行并回传给 {DISPLAY[leader]} ──")
             room.s.store.upsert_coding_candidate(task_id, worker, role="worker", status="running")
             _publish_task(room.s, room.id, task_id)
+            primary_fid = disp_fids[-1] if disp_fids else None
             full_w = prompts.coding_leader_worker(
                 task["prompt"], leader, worker,
                 leader_dispatch=latest_dispatch_compact,
@@ -930,6 +1071,9 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
                 extra_note=extra_notes.get(worker, ""),
                 permission=w_perm,
                 resumed=False,
+                dispatch_flight_id=primary_fid,
+                dispatch_refs=disp_refs,
+                user_notes=new_notes,
             )
             w_prompt = (
                 prompts.coding_leader_worker(
@@ -940,34 +1084,54 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
                     prior_reports="\n\n".join(prior_blocks),
                     permission=w_perm,
                     resumed=True,
+                    dispatch_flight_id=primary_fid,
+                    dispatch_refs=disp_refs,
+                    user_notes=new_notes,
                 )
                 if resumed and round_no > 1
                 else full_w
             )
             w_reply = await room.run_coding_turn(
                 worker, w_prompt, cwd=ws, permission=w_perm, state=state,
-                phase_label=f"正在执行任务并向 {DISPLAY[leader]} 汇报",
+                phase_label=f"正在执行任务并通过消息总线回报 {DISPLAY[leader]}",
                 fallback_prompt=full_w if resumed and round_no > 1 else None,
             )
             if state.cancelled or room.cancelled:
+                _sync_bus_ids(room, disp_fids, "failed")
                 break
-            if w_reply:
+            worker_bus = state.take_bus_flights(from_agent=worker, to_agents={leader})
+            if worker_bus:
+                _sync_bus_ids(room, disp_fids, "delivered")
+                rep_text, rep_fids = _format_bus_report(worker_bus)
+                pending_report_fids.extend(rep_fids)
+                round_reports.append((worker, rep_text))
+                prior_blocks.append(f"[{DISPLAY[worker]} 回传给 {DISPLAY[leader]}]\n{rep_text}")
+                room.s.store.upsert_coding_candidate(task_id, worker, role="worker", status="ready", summary=(w_reply or rep_text)[:2500])
+            elif w_reply:
+                _sync_bus_ids(room, disp_fids, "delivered")
                 compact_w = context.compact_text(
                     w_reply, archive_dir=ctx_dir, workspace=ws,
                     rel_name=f"r{round_no}-worker-{worker}.md",
                 )
+                fl = room.post_coding_bus(worker, leader, compact_w, reply_to=primary_fid, status="queued")
+                pending_report_fids.append(fl["id"])
                 round_reports.append((worker, compact_w))
-                prior_blocks.append(f"[{DISPLAY[worker]} 向 {DISPLAY[leader]} 汇报]\n{compact_w}")
+                prior_blocks.append(f"[{DISPLAY[worker]} 回传给 {DISPLAY[leader]}]\n{compact_w}")
                 room.s.store.upsert_coding_candidate(task_id, worker, role="worker", status="ready", summary=w_reply[:2500])
             else:
+                _sync_bus_ids(room, disp_fids, "failed")
                 round_reports.append((worker, "（未返回执行汇报）"))
                 room.s.store.upsert_coding_candidate(task_id, worker, role="worker", status="error", error="未返回执行汇报")
             _publish_task(room.s, room.id, task_id)
 
         if state.cancelled or room.cancelled:
+            _sync_bus_ids(room, pending_report_fids, "failed")
             break
 
-        # 总负责人验收成员汇报与本轮增量改动清单（复用总负责人本任务会话）
+        # 总负责人验收成员消息汇报、用户中途建议与本轮增量改动清单（复用总负责人本任务会话）
+        tail_notes = state.drain_user_notes()
+        if tail_notes:
+            round_user_notes.extend(tail_notes)
         is_final = round_no >= max_rounds
         leader_resumed = state.can_resume(leader, ws, leader_perm)
         diff_info, next_tree = await _collect_round_diff(ws, git_ok, round_start_tree)
@@ -977,6 +1141,7 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
             diff_info, archive_dir=ctx_dir, workspace=ws,
             rel_name=f"r{round_no}-leader-diff.patch", title=diff_title,
         )
+        _sync_bus_ids(room, pending_report_fids, "processing")
         stage_title = (
             f"最终验收与向你汇报（{DISPLAY[leader]}）"
             if is_final
@@ -990,12 +1155,14 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
             task["prompt"], leader, workers, round_no, max_rounds, round_reports,
             worker_notes=worker_notes, leader_note=extra_notes.get(leader, ""),
             is_final=is_final, permission=leader_perm, diff_context=diff_ctx, resumed=False,
+            user_notes=round_user_notes,
         )
         review_prompt = (
             prompts.coding_leader_review(
                 task["prompt"], leader, workers, round_no, max_rounds, round_reports,
                 worker_notes=worker_notes, is_final=is_final,
                 permission=leader_perm, diff_context=diff_ctx, resumed=True,
+                user_notes=round_user_notes,
             )
             if leader_resumed
             else full_review
@@ -1006,27 +1173,34 @@ async def _run_leader(room, task: dict, state: CodingRunState) -> None:
             fallback_prompt=full_review if leader_resumed else None,
         )
         if state.cancelled or room.cancelled:
+            _sync_bus_ids(room, pending_report_fids, "failed")
             break
-        if review_reply:
-            final_leader_report = review_reply
-            room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="ready", summary=review_reply[:2500])
+        next_bus = state.take_bus_flights(from_agent=leader, to_agents=workers)
+        if review_reply or next_bus:
+            _sync_bus_ids(room, pending_report_fids, "delivered")
+            final_leader_report = review_reply or "\n\n".join(f.get("summary") or "" for f in next_bus)
+            room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="ready", summary=final_leader_report[:2500])
         else:
+            _sync_bus_ids(room, pending_report_fids, "failed")
             room.s.store.upsert_coding_candidate(task_id, leader, role="leader", status="error", error="总负责人未返回验收结论")
         _publish_task(room.s, room.id, task_id)
 
-        if is_final or not review_reply:
+        if is_final or (not review_reply and not next_bus):
             break
-        verdict = parse_leader_verdict(review_reply)
-        next_dispatches = extract_leader_dispatches(review_reply, workers)
-        if verdict == "done" or not next_dispatches:
+        if next_bus:
+            next_dispatches = _group_bus_dispatches(next_bus)
+        else:
+            verdict = parse_leader_verdict(review_reply or "")
+            next_dispatches = [] if verdict == "done" else _fallback_dispatches(review_reply or "", allow_broadcast=False)
+        if not next_dispatches:
             break
         latest_dispatch_compact = context.compact_text(
-            review_reply, archive_dir=ctx_dir, workspace=ws,
+            review_reply or "", archive_dir=ctx_dir, workspace=ws,
             rel_name=f"r{round_no + 1}-leader-dispatch.md",
-        )
+        ) if review_reply else ""
         dispatches = next_dispatches
-        targets = "、".join(prompts.AGENT_MENTION[w] for w, _ in dispatches)
-        room.post("system", "round", f"{DISPLAY[leader]} 继续向 {targets} 派发第 {round_no + 1} 轮任务")
+        targets = "、".join(DISPLAY[d["worker"]] for d in dispatches)
+        room.post("system", "round", f"{DISPLAY[leader]} 通过消息总线向 {targets} 派发第 {round_no + 1} 轮任务")
 
     summary_line = (
         f"总负责人 {DISPLAY[leader]} 统筹 {completed_rounds} 轮协作并完成验收汇报"

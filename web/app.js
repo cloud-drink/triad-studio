@@ -9,7 +9,7 @@ let currentRoom = null, roomTok = 0, viewTok = 0, ws = null;
 // msgEls：消息 id → 页面元素（含正在输出的预留行），按 id 原位更新
 const PAGE_SIZE = 120;
 let msgEls = new Map(), lastId = 0, oldestId = 0, hasMoreHistory = false, loadingOlder = false;
-let discussing = false, settings = {}, roomList = [], workspace = null, resetFor = null;
+let discussing = false, codingRunning = false, settings = {}, roomList = [], workspace = null, resetFor = null;
 let workspaceVersion = 0;
 let discussionStart = null, discussionRound = null, discussionEnd = 0, summaryId = 0;
 let displayedRound = "", agentRequest = 0, roomsRequest = 0;
@@ -1518,7 +1518,7 @@ function resetWorkspace(newWs, targetRoomId = pendingRoomAfterSwitch) {
 }
 
 function clearChat() {
-  msgEls = new Map(); lastId = 0; oldestId = 0; hasMoreHistory = false; loadingOlder = false; discussing = false;
+  msgEls = new Map(); lastId = 0; oldestId = 0; hasMoreHistory = false; loadingOlder = false; discussing = false; codingRunning = false;
   roomAgents.clear();
   modelWrites.clear();
   composerAgent = "antigravity";
@@ -1922,6 +1922,7 @@ async function loadStatus(tok = roomTok) {
   const s = await api(`/api/rooms/${currentRoom}/status`);
   if (tok !== roomTok || start !== discussionStart || end !== discussionEnd) return;
   discussing = s.discussion;
+  codingRunning = !!s.coding;
   updateDiscussionDisplay();
 }
 
@@ -2504,6 +2505,10 @@ function onEvent(ev) {
     showActivity(d, ev.index, ev);
     if (stick) box.scrollTop = box.scrollHeight;
   } else if (ev.type === "coding_update") {
+    if (ev.task && ev.task.room_id === currentRoom) {
+      codingRunning = ev.task.status === "running";
+      updateHint();
+    }
     CodingUI.onTaskEvent(ev.task);
     refreshInspectorSummary();
   } else if (ev.type === "room_native_memory") {
@@ -2686,6 +2691,7 @@ function updateHint() {
   $("#send").disabled = !currentRoom || !t;
   if (!currentRoom) { hint.textContent = ""; return; }
   if (discussing) { hint.textContent = "讨论进行中：发送的内容作为插话（并入下一轮）"; return; }
+  if (codingRunning) { hint.textContent = "协作写代码进行中：直接发送消息可中途插话提建议（自动带入下一协作节点）"; return; }
   const to = recipients === AGENT_IDS ? "全部" : recipients.map((id) => NAMES[id]).join("、");
   const cmd = (t.split(/\s+/)[0] || "").toLowerCase();
   const cmdHints = {

@@ -597,3 +597,166 @@ def test_leader_mode_at_dispatch_report_and_final_summary(tmp_path):
                                if t["id"] != tid and t["status"] == "completed"])
         assert tasks[0]["mode"] == "leader"
         assert tasks[0]["roles"] == {"codex": "leader", "claude": "worker", "antigravity": "worker"}
+
+
+# 10. 领导模式纯 triad_bus 消息传递协作（零 @ 点名）+ 协作中途用户插话提建议
+def test_leader_mode_triad_bus_messaging_and_mid_task_user_notes(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    bus_holder: dict = {}
+    room_holder: dict = {}
+    turn_counts = {"claude": 0, "codex": 0}
+    seen_codex_prompts: list[str] = []
+    seen_leader_prompts: list[str] = []
+    injected_note = {"done": False}
+    dispatch_fids: list[str] = []
+
+    class BusLeaderAdapter(FakeAdapter):
+        async def send(self, text: str):
+            assert self.bus_config is not None
+            bus = bus_holder["bus"]
+            rid = room_holder["id"]
+            ws_str = str(repo.resolve())
+            if self.name == "claude":
+                turn_counts["claude"] += 1
+                seen_leader_prompts.append(text)
+                if turn_counts["claude"] == 1:
+                    # 总负责人完全不使用 @，直接调用 triad_bus.send_message 派活并带 refs
+                    r = await bus.handle_rpc({
+                        "action": "send_message", "scope": "studio",
+                        "room_id": rid, "agent": "claude", "workspace": ws_str,
+                        "to": "codex",
+                        "summary": "请新增 math_util.py 实现 safe_div(a, b)",
+                        "refs": ["app.py"],
+                    })
+                    assert r["ok"]
+                    dispatch_fids.append(r["flight"]["id"])
+                elif turn_counts["claude"] == 2:
+                    # 验收阶段收到成员通过总线回传的精简汇报，也收到用户中途补充的建议
+                    assert "已完成 safe_div" in text and "math_util.py" in text
+                    assert "除以零返回 None 而不是抛异常" in text
+                    r = await bus.handle_rpc({
+                        "action": "send_message", "scope": "studio",
+                        "room_id": rid, "agent": "claude", "workspace": ws_str,
+                        "to": "codex",
+                        "summary": "按用户建议改为除零返回 None",
+                        "refs": ["math_util.py"],
+                    })
+                    assert r["ok"]
+                    dispatch_fids.append(r["flight"]["id"])
+            elif self.name == "codex":
+                turn_counts["codex"] += 1
+                seen_codex_prompts.append(text)
+                if turn_counts["codex"] == 1:
+                    assert "实现 safe_div(a, b)" in text and "`app.py`" in text
+                    (self.workspace / "math_util.py").write_text("def safe_div(a, b):\n    return a / b\n", encoding="utf-8")
+                    # 模拟用户在第 1 轮成员执行期间中途插话提建议
+                    if not injected_note["done"]:
+                        injected_note["done"] = True
+                        await st.room(rid).handle_user("补充建议：除以零返回 None 而不是抛异常")
+                    r = await bus.handle_rpc({
+                        "action": "send_message", "scope": "studio",
+                        "room_id": rid, "agent": "codex", "workspace": ws_str,
+                        "to": "claude",
+                        "summary": "已完成 safe_div 基础实现",
+                        "refs": ["math_util.py"],
+                        "reply_to": dispatch_fids[-1],
+                    })
+                    assert r["ok"]
+                else:
+                    assert "改为除零返回 None" in text
+                    (self.workspace / "math_util.py").write_text(
+                        "def safe_div(a, b):\n    return None if b == 0 else a / b\n", encoding="utf-8"
+                    )
+                    r = await bus.handle_rpc({
+                        "action": "send_message", "scope": "studio",
+                        "room_id": rid, "agent": "codex", "workspace": ws_str,
+                        "to": "claude",
+                        "summary": "已按用户建议改为除零返回 None",
+                        "refs": ["math_util.py"],
+                        "reply_to": dispatch_fids[-1],
+                    })
+                    assert r["ok"]
+            async for ev in super().send(text):
+                yield ev
+
+    def script(agent, text):
+        if agent == "claude":
+            if turn_counts["claude"] == 1:
+                return "已拆解任务并通过消息总线派发给 Codex。"
+            if turn_counts["claude"] == 2:
+                return "已采纳用户建议，继续通过消息总线通知 Codex 修改。\n[CONTINUE]"
+            return "全部达标，已按用户建议完成 safe_div（除零返回 None）。\n[DONE]"
+        return "已落地并通过消息总线回报总负责人。"
+
+    st = Studio(repo, adapter_factory=lambda a, pm, ws, **kw: BusLeaderAdapter(a, script, pm, ws, **kw))
+    app = create_app(repo, st, allowed_hosts=TEST_HOSTS)
+    bus_holder["bus"] = app.state.bus
+    with TestClient(app, headers=HDR) as client:
+        room = client.post("/api/rooms", json={"name": "消息总线领导模式"}).json()
+        room_holder["id"] = room["id"]
+        resp = client.post("/api/coding/tasks", json={
+            "room_id": room["id"],
+            "mode": "leader",
+            "prompt": "新增安全除法工具模块",
+            "roles": {"claude": "leader", "codex": "worker", "antigravity": "skip"},
+            "rounds": 3,
+            "isolated": False,
+            "workspace": str(repo),
+        })
+        assert resp.status_code == 202
+        tid = resp.json()["id"]
+        done = _wait(lambda: (t := client.get(f"/api/coding/tasks/{tid}").json()) if
+                     client.get(f"/api/coding/tasks/{tid}").json()["status"] == "completed" else None)
+
+        assert turn_counts == {"claude": 3, "codex": 2}
+        assert "return None if b == 0" in (repo / "math_util.py").read_text(encoding="utf-8")
+
+        msgs = client.get(f"/api/rooms/{room['id']}/messages").json()
+        bus_msgs = [m for m in msgs if m["kind"] == "bus"]
+        # 至少有 4 条真实总线飞递卡片（两轮派活 + 两轮回报），且均已送达
+        assert len(bus_msgs) == 4
+        assert all(m["meta"]["flight"]["status"] in ("delivered", "replied") for m in bus_msgs)
+        # 用户中途插话已被立刻确认并入协作，而不是任务结束后触发普通聊天回复
+        assert any("已收到你的中途建议" in m["content"] for m in msgs if m["kind"] == "system")
+        assert len([m for m in msgs if m["author"] == "claude" and m["kind"] == "chat"]) == 3
+
+
+# 11. 串行流水线中途插话提建议自动带入下一阶段
+def test_serial_mode_mid_task_user_suggestion(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    room_holder: dict = {}
+    reviewer_prompts: list[str] = []
+    injected = {"done": False}
+
+    class SerialNoteAdapter(FakeAdapter):
+        async def send(self, text: str):
+            if self.name == "claude":
+                (self.workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+                if not injected["done"]:
+                    injected["done"] = True
+                    await st.room(room_holder["id"]).handle_user("请顺便检查类型注解是否完整")
+            elif self.name == "codex":
+                reviewer_prompts.append(text)
+            async for ev in super().send(text):
+                yield ev
+
+    st = Studio(repo, adapter_factory=lambda a, pm, ws, **kw: SerialNoteAdapter(
+        a, lambda ag, _t: "已修改。" if ag == "claude" else "已按用户建议核查类型注解。\n[APPROVE]",
+        pm, ws, **kw,
+    ))
+    with TestClient(create_app(repo, st, allowed_hosts=TEST_HOSTS), headers=HDR) as client:
+        room = client.post("/api/rooms", json={"name": "串行插话"}).json()
+        room_holder["id"] = room["id"]
+        resp = client.post("/api/coding/tasks", json={
+            "room_id": room["id"],
+            "mode": "serial",
+            "prompt": "更新 VALUE",
+            "agents": ["claude", "codex"],
+            "rounds": 2,
+            "isolated": False,
+            "workspace": str(repo),
+        })
+        assert resp.status_code == 202
+        tid = resp.json()["id"]
+        _wait(lambda: t if (t := client.get(f"/api/coding/tasks/{tid}").json())["status"] == "completed" else None)
+        assert reviewer_prompts and "请顺便检查类型注解是否完整" in reviewer_prompts[0]

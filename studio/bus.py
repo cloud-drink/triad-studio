@@ -666,6 +666,8 @@ class MessageBus:
                 return {"ok": True, "duplicate": True, "flight": old_flight}
 
             limit = int(room.settings().get("max_ai_hops", 4))
+            if getattr(room, "coding", None) is not None:
+                limit = max(limit, 24)
             if not room.hops.step(limit):
                 return {"ok": False, "error": f"本轮 AI 互发消息已达上限（{limit} 次），请先向用户汇报"}
 

@@ -631,6 +631,7 @@ class RoomRuntime:
         self.hops = HopCounter()
         self.discussion = None  # 进行中的 DiscussionState
         self.coding = None  # 进行中的 CodingRunState
+        self.pending_mode: str | None = None  # AI 已请求、尚未拿到讨论室锁的模式（防止同一回合重复切换）
         self.bus_msg_ids: dict[str, int] = {}  # flight_id -> 讨论室中对应的 kind="bus" 消息 id
         self.tasks: set[asyncio.Task] = set()  # 本讨论室的后台任务（删除时取消）
         self._prewarming: set[str] = set()     # 正在预热启动中的 AI
@@ -1469,7 +1470,7 @@ class RoomRuntime:
             cfg = self.settings()
             lead = cfg.get("default_agent") if cfg.get("default_agent") in AGENTS else "claude"
             queue, _ = plan_recipients(text, lead)
-            while queue and not self.cancelled:
+            while queue and not self.cancelled and self.discussion is None and self.pending_mode is None:
                 agent = queue.pop(0)
                 await self.run_turn(agent)
 
@@ -1504,6 +1505,8 @@ class RoomRuntime:
                                    conclusion=result.name if result else None)
 
     def current_mode(self) -> str:
+        if self.pending_mode == "coding" and self.coding is None:
+            return "coding"
         if self.discussion is not None:
             return "discussion"
         if self.coding is not None:
@@ -1514,12 +1517,25 @@ class RoomRuntime:
         """自由对话中由 AI（通常是主理 AI）通过 triad_bus 工具自主切换协作模式。
         不自建意图识别：是否切换完全交给 CLI 自身的推理与工具调用；这里只做校验、落卡片与排队。
         新模式在当前回合结束、讨论室锁释放后自动开始。"""
-        from . import coding, worktree
-        from .discussion import DiscussionState
         if self.deleted or self.s.closed:
             return {"ok": False, "error": "讨论室已删除或工作室已关闭"}
-        if self.discussion is not None or self.coding is not None:
+        if self.discussion is not None or self.coding is not None or self.pending_mode is not None:
             return {"ok": False, "error": f"当前已在「{MODE_LABELS.get(self.current_mode().split(':')[0], '协作')}」中，不能再切换模式；请直接回复。"}
+        # 在第一个 await 之前同步占位，避免同一回合内并发/重试的工具调用被重复受理
+        self.pending_mode = kind
+        try:
+            res = await self._request_mode(sender, kind, args)
+        except BaseException:
+            self.pending_mode = None
+            raise
+        # 讨论已通过 self.discussion 占位；写代码要等任务拿到讨论室锁（或排队时被取消）才释放
+        if not (res.get("ok") and kind == "coding"):
+            self.pending_mode = None
+        return res
+
+    async def _request_mode(self, sender: str, kind: str, args: dict) -> dict:
+        from . import coding, worktree
+        from .discussion import DiscussionState
         raw_agents = args.get("agents") or []
         agents: list[str] = []
         for x in raw_agents if isinstance(raw_agents, list) else []:

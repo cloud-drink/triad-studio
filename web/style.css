@@ -7005,3 +7005,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
   #stop-all { font-size: 0; gap: 0; padding-inline: 9px; }
   #stop-all .icon { width: 14px; height: 14px; }
 }
+
+/* 导出只针对当前讨论室：非聊天视图隐藏 */
+main:not([data-view="chat"]) #export-room { display: none; }

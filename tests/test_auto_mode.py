@@ -174,7 +174,12 @@ def test_cli_mounts_allow_studio_tools_without_touching_user_names(tmp_path: Pat
     ad = AntigravityAdapter.__new__(AntigravityAdapter)
     ad.bus_config = {"sock": str(tmp_path / "s.sock"), "room_id": 1}
     out = ad._studio_bus_text("请调用 `triad_bus.send_message`")
-    assert "`triad_room.send_message`" in out and "外部桌面域" in out
+    assert out.startswith("请调用 `triad_bus.send_message`")  # 正文（含用户原话）不被改写
+    assert "`triad_room`" in out and "外部桌面域" in out
+    from studio.adapters.antigravity import _is_studio_bus_call
+    assert _is_studio_bus_call({"kind": "other"}, "triad_room: send_message")
+    assert not _is_studio_bus_call({"kind": "execute"}, "echo triad_room send_message")
+    assert not _is_studio_bus_call({"kind": "edit"}, "write send_message.py")
     ad.bus_config = None
     assert ad._studio_bus_text("triad_bus") == "triad_bus"
 
@@ -194,3 +199,57 @@ def test_stale_mode_cards_settled_after_restart(tmp_path: Path):
     assert cards[1]["status"] == st2.store.get_coding_task("t1", include_diff=False)["status"] == "cancelled"
     assert st2.store.find_mode_card(rid, "t1") is not None
     st2.store.close()
+
+
+def test_concurrent_mode_requests_only_one_accepted(tmp_path: Path):
+    """独立审查发现：写代码任务排队等锁期间 room.coding 仍为空，重复/并发的切换请求不能都被受理。"""
+    async def run():
+        st, bus, _ = _setup(tmp_path, lambda a, t: "完成 [APPROVE]")
+        rid = st.store.create_room("并发")["id"]
+        room = st.room(rid)
+        try:
+            async with room.lock:  # 模拟主理 AI 本轮仍持有讨论室锁
+                reqs = [
+                    {"action": "start_coding", "scope": "studio", "room_id": rid, "agent": "claude",
+                     "task": "改一行", "agents": ["claude", "codex"], "rounds": 1},
+                    {"action": "start_discussion", "scope": "studio", "room_id": rid, "agent": "claude",
+                     "question": "q", "agents": ["claude", "codex"]},
+                    {"action": "start_coding", "scope": "studio", "room_id": rid, "agent": "claude",
+                     "task": "再改一行"},
+                ]
+                res = await asyncio.gather(*(bus.handle_rpc(r) for r in reqs))
+                assert [r["ok"] for r in res] == [True, False, False]
+                assert room.status()["mode"].startswith("coding")
+            await _drain(st)
+            assert room.pending_mode is None and room.status()["mode"] == "chat"
+            assert len([m for m in st.store.messages(rid) if m["kind"] == "mode"]) == 1
+        finally:
+            await bus.close()
+            await st.shutdown()
+
+    asyncio.run(run())
+
+
+def test_queued_coding_cancelled_while_waiting_for_lock(tmp_path: Path):
+    async def run():
+        st, bus, _ = _setup(tmp_path, lambda a, t: "完成 [APPROVE]")
+        rid = st.store.create_room("排队取消")["id"]
+        room = st.room(rid)
+        try:
+            await room.lock.acquire()
+            res = await bus.handle_rpc({"action": "start_coding", "scope": "studio", "room_id": rid,
+                                        "agent": "claude", "task": "改一行", "rounds": 1})
+            await asyncio.sleep(0.05)
+            for t in list(st.tasks):
+                t.cancel()
+            await asyncio.gather(*list(st.tasks), return_exceptions=True)
+            room.lock.release()
+            assert st.store.get_coding_task(res["task_id"], include_diff=False)["status"] == "cancelled"
+            card = [m for m in st.store.messages(rid) if m["kind"] == "mode"][0]
+            assert card["meta"]["mode"]["status"] == "cancelled"
+            assert room.pending_mode is None
+        finally:
+            await bus.close()
+            await st.shutdown()
+
+    asyncio.run(run())

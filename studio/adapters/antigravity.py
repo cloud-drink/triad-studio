@@ -13,6 +13,13 @@ from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
 
+def _is_studio_bus_call(tc: dict, title: str) -> bool:
+    """只放行讨论室总线 MCP 工具调用；执行/编辑类工具即使标题里恰好出现 send_message 等字样也不放行。"""
+    if str(tc.get("kind") or "") in ("execute", "edit", "delete", "move"):
+        return False
+    return MCP_SERVER_NAME in title or AGY_STUDIO_SERVER_NAME in title or any(k in title for k in STUDIO_TOOL_NAMES)
+
+
 TEXT_FALLBACK = (
     "请根据本轮的问题直接给出文字回答。不要调用工具、执行命令或申请权限。"
     "如果缺少必要信息，请说明限制，并给出能够判断的部分。"
@@ -153,7 +160,7 @@ class AntigravityAdapter(AgentAdapter):
             # 放行工作室内 triad_bus 消息传递与只读工具，不将其误判为越权写操作
             tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             title = str(tc.get("title") or tc.get("name") or "")
-            if MCP_SERVER_NAME in title or AGY_STUDIO_SERVER_NAME in title or any(k in title for k in STUDIO_TOOL_NAMES):
+            if _is_studio_bus_call(tc, title):
                 return permission_answer(params.get("options") or [], permission="edit")
             if not self.writable:
                 if self._prompt_active and params.get("sessionId") == self.session_id and not self._permission_denied:
@@ -226,11 +233,13 @@ class AntigravityAdapter(AgentAdapter):
         self.web = web  # Antigravity 没有联网开关，记下即可，不必重启
 
     def _studio_bus_text(self, text: str) -> str:
-        """挂载了讨论室总线时，把提示里的 `triad_bus` 指向本会话专用的 `triad_room`（避免与用户全局的桌面域同名总线混淆）。"""
+        """挂载了讨论室总线时，提示本会话的讨论室总线名为 `triad_room`（避免与用户全局的桌面域同名总线混淆）。
+        只追加说明，不改写提示正文：用户原话里提到的 `triad_bus` 保持原样。"""
         if isinstance(self.bus_config, dict) and self.bus_config.get("sock") and MCP_SERVER_NAME in text:
-            return text.replace(MCP_SERVER_NAME, AGY_STUDIO_SERVER_NAME) + (
-                f"\n\n（注：本讨论室的协作总线在你这里名为 `{AGY_STUDIO_SERVER_NAME}`；"
-                f"若同时看到 `{MCP_SERVER_NAME}`，那是外部桌面域，请勿用它与讨论室同伴通信。）"
+            return text + (
+                f"\n\n（注：上文提到的讨论室协作总线 `{MCP_SERVER_NAME}` 的工具，在你这里挂载为 `{AGY_STUDIO_SERVER_NAME}`，"
+                f"请调用 `{AGY_STUDIO_SERVER_NAME}` 的同名工具；若同时看到名为 `{MCP_SERVER_NAME}` 的服务器，"
+                f"那是外部桌面域，请勿用它与讨论室同伴通信。）"
             )
         return text
 

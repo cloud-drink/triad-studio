@@ -357,12 +357,15 @@ def _publish_task(studio, room_id: int, task_id: str) -> dict | None:
     if task:
         studio.hub.publish(room_id, {"type": "coding_update", "task": task})
         # 由 AI 自动发起的写代码任务：讨论室里对应的模式切换卡片随任务状态同步（按 task_id 查库，重启后依然有效）
-        rt = getattr(studio, "rooms", {}).get(room_id)
-        card = studio.store.find_mode_card(room_id, task_id) if rt is not None else None
-        if card is not None:
-            m = studio.store.get_message(card)
-            if ((m or {}).get("meta") or {}).get("mode", {}).get("status") != task.get("status"):
-                rt._update_mode_card(card, status=task.get("status"))
+        # 讨论室未加载（例如从「代码协作」页直接合并/放弃）时同样直接落库并广播
+        card = studio.store.find_mode_card(room_id, task_id)
+        m = studio.store.get_message(card) if card is not None else None
+        meta = dict((m or {}).get("meta") or {})
+        if m and (meta.get("mode") or {}).get("status") != task.get("status"):
+            meta["mode"] = {**(meta.get("mode") or {}), "status": task.get("status")}
+            m = studio.store.update_message(card, meta=meta)
+            if m:
+                studio.hub.publish(room_id, {"type": "message_update", "message": m})
     return task
 
 
@@ -472,33 +475,49 @@ async def _execute_coding_task(room, task_id: str) -> None:
     if not task:
         return
     state = CodingRunState(task_id=task_id, mode=task["mode"])
-    async with room.lock:
-        if room._gen() != gen or room.deleted:
-            room.s.store.update_coding_task(task_id, status="cancelled", error="任务在排队时被取消")
-            _publish_task(room.s, room.id, task_id)
-            return
-        room.cancelled = False
-        room.coding = state
-        try:
-            if task["mode"] == "serial":
-                await _run_serial(room, task, state)
-            elif task["mode"] == "leader":
-                await _run_leader(room, task, state)
-            else:
-                await _run_parallel(room, task, state)
-        except asyncio.CancelledError:
-            room.s.store.update_coding_task(task_id, status="cancelled", error="任务被中断")
-            _publish_task(room.s, room.id, task_id)
-            raise
-        except Exception as e:
-            err = str(e) or type(e).__name__
-            room.s.store.update_coding_task(task_id, status="failed", error=err)
-            room.post("system", "system", f"协作写代码失败：{err}")
-            _publish_task(room.s, room.id, task_id)
-        finally:
-            await state.close_pool()
-            if room.coding is state:
-                room.coding = None
+    try:
+        await room.lock.acquire()
+    except asyncio.CancelledError:
+        # 排队等锁时被取消（退出/删除讨论室）：不要让任务和卡片停在「进行中」
+        room.pending_mode = None if room.pending_mode == "coding" else room.pending_mode
+        room.s.store.update_coding_task(task_id, status="cancelled", error="任务在排队时被取消")
+        _publish_task(room.s, room.id, task_id)
+        raise
+    try:
+        if room.pending_mode == "coding":
+            room.pending_mode = None
+        await _execute_locked(room, task, task_id, state, gen)
+    finally:
+        room.lock.release()
+
+
+async def _execute_locked(room, task: dict, task_id: str, state: "CodingRunState", gen: int) -> None:
+    if room._gen() != gen or room.deleted:
+        room.s.store.update_coding_task(task_id, status="cancelled", error="任务在排队时被取消")
+        _publish_task(room.s, room.id, task_id)
+        return
+    room.cancelled = False
+    room.coding = state
+    try:
+        if task["mode"] == "serial":
+            await _run_serial(room, task, state)
+        elif task["mode"] == "leader":
+            await _run_leader(room, task, state)
+        else:
+            await _run_parallel(room, task, state)
+    except asyncio.CancelledError:
+        room.s.store.update_coding_task(task_id, status="cancelled", error="任务被中断")
+        _publish_task(room.s, room.id, task_id)
+        raise
+    except Exception as e:
+        err = str(e) or type(e).__name__
+        room.s.store.update_coding_task(task_id, status="failed", error=err)
+        room.post("system", "system", f"协作写代码失败：{err}")
+        _publish_task(room.s, room.id, task_id)
+    finally:
+        await state.close_pool()
+        if room.coding is state:
+            room.coding = None
 
 
 def _role_map_for(task: dict) -> dict[str, str]:

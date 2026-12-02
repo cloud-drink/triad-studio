@@ -6989,3 +6989,19 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
   .mode-card-meta { margin-right: auto; }
   .bus-flight-track { width: 34px; }
 }
+
+/* 窄屏：顶栏控制按钮收成一行（可横向轻扫），「全部停止」只保留图标（无障碍名称不变） */
+@media (max-width: 560px) {
+  .global-controls {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    max-width: 100%;
+    padding-bottom: 1px;
+  }
+  .global-controls::-webkit-scrollbar { display: none; }
+  .global-controls > * { flex: none; }
+  #stop-all { font-size: 0; gap: 0; padding-inline: 9px; }
+  #stop-all .icon { width: 14px; height: 14px; }
+}

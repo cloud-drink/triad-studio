@@ -43,4 +43,5 @@ def test_static_assets_revalidate(tmp_path):
     with client:
         r = client.get("/assets/icons.svg")
         assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache"
+        assert "icons.svg?v=2#" in client.get("/").text
         assert 'id="download"' in r.text

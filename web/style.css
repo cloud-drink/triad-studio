@@ -6979,3 +6979,13 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; }
   0%, 60% { outline-color: color-mix(in srgb, var(--warn) 60%, transparent); }
   100% { outline-color: transparent; }
 }
+
+/* 窄屏：模式卡片标题短语不拆开，成员单独占一行横排 */
+.mode-card-who, .mode-card-kind { white-space: nowrap; }
+.mode-card-line { flex-wrap: wrap; row-gap: 2px; }
+@media (max-width: 560px) {
+  .mode-card { padding: 11px 12px 11px 14px; }
+  .mode-card-roster { flex-basis: 100%; }
+  .mode-card-meta { margin-right: auto; }
+  .bus-flight-track { width: 34px; }
+}

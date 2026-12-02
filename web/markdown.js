@@ -85,12 +85,12 @@ function copyButton(text, label, title) {
     clearTimeout(timer);
     const result = copied ? "已复制" : "复制失败";
     button.dataset.feedback = copied ? "success" : "error";
-    if (copied) glyph.querySelector("use")?.setAttribute("href", "assets/icons.svg#check");
+    if (copied) glyph.querySelector("use")?.setAttribute("href", "assets/icons.svg?v=2#check");
     caption.textContent = result;
     button.setAttribute("aria-label", result);
     timer = setTimeout(() => {
       delete button.dataset.feedback;
-      glyph.querySelector("use")?.setAttribute("href", "assets/icons.svg#copy");
+      glyph.querySelector("use")?.setAttribute("href", "assets/icons.svg?v=2#copy");
       caption.textContent = label;
       button.setAttribute("aria-label", title);
     }, 1700);

@@ -67,3 +67,4 @@
 | 2026-12-02 | 三家真实 CLI 自动调度验收 | 真实验证 Claude / Codex / Antigravity 分别作主理时都会自主调用 `start_discussion`，并端到端跑通 Claude 自动发起串行写代码（Codex 隔离 worktree 编写 → Claude 评审 → 等待合并，卡片状态同步）；修复 Codex 对临时 `triad_bus` 工具调用的审批拦截（仅对该临时服务器 `default_tools_approval_mode="approve"`）与 Antigravity 被用户全局同名桌面域 `triad_bus` 覆盖（讨论室挂载改名 `triad_room`，提示词在适配器边界翻译） | Claude |
 | 2026-12-02 | 三家主理完整流程验收 | 真实 CLI 完整跑通：Codex 主理自主发起讨论→三方提案→Claude 整理并保存结论（卡片 done + 结论链接）；Antigravity 主理派活 Codex→Codex 实测后按回传提示 `send_message` 回复→Antigravity 汇总给用户 | Claude |
 | 2026-12-02 | 存储与工作台整体审查 | 模式卡片的写代码状态改为按 `task_id` 查库同步（去掉内存映射，重启后依然有效），启动与回收站恢复时自动收尾停在「进行中」的卡片（讨论→已停止、写代码→对齐任务真实状态）；删除讨论室同步清除浏览器草稿；前端静态资源统一 `Cache-Control: no-cache`（ETag 304），避免升级后浏览器 / WKWebView 继续使用旧 JS、CSS 与图标；浅色主题下新组件验收通过 | Claude |
+| 2026-12-02 | 图标缓存与窄屏验收 | 图标 sprite 引用加版本参数 `icons.svg?v=2#…`（旧版启发式缓存会让新图标空白；以后改 sprite 时同步递增版本号），窄屏下模式卡片标题不拆词、成员单独一行；桌面 / 浅色 / 375px 手机三种视图验收通过，无横向溢出 | Claude |

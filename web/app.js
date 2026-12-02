@@ -33,7 +33,7 @@ function icon(name, cls = "icon") {
   svg.setAttribute("class", cls);
   svg.setAttribute("aria-hidden", "true");
   const use = document.createElementNS(SVG_NS, "use");
-  use.setAttribute("href", "assets/icons.svg#" + name);
+  use.setAttribute("href", "assets/icons.svg?v=2#" + name);
   svg.appendChild(use);
   return svg;
 }

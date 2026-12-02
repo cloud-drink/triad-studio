@@ -307,11 +307,45 @@ if ($("#theme-toggle")) {
       }, { selected: t.id === cur, detail: t.desc, leading: swatch }));
     });
     dd.body.appendChild(list);
+    // 材质：液态玻璃（默认）/ 实色
+    dd.body.appendChild(el("div", "dropdown-label", "材质"));
+    const mats = el("div", "dropdown-options");
+    const curMat = document.documentElement.dataset.material === "solid" ? "solid" : "glass";
+    [["glass", "液态玻璃", "半透明毛玻璃、背景极光与棱镜光缘"], ["solid", "实色", "不透明表面，最省电、对比最稳"]].forEach(([id, label, detail]) => {
+      mats.appendChild(Dropdown.item(label, () => {
+        document.documentElement.dataset.material = id;
+        try { localStorage.setItem("studio-material", id); } catch {}
+        dd.close();
+      }, { selected: id === curMat, detail }));
+    });
+    dd.body.appendChild(mats);
     dd.reposition();
   };
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeButton);
   syncThemeButton();
 }
+
+// 液态玻璃棱镜光缘：指针悬停的玻璃卡片按指针位置点亮描边（每帧最多写一次，离开即熄灭）
+(() => {
+  const SEL = ".composer-shell, .mode-card, .msg.ai";
+  let lit = null, pending = null;
+  const flush = () => {
+    const ev = pending; pending = null;
+    if (!ev) return;
+    const target = document.documentElement.dataset.material === "glass" ? ev.target.closest?.(SEL) : null;
+    if (target !== lit) { lit?.classList.remove("glass-lit"); lit = target; lit?.classList.add("glass-lit"); }
+    if (!lit) return;
+    const r = lit.getBoundingClientRect();
+    lit.style.setProperty("--mx", `${ev.clientX - r.left}px`);
+    lit.style.setProperty("--my", `${ev.clientY - r.top}px`);
+  };
+  document.addEventListener("pointermove", (ev) => {
+    if (ev.pointerType !== "mouse") return;
+    if (!pending) requestAnimationFrame(flush);
+    pending = ev;
+  }, { passive: true });
+  document.addEventListener("pointerleave", () => { lit?.classList.remove("glass-lit"); lit = null; });
+})();
 
 // 上下文窗口与 Token 计量（Obsidian Prism 液位瓶 + 侧栏光学进度条）
 const DEFAULT_CONTEXT_WINDOWS = { claude: 200000, codex: 272000, antigravity: 1000000 };
@@ -1974,6 +2008,8 @@ async function loadAgents(tok = roomTok) {
     status.dataset.state = a.busy ? "busy" : a.running ? "idle" : "off";
     status.textContent = a.busy ? "回复中" : a.running ? "空闲" : "待机";
   }
+  // 液态玻璃背景极光只在有 AI 回复时流动，空闲时静止（避免模糊外壳每帧重绘）
+  document.documentElement.toggleAttribute("data-ai-busy", agents.some((a) => a.busy));
   renderContextInspector(inspCtxAgent);
   refreshComposerModel();
 }

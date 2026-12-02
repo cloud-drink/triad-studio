@@ -258,7 +258,7 @@ def _extract_caller(client_hint: str, meta: dict[str, Any] | None, cwd_override:
 
 def _call_bus(sock_path: Path, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
     if not sock_path.exists():
-        # desktop 域在工作室关闭时无缝退回到无常驻文件信箱，外部桌面端随时可互通并即时刷新原生 Mac 桌面小组件
+        # desktop 域在工作室关闭时无缝退回到无常驻文件信箱，外部桌面端随时可互通
         if payload.get("scope") == "desktop" and sock_path == DESKTOP_SOCK:
             from .bus import handle_desktop_file_rpc
             return handle_desktop_file_rpc(payload)

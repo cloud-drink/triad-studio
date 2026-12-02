@@ -2,12 +2,12 @@
 
 特点：
 - 零额外第三方 GUI 依赖：直接调用 macOS 自带 swiftc + AppKit + WKWebView 编译约 200KB 原生二进制；
-- 自动生成 macOS 原生 .icns 图标（与工作室 Logo 一致）；
+- 由 desktop/AppIcon.png（源稿 AppIcon.svg「三棱光核」）生成 macOS 原生 .icns 图标；
 - 内置 Finder 启动环境变量补全（PATH 包含 Homebrew / conda / ~/.local/bin / Codex CLI）；
 - 关窗 / Cmd+Q 自动优雅退出 Python 后端并清光全部 AI 子进程，不做后台常驻。
 
 用法：
-  /opt/homebrew/anaconda3/envs/ai-using/bin/python scripts/build_mac_app.py [--install]
+  /opt/homebrew/anaconda3/envs/ai-using/bin/python scripts/build_mac_app.py [--install] [--render-icon]
 """
 from __future__ import annotations
 
@@ -24,105 +24,37 @@ APP_NAME = "AI 脑力工作室"
 BUNDLE_ID = "local.ai-brain-studio.desktop"
 EXEC_NAME = "AIStudio"
 
-ICON_SWIFT = r"""
-import Cocoa
+ICON_SVG = ROOT / "desktop" / "AppIcon.svg"  # 图标源稿（三棱光核）
+ICON_PNG = ROOT / "desktop" / "AppIcon.png"  # 1024×1024 透明底主图，由源稿渲染后入库
+CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
-let outPath = CommandLine.arguments[1]
-let size = CGFloat(Int(CommandLine.arguments[2]) ?? 1024)
-let rep = NSBitmapImageRep(
-    bitmapDataPlanes: nil,
-    pixelsWide: Int(size),
-    pixelsHigh: Int(size),
-    bitsPerSample: 8,
-    samplesPerPixel: 4,
-    hasAlpha: true,
-    isPlanar: false,
-    colorSpaceName: .deviceRGB,
-    bytesPerRow: 0,
-    bitsPerPixel: 0
-)!
-NSGraphicsContext.saveGraphicsState()
-NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-let ctx = NSGraphicsContext.current!.cgContext
 
-// macOS squircle rounded background (Obsidian Prism dark graphite gradient)
-let pad = size * 0.08
-let rect = CGRect(x: pad, y: pad, width: size - pad * 2, height: size - pad * 2)
-let radius = rect.width * 0.225
-let bgPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-ctx.saveGState()
-ctx.addPath(bgPath)
-ctx.clip()
-
-let colors = [
-    CGColor(red: 0.13, green: 0.16, blue: 0.23, alpha: 1.0),
-    CGColor(red: 0.05, green: 0.07, blue: 0.11, alpha: 1.0),
-] as CFArray
-let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0])!
-ctx.drawLinearGradient(grad, start: CGPoint(x: size * 0.2, y: size), end: CGPoint(x: size * 0.8, y: 0), options: [])
-
-// Subtle top optical rim glow
-ctx.setStrokeColor(CGColor(red: 0.45, green: 0.85, blue: 0.92, alpha: 0.28))
-ctx.setLineWidth(size * 0.012)
-ctx.addPath(bgPath)
-ctx.strokePath()
-ctx.restoreGState()
-
-// Twin studio conversation bubbles (matches web/assets/icons.svg#studio)
-let s = size / 44.0
-let ox = size * 0.14
-let oy = size * 0.14
-func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-    // Flip Y for AppKit bottom-left origin
-    return CGPoint(x: ox + x * s, y: size - (oy + y * s))
-}
-
-// Back bubble (translucent cool titanium/cyan)
-let back = CGMutablePath()
-back.addRoundedRect(in: CGRect(x: ox + 2 * s, y: size - (oy + 20 * s), width: 19 * s, height: 15 * s), cornerWidth: 4.5 * s, cornerHeight: 4.5 * s)
-ctx.setFillColor(CGColor(red: 0.36, green: 0.83, blue: 0.90, alpha: 0.48))
-ctx.addPath(back)
-ctx.fillPath()
-
-// Front bubble (crisp warm ivory)
-let front = CGMutablePath()
-front.addRoundedRect(in: CGRect(x: ox + 11 * s, y: size - (oy + 29 * s), width: 19 * s, height: 15 * s), cornerWidth: 4.5 * s, cornerHeight: 4.5 * s)
-ctx.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.94, alpha: 0.97))
-ctx.addPath(front)
-ctx.fillPath()
-
-// Three AI mineral dots inside front bubble (Claude / Codex / Antigravity)
-let dotR = 1.65 * s
-let dotY = size - (oy + 21.5 * s)
-let dotColors: [(CGFloat, CGFloat, CGFloat)] = [
-    (0.84, 0.45, 0.32),
-    (0.36, 0.44, 0.78),
-    (0.14, 0.56, 0.62),
-]
-for (idx, c) in dotColors.enumerated() {
-    let cx = ox + (16.5 + CGFloat(idx) * 4.0) * s
-    ctx.setFillColor(CGColor(red: c.0, green: c.1, blue: c.2, alpha: 1.0))
-    ctx.fillEllipse(in: CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2))
-}
-
-NSGraphicsContext.restoreGraphicsState()
-let png = rep.representation(using: .png, properties: [:])!
-try png.write(to: URL(fileURLWithPath: outPath))
-"""
+def render_icon_png() -> None:
+    """改了 AppIcon.svg 之后用无头 Chrome 重新渲染 1024 主图（仅设计时需要，打包本身不依赖 Chrome）。
+    SVG 用到了滤镜与混合模式，系统自带的 sips / qlmanage 渲染不完整，因此借用 Chrome。"""
+    if not CHROME.exists():
+        raise SystemExit("需要 Google Chrome 才能从 SVG 渲染图标")
+    with tempfile.TemporaryDirectory(prefix="studio-icon-") as td:
+        src = Path(td) / "icon.svg"  # 复制到 ASCII 路径，避免 file:// 中文路径编码问题
+        shutil.copyfile(ICON_SVG, src)
+        subprocess.run([str(CHROME), "--headless=new", "--disable-gpu", "--hide-scrollbars",
+                        "--default-background-color=00000000", "--force-device-scale-factor=1",
+                        "--window-size=1024,1024", f"--screenshot={ICON_PNG}", src.as_uri()],
+                       check=True, capture_output=True)
+    print(f"已渲染：{ICON_PNG}")
 
 
 def build_icns(dest_icns: Path) -> None:
+    """用系统自带 sips 把 1024 主图缩放成 iconset 各尺寸，再用 iconutil 打包成 .icns。"""
     with tempfile.TemporaryDirectory(prefix="studio-icon-") as td:
-        tdir = Path(td)
-        swift_src = tdir / "gen_icon.swift"
-        swift_src.write_text(ICON_SWIFT, encoding="utf-8")
-        gen_bin = tdir / "gen_icon"
-        subprocess.run(["swiftc", "-O", str(swift_src), "-o", str(gen_bin)], check=True)
-        iconset = tdir / "AppIcon.iconset"
+        iconset = Path(td) / "AppIcon.iconset"
         iconset.mkdir()
         for sz in (16, 32, 128, 256, 512):
-            subprocess.run([str(gen_bin), str(iconset / f"icon_{sz}x{sz}.png"), str(sz)], check=True)
-            subprocess.run([str(gen_bin), str(iconset / f"icon_{sz}x{sz}@2x.png"), str(sz * 2)], check=True)
+            for scale, suffix in ((1, ""), (2, "@2x")):
+                px = sz * scale
+                out = iconset / f"icon_{sz}x{sz}{suffix}.png"
+                subprocess.run(["sips", "-z", str(px), str(px), str(ICON_PNG), "--out", str(out)],
+                               check=True, capture_output=True)
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(dest_icns)], check=True)
 
 
@@ -186,8 +118,10 @@ def build_app(python_path: str, install: bool = False, sign_identity: str = "-")
         target = Path("/Applications") / f"{APP_NAME}.app"
         if target.exists():
             shutil.rmtree(target)
-        shutil.copytree(app_bundle, target)
+        # 移动而不是复制：dist/ 里留一份已登记的副本会让启动台 / Spotlight 出现两个同名应用
+        shutil.move(str(app_bundle), str(target))
         lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        subprocess.run([lsregister, "-u", str(app_bundle)], check=False, capture_output=True)
         subprocess.run([lsregister, "-f", str(target)], check=False, capture_output=True)
         print(f"已安装至：{target}")
         return target
@@ -200,7 +134,10 @@ def main() -> None:
     p.add_argument("--python", default=sys.executable, help="后端 Python 解释器路径")
     p.add_argument("--install", action="store_true", help="同时安装到 /Applications/")
     p.add_argument("--sign", default="-", help="codesign 签名身份（默认 ad-hoc '-'）")
+    p.add_argument("--render-icon", action="store_true", help="先从 desktop/AppIcon.svg 重新渲染 AppIcon.png（需要 Chrome）")
     args = p.parse_args()
+    if args.render_icon:
+        render_icon_png()
     build_app(args.python, install=args.install, sign_identity=args.sign)
 
 

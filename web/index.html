@@ -12,6 +12,7 @@
         const root = document.documentElement;
         const saved = localStorage.getItem("studio-theme");
         if (["light", "crystal", "dark", "obsidian"].includes(saved)) root.dataset.theme = saved;
+        root.dataset.material = localStorage.getItem("studio-material") === "solid" ? "solid" : "glass";
         const lw = Number(localStorage.getItem("studio-left-width"));
         if (lw >= 180 && lw <= 460) root.style.setProperty("--left-width", lw + "px");
         const rw = Number(localStorage.getItem("studio-right-width"));
@@ -23,6 +24,7 @@
     })();
   </script>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="glass.css">
 </head>
 <body>
   <div id="layout">

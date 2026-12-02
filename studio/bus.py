@@ -1,10 +1,10 @@
 """跨端 MCP 消息总线（studio CLI 域与 desktop 桌面域严格分域、互不串台）。
 
-双 Socket 架构（支持独立的 macOS 桌面小组件，不随 AI 脑力工作室关闭而关闭）：
-- desktop-bus.sock：承载外部桌面端 / 终端 CLI 之间互通（scope=desktop），由独立桌面小组件托管；
-  若小组件未开而工作室开了，工作室也会兜底托管它。
+双 Socket 架构：
+- desktop-bus.sock：承载外部桌面端 / 终端 CLI 之间互通（scope=desktop），工作室运行时由工作室托管，
+  工作室关闭后退回无常驻文件信箱；
 - studio-bus.sock：承载 AI 脑力工作室讨论室内三家 CLI 互通（scope=studio），随工作室启停；
-  工作室每次产生 CLI 传递事件时，会非阻塞镜像一份到 desktop-bus.sock，供桌面小组件实时监视两路消息。
+  工作室每次产生 CLI 传递事件时，会非阻塞镜像一份到 desktop-bus.sock，便于桌面域统一查看两路消息记录。
 """
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def is_socket_alive(sock_path: Path, timeout: float = 0.4) -> bool:
 
 
 def send_socket_fire_and_forget(sock_path: Path, payload: dict[str, Any], timeout: float = 0.6) -> bool:
-    """将一条事件轻量推送到另一个本机总线 Socket（如将工作室 CLI 传递镜像到桌面小组件），失败静默忽略。"""
+    """将一条事件轻量推送到另一个本机总线 Socket（如将工作室 CLI 传递镜像到桌面域总线），失败静默忽略。"""
     if not sock_path.exists():
         return False
     s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)

@@ -18,8 +18,8 @@
   - `records.py`：按会话 ID 定位三家 AI 自己的聊天记录（删除讨论室时移入回收站或彻底删除）
   - `trash.py`：回收站（讨论室与结论的恢复、彻底删除）
   - `server.py`：FastAPI 接口与 WebSocket；`workspaces.py`：最近工作区列表与系统选文件夹
-- `web/`：工作室前端（接口见 `docs/api.md`）；`workbench.js` 提供右侧 `状态 / 改动 / 文件` 三 Tab、工作区文档预览编辑、左下角配额条、外部桌面会话与 `A ✈ B` 总线飞递卡片，`coding.js` 提供第二期协作写代码面板与终端风格按文件可折叠 Diff 审阅合并，`extensions.js` 提供项目/全局权限隔离的通栏目录扩展中心与玻璃详情抽屉，`model-menu.js` 提供模型与推理档位菜单，`dropdown.js` 提供 Top Layer `popover` 玻璃下拉菜单，`assets/` 存放本地图标，`markdown.js` 和 `vendor/` 提供离线 Markdown 渲染（markdown-it 15.0.3）
-- `desktop/`：macOS 原生桌面壳（`StudioApp.swift`，AppKit + WKWebView，无第三方 GUI 依赖，关窗即清光全部 AI 子进程）；构建脚本见 `scripts/build_mac_app.py`（产物 `dist/AI 脑力工作室.app` / `/Applications/AI 脑力工作室.app`）
+- `web/`：工作室前端（接口见 `docs/api.md`）；`workbench.js` 提供右侧 `状态 / 改动 / 文件` 三 Tab、工作区文档预览编辑、左下角配额条、外部桌面会话与 `A ✈ B` 总线飞递卡片，`coding.js` 提供第二期协作写代码面板与终端风格按文件可折叠 Diff 审阅合并，`extensions.js` 提供项目/全局权限隔离的通栏目录扩展中心与玻璃详情抽屉，`model-menu.js` 提供模型与推理档位菜单，`dropdown.js` 提供 Top Layer `popover` 玻璃下拉菜单，`glass.css` 是液态玻璃材质层（`data-material="glass"` 默认开启 / `solid` 实色，四主题共用；背景极光仅在 AI 回复时流动），`assets/` 存放本地图标，`markdown.js` 和 `vendor/` 提供离线 Markdown 渲染（markdown-it 15.0.3）
+- `desktop/`：macOS 原生桌面壳（`StudioApp.swift`，AppKit + WKWebView，无第三方 GUI 依赖，关窗即清光全部 AI 子进程）；应用图标源稿 `AppIcon.svg`「三棱光核」与 1024 透明底主图 `AppIcon.png`；构建脚本见 `scripts/build_mac_app.py`（产物 `dist/AI 脑力工作室.app` / `/Applications/AI 脑力工作室.app`）
 - `tests/`：pytest（不调用真实 AI）；`scripts/smoke.py`：真实连通测试（耗少量额度）
 - `docs/`：调研（`research.md`）、协议笔记（`protocols.md`）、接口文档（`api.md`）、进度与待办（`progress.md`）
 
@@ -84,3 +84,6 @@
 | 2026-12-02 | 图标缓存与窄屏验收 | 图标 sprite 引用加版本参数 `icons.svg?v=2#…`（旧版启发式缓存会让新图标空白；以后改 sprite 时同步递增版本号），窄屏下模式卡片标题不拆词、成员单独一行；桌面 / 浅色 / 375px 手机三种视图验收通过，无横向溢出 | Claude |
 | 2026-12-02 | 窄屏顶栏 | 手机宽度下顶栏控制收成一行（可横向轻扫），「全部停止」仅保留图标并补 aria-label | Claude |
 | 2026-12-02 | 独立审查修复与逐页验收 | 按独立子代理审查修复模式切换并发竞态、排队取消状态、讨论发起后的回合队列、Antigravity 提示改写与权限误放行、未加载讨论室的卡片同步；六个视图手机/桌面逐页无头截图验收，补空 favicon 消除 404，导出按钮限聊天视图；pytest 365 项通过 | Claude |
+| 2026-12-02 | 液态玻璃材质 | 参考 obsidian-prism（GPL-3.0，只借鉴技术思路、未复制代码）新增 `web/glass.css`：背景三家主题色极光 + 侧栏/右栏/顶栏/输入框/浮层真实背景模糊（`blur(22px) saturate(165%)`、镜面顶光、外缘高光、底部内阴影），消息与设置卡片只用半透明 + 高光不叠模糊以保滚动性能，指针悬停的卡片与聚焦输入框点亮跟随指针的棱镜光缘，运行中的模式卡片光缘旋转；极光只在 AI 回复时流动（`data-ai-busy`），主题菜单新增「材质：液态玻璃 / 实色」并持久化，系统降低透明度 / 减少动态效果时自动回退；修复深空黑曜在玻璃模式下被深色规则覆盖；四主题 × 六视图（桌面 1440 / 手机 375）无头截图验收、无溢出无报错，pytest 365 项通过 | Claude |
+| 2026-12-02 | 应用图标「三棱光核」 | 原创融合三家意象的新 App 图标（Claude 橙色星芒叶、Codex 珍珠钢墨叶、Gemini 蓝紫粉叶旋转交汇于四角星光核，外圈六边形与十二道放射线，深空三色极光底，与液态玻璃界面同一语言）；源稿 `desktop/AppIcon.svg` + 主图 `desktop/AppIcon.png`，`build_mac_app.py` 改为用系统 `sips` + `iconutil` 由主图生成 `.icns`（删除旧的 Swift 绘制气泡代码），`--render-icon` 可用无头 Chrome 从源稿重新渲染；已重新打包安装并核对系统读取的 16–1024 各尺寸 | Claude |
+| 2026-12-02 | 清理重复应用与总线小组件 | 启动台出现两个「AI 脑力工作室」是因为 `dist/` 里的打包产物也被系统登记；`build_mac_app.py --install` 改为移动产物到 /Applications 并注销 dist 路径的登记；删除遗留的 `dist/AI 总线小组件.app` 并注销登记，代码注释去掉小组件相关描述（桌面域镜像逻辑保留，仍服务外部桌面端） | Claude |

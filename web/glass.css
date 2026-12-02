@@ -1,0 +1,229 @@
+/* ==========================================================================
+   液态玻璃材质层（Liquid Glass）
+   - 由 <html data-material="glass"> 开启（默认），"solid" 回到实色；系统「降低透明度」时自动回退实色。
+   - 只覆盖表面材质，不改布局与配色语义：四套主题各自给出玻璃底色，共用同一套材质规则。
+   - 性能取舍：只有外壳（侧栏、顶栏、输入框、浮层）做真实背景模糊；消息卡片等大量重复元素
+     只用半透明底 + 高光 + 细描边模拟玻璃，避免滚动时成批重算模糊。
+   - 背景极光只做 transform 动画（合成层），尊重「减少动态效果」。
+   ========================================================================== */
+
+:root[data-material="glass"] {
+  --glass-blur: 22px;
+  --glass-sat: 165%;
+  --glass-shell: rgb(250 249 245 / .60);      /* 侧栏、右侧面板 */
+  --glass-bar: rgb(250 249 245 / .52);        /* 顶栏 */
+  --glass-card: rgb(255 255 255 / .46);       /* 消息卡片、设置卡片 */
+  --glass-pop: rgb(253 252 248 / .74);        /* 下拉、抽屉、对话框 */
+  --glass-input: rgb(255 255 255 / .66);      /* 输入框 */
+  --glass-hair: rgb(255 255 255 / .70);       /* 外描边高光 */
+  --glass-spec: rgb(255 255 255 / .85);       /* 顶部镜面高光 */
+  --glass-shade: rgb(24 20 14 / .10);         /* 底部内阴影 */
+  --glass-drop: 0 18px 44px -18px rgb(24 20 14 / .22), 0 2px 8px -2px rgb(24 20 14 / .06);
+  --aurora-a: color-mix(in srgb, var(--claude-tone) 34%, transparent);
+  --aurora-b: color-mix(in srgb, var(--codex-tone) 30%, transparent);
+  --aurora-c: color-mix(in srgb, var(--antigravity-tone) 30%, transparent);
+  --aurora-d: color-mix(in srgb, var(--ink-accent) 22%, transparent);
+  --aurora-base: var(--bg);
+  --prism: #4285f4, #9b72cb, #ea4335, #fbbc04, #34a853, #4285f4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-material="glass"]:not([data-theme="light"]):not([data-theme="crystal"]):not([data-theme="obsidian"]) {
+    --glass-shell: rgb(18 19 22 / .58);
+    --glass-bar: rgb(18 19 22 / .46);
+    --glass-card: rgb(30 32 37 / .44);
+    --glass-pop: rgb(24 26 30 / .72);
+    --glass-input: rgb(28 30 35 / .62);
+    --glass-hair: rgb(255 255 255 / .09);
+    --glass-spec: rgb(255 255 255 / .10);
+    --glass-shade: rgb(0 0 0 / .30);
+    --glass-drop: 0 22px 52px -18px rgb(0 0 0 / .62), 0 2px 10px -2px rgb(0 0 0 / .30);
+    --aurora-a: color-mix(in srgb, var(--claude-tone) 38%, transparent);
+    --aurora-b: color-mix(in srgb, var(--codex-tone) 44%, transparent);
+    --aurora-c: color-mix(in srgb, var(--antigravity-tone) 40%, transparent);
+  }
+}
+:root[data-material="glass"][data-theme="dark"] {
+  --glass-shell: rgb(18 19 22 / .58);
+  --glass-bar: rgb(18 19 22 / .46);
+  --glass-card: rgb(30 32 37 / .44);
+  --glass-pop: rgb(24 26 30 / .72);
+  --glass-input: rgb(28 30 35 / .62);
+  --glass-hair: rgb(255 255 255 / .09);
+  --glass-spec: rgb(255 255 255 / .10);
+  --glass-shade: rgb(0 0 0 / .30);
+  --glass-drop: 0 22px 52px -18px rgb(0 0 0 / .62), 0 2px 10px -2px rgb(0 0 0 / .30);
+  --aurora-a: color-mix(in srgb, var(--claude-tone) 38%, transparent);
+  --aurora-b: color-mix(in srgb, var(--codex-tone) 44%, transparent);
+  --aurora-c: color-mix(in srgb, var(--antigravity-tone) 40%, transparent);
+}
+:root[data-material="glass"][data-theme="crystal"] {
+  --glass-shell: rgb(244 248 253 / .56);
+  --glass-bar: rgb(244 248 253 / .48);
+  --glass-card: rgb(255 255 255 / .48);
+  --glass-pop: rgb(250 252 255 / .74);
+  --glass-input: rgb(255 255 255 / .68);
+  --glass-hair: rgb(255 255 255 / .80);
+  --glass-spec: rgb(255 255 255 / .95);
+  --glass-shade: rgb(15 35 60 / .10);
+  --glass-drop: 0 20px 46px -18px rgb(15 35 60 / .26), 0 2px 8px -2px rgb(15 35 60 / .07);
+  --aurora-d: color-mix(in srgb, var(--ink-accent) 30%, transparent);
+}
+:root[data-material="glass"][data-theme="obsidian"] {
+  --glass-shell: rgb(9 13 22 / .56);
+  --glass-bar: rgb(9 13 22 / .44);
+  --glass-card: rgb(20 27 43 / .42);
+  --glass-pop: rgb(14 19 31 / .72);
+  --glass-input: rgb(18 24 38 / .60);
+  --glass-hair: rgb(180 220 255 / .11);
+  --glass-spec: rgb(200 230 255 / .13);
+  --glass-shade: rgb(0 0 0 / .38);
+  --glass-drop: 0 24px 56px -18px rgb(0 0 0 / .70), 0 2px 12px -2px rgb(0 0 0 / .36);
+  --aurora-a: color-mix(in srgb, var(--claude-tone) 32%, transparent);
+  --aurora-b: color-mix(in srgb, var(--codex-tone) 52%, transparent);
+  --aurora-c: color-mix(in srgb, var(--antigravity-tone) 46%, transparent);
+  --aurora-d: color-mix(in srgb, var(--ink-accent) 30%, transparent);
+}
+
+/* ---- 背景极光：玻璃要有可透的东西 ---- */
+:root[data-material="glass"] body { background: var(--aurora-base); }
+:root[data-material="glass"] body::before {
+  content: "";
+  position: fixed;
+  inset: -25%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(38% 42% at 18% 22%, var(--aurora-a), transparent 70%),
+    radial-gradient(42% 46% at 82% 18%, var(--aurora-b), transparent 72%),
+    radial-gradient(46% 50% at 70% 86%, var(--aurora-c), transparent 72%),
+    radial-gradient(40% 44% at 26% 80%, var(--aurora-d), transparent 70%);
+  animation: glass-aurora 48s ease-in-out infinite alternate;
+  animation-play-state: paused;
+}
+/* 只在 AI 回复时流动：静止时模糊外壳无需每帧重新合成 */
+:root[data-material="glass"][data-ai-busy] body::before { animation-play-state: running; will-change: transform; }
+@keyframes glass-aurora {
+  0%   { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
+  50%  { transform: translate3d(3%, -2%, 0) rotate(8deg) scale(1.06); }
+  100% { transform: translate3d(-3%, 2%, 0) rotate(-6deg) scale(1.02); }
+}
+:root[data-material="glass"] main,
+:root[data-material="glass"] #layout { background: transparent; }
+
+/* ---- 外壳：真实背景模糊 ---- */
+:root[data-material="glass"] #sidebar,
+:root[data-material="glass"] #room-details,
+:root[data-material="glass"] #topbar {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+:root[data-material="glass"] #sidebar {
+  background: linear-gradient(180deg, var(--glass-spec), transparent 2px), var(--glass-shell);
+  border-right-color: var(--glass-hair);
+  box-shadow: inset -1px 0 0 var(--line);
+}
+:root[data-material="glass"] #room-details {
+  background: var(--glass-shell);
+  border-left-color: var(--glass-hair);
+  box-shadow: inset 1px 0 0 var(--line);
+}
+:root[data-material="glass"] #topbar {
+  background: var(--glass-bar);
+  border-bottom-color: var(--glass-hair);
+  box-shadow: 0 1px 0 var(--line);
+}
+
+/* ---- 玻璃配方：镜面顶光 + 外缘高光 + 底部内阴影 + 柔和投影 ---- */
+:root[data-material="glass"] .composer-shell,
+:root[data-material="glass"] .dropdown,
+:root[data-material="glass"] .ac-popup,
+:root[data-material="glass"] .model-menu,
+:root[data-material="glass"] .confirm-dialog,
+:root[data-material="glass"] .search-dialog,
+:root[data-material="glass"] .toast,
+:root[data-material="glass"] .ext-drawer,
+:root[data-material="glass"] .nm-drawer,
+:root[data-material="glass"] .diff-drawer,
+:root[data-material="glass"] .file-drawer,
+:root[data-material="glass"] #jump-latest {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--glass-spec) 40%, transparent), transparent 38%), var(--glass-pop);
+  border-color: var(--glass-hair);
+  box-shadow:
+    inset 0 1px 0 var(--glass-spec),
+    inset 0 -1px 0 var(--glass-shade),
+    var(--glass-drop);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+:root[data-material="glass"] .composer-shell { background: linear-gradient(180deg, color-mix(in srgb, var(--glass-spec) 35%, transparent), transparent 45%), var(--glass-input); }
+:root[data-material="glass"] .composer-shell:has(textarea:focus-visible) {
+  box-shadow: 0 0 0 3px var(--focus-glow), inset 0 1px 0 var(--glass-spec), var(--glass-drop);
+}
+:root[data-material="glass"] .toast { border-inline-start-color: var(--accent); }
+
+/* ---- 重复卡片：半透明 + 高光，不做模糊（滚动性能） ---- */
+:root[data-material="glass"] .msg.ai,
+:root[data-material="glass"] .card {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--glass-spec) 28%, transparent), transparent 40%), var(--glass-card);
+  border-color: var(--glass-hair);
+  box-shadow: inset 0 1px 0 var(--glass-spec), inset 0 -1px 0 var(--glass-shade), 0 6px 22px -14px rgb(0 0 0 / .28);
+}
+:root[data-material="glass"] .msg.mine .msg-body {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--glass-spec) 30%, transparent), transparent 45%), var(--glass-pop);
+  border-color: var(--glass-hair);
+  box-shadow: inset 0 1px 0 var(--glass-spec), 0 6px 18px -12px rgb(0 0 0 / .3);
+}
+:root[data-material="glass"] .msg.streaming { background: var(--glass-card); }
+:root[data-material="glass"] .mode-card {
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--mode-tone) 16%, transparent), transparent 60%),
+    linear-gradient(180deg, color-mix(in srgb, var(--glass-spec) 28%, transparent), transparent 40%),
+    var(--glass-card);
+  box-shadow: inset 0 1px 0 var(--glass-spec), 0 10px 28px -16px color-mix(in srgb, var(--mode-tone) 60%, transparent);
+}
+
+/* ---- 棱镜描边：跟随指针的彩色光缘（.glass-rim 由 app.js 指针追踪写入 --mx / --my） ---- */
+:root[data-material="glass"] .composer-shell,
+:root[data-material="glass"] .mode-card,
+:root[data-material="glass"] .msg.ai { position: relative; }
+:root[data-material="glass"] .composer-shell::after,
+:root[data-material="glass"] .mode-card::after,
+:root[data-material="glass"] .msg.ai::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background:
+    radial-gradient(160px 120px at var(--mx, 50%) var(--my, -40%), color-mix(in srgb, #fff 70%, transparent), transparent 70%),
+    conic-gradient(from var(--rim-angle, 210deg) at var(--mx, 50%) var(--my, 0%), var(--prism));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+:root[data-material="glass"] .composer-shell:has(textarea:focus-visible)::after { opacity: .55; }
+:root[data-material="glass"] .composer-shell.glass-lit::after,
+:root[data-material="glass"] .mode-card.glass-lit::after,
+:root[data-material="glass"] .msg.ai.glass-lit::after { opacity: .7; }
+:root[data-material="glass"] .mode-card[data-status="running"]::after { opacity: .45; animation: glass-rim-spin 6s linear infinite; }
+@property --rim-angle { syntax: "<angle>"; inherits: false; initial-value: 210deg; }
+@keyframes glass-rim-spin { to { --rim-angle: 570deg; } }
+
+/* ---- 回退：实色 / 降低透明度 / 减少动态效果 ---- */
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-material="glass"] body::before { display: none; }
+  :root[data-material="glass"] #sidebar,
+  :root[data-material="glass"] #room-details,
+  :root[data-material="glass"] #topbar,
+  :root[data-material="glass"] main { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  :root[data-material="glass"] #sidebar { background: var(--sidebar); }
+  :root[data-material="glass"] #room-details { background: var(--side-panel); }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-material="glass"] body::before,
+  :root[data-material="glass"] .mode-card[data-status="running"]::after { animation: none; }
+}

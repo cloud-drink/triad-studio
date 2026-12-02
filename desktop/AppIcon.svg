@@ -1,0 +1,34 @@
+<!-- AI 脑力工作室应用图标「三棱光核」：三片光叶（Claude 橙 / Codex 珍珠钢墨 / Gemini 蓝紫粉）交汇于四角星光核，原创抽象设计。修改后用 scripts/build_mac_app.py 的 render-icon 选项重新生成 AppIcon.png -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+<filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity=".32"/></filter>
+<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="16"/></filter>
+<filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="40"/></filter>
+<linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".30"/><stop offset=".42" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="rimline" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset=".5" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity=".22"/></linearGradient>
+<linearGradient id="gc" gradientUnits="userSpaceOnUse" x1="0" y1="-40" x2="0" y2="-338"><stop offset="0" stop-color="#ffe2cf"/><stop offset="0.45" stop-color="#ec8a62"/><stop offset="1" stop-color="#c4502e"/></linearGradient><linearGradient id="gx" gradientUnits="userSpaceOnUse" x1="0" y1="-40" x2="0" y2="-338"><stop offset="0" stop-color="#ffffff"/><stop offset=".4" stop-color="#d9dee8"/><stop offset="1" stop-color="#6b7487"/></linearGradient><linearGradient id="gg" gradientUnits="userSpaceOnUse" x1="0" y1="-40" x2="0" y2="-338"><stop offset="0" stop-color="#ffffff"/><stop offset=".3" stop-color="#5b9bff"/><stop offset=".68" stop-color="#9b72cb"/><stop offset="1" stop-color="#f0607d"/></linearGradient>
+<linearGradient id="bgA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c2244"/><stop offset="1" stop-color="#070a15"/></linearGradient>
+</defs>
+<g filter="url(#shadow)"><rect x="100" y="100" width="824" height="824" rx="186" fill="#0b0f1f"/></g>
+<g clip-path="url(#sq)">
+<rect x="100" y="100" width="824" height="824" fill="url(#bgA)"/>
+<circle cx="250" cy="230" r="300" fill="#d97757" opacity=".38" filter="url(#soft)"/>
+<circle cx="860" cy="360" r="300" fill="#4285f4" opacity=".34" filter="url(#soft)"/>
+<circle cx="560" cy="1000" r="300" fill="#6d5bd0" opacity=".26" filter="url(#soft)"/>
+<g transform="translate(512 548)">
+  <polygon points="0.0,-318.0 275.4,-159.0 275.4,159.0 0.0,318.0 -275.4,159.0 -275.4,-159.0" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="3"/>
+  <circle r="282" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="2"/>
+  <path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(15)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(45)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(75)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(105)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(135)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(165)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(195)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(225)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(255)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(285)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(315)"/><path d="M0 -352 L5 -378 L0 -404 L-5 -378 Z" fill="#f0a27f" opacity=".55" transform="rotate(345)"/>
+  <g style="mix-blend-mode:screen">
+    <path d="M0 -46 C 78 -96 104 -232 0 -338 C -104 -232 -78 -96 0 -46 Z" fill="url(#gc)"/>
+    <path d="M0 -46 C 78 -96 104 -232 0 -338 C -104 -232 -78 -96 0 -46 Z" fill="url(#gx)" transform="rotate(120)"/>
+    <path d="M0 -46 C 78 -96 104 -232 0 -338 C -104 -232 -78 -96 0 -46 Z" fill="url(#gg)" transform="rotate(240)"/>
+  </g>
+  <circle r="84" fill="#fff" opacity=".55" filter="url(#glow)"/>
+  <path d="M0 -1 C .12 -.12 .12 -.12 1 0 C .12 .12 .12 .12 0 1 C -.12 .12 -.12 .12 -1 0 C -.12 -.12 -.12 -.12 0 -1 Z" transform="scale(96)" fill="#fff"/>
+</g>
+<rect x="100" y="100" width="824" height="824" fill="url(#sheen)"/>
+</g>
+<rect x="101.5" y="101.5" width="821" height="821" rx="185" fill="none" stroke="url(#rimline)" stroke-width="3"/>
+</svg>

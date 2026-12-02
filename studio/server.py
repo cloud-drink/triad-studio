@@ -192,6 +192,15 @@ def _opt_str(payload: dict, key: str) -> str | None:
     return v or None
 
 
+class _RevalidatingStatic(StaticFiles):
+    """前端静态资源每次都向本地服务端校验（ETag 命中仅回 304），避免升级后浏览器 / WKWebView 继续用旧的 JS、CSS 与图标。"""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 def _snippet(text: str, q: str, width: int = 60) -> str:
     """命中位置前后各取一段，供搜索结果预览。"""
     flat = " ".join((text or "").split())
@@ -1422,5 +1431,5 @@ def create_app(workspace: Path, studio: Studio | None = None,
             studio.hub.unsubscribe(room_id, q)
 
     if WEB_DIR.exists():
-        app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+        app.mount("/", _RevalidatingStatic(directory=WEB_DIR, html=True), name="web")
     return app

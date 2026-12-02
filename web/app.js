@@ -1803,6 +1803,7 @@ async function deleteRoom(r) {
   let res;
   try {
     res = await api(`/api/rooms/${r.id}?${ident}${permanent ? "&permanent=true" : ""}`, { method: "DELETE" });
+    try { localStorage.removeItem(draftKey(r.id)); } catch {}
     if (!res.deleted) { showToast("删除未完成", "error"); return; }
   } catch (err) { showToast("删除失败：" + err.message, "error"); return; }
   if (r.id === currentRoom) closeRoom();
@@ -2588,6 +2589,7 @@ function onEvent(ev) {
     updateHeading();
     loadProjectsTree({ autoOpen: false }).catch(() => {});
   } else if (ev.type === "room_deleted") {
+    try { localStorage.removeItem(draftKey(ev.room_id)); } catch {}
     // 讨论室被删除（可能是别的标签页删的）：离开它并刷新列表
     if (ev.room_id === currentRoom) closeRoom();
     loadRooms().catch(() => {});

@@ -177,3 +177,20 @@ def test_cli_mounts_allow_studio_tools_without_touching_user_names(tmp_path: Pat
     assert "`triad_room.send_message`" in out and "外部桌面域" in out
     ad.bus_config = None
     assert ad._studio_bus_text("triad_bus") == "triad_bus"
+
+
+def test_stale_mode_cards_settled_after_restart(tmp_path: Path):
+    """工作室崩溃/退出后重启：讨论卡片标为已停止，写代码卡片对齐任务真实状态。"""
+    st, bus, _ = _setup(tmp_path, lambda a, t: "ok")
+    rid = st.store.create_room("重启")["id"]
+    st.store.create_coding_task(task_id="t1", room_id=rid, mode="serial", prompt="p", agents=["claude"])
+    st.store.update_coding_task("t1", status="running")
+    st.store.add_message(rid, "claude", "mode", "讨论", meta={"mode": {"kind": "discussion", "status": "running"}})
+    st.store.add_message(rid, "claude", "mode", "写", meta={"mode": {"kind": "coding", "task_id": "t1", "status": "running"}})
+    st.store.close()
+    st2 = Studio(tmp_path, adapter_factory=lambda *a, **k: None, lock=False)
+    cards = [m["meta"]["mode"] for m in st2.store.messages(rid) if m["kind"] == "mode"]
+    assert cards[0]["status"] == "stopped"
+    assert cards[1]["status"] == st2.store.get_coding_task("t1", include_diff=False)["status"] == "cancelled"
+    assert st2.store.find_mode_card(rid, "t1") is not None
+    st2.store.close()

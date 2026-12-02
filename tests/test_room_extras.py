@@ -36,3 +36,11 @@ def test_rename_autotitle_search_export(tmp_path):
         ex = client.get(f"/api/rooms/{rid}/export")
         assert ex.status_code == 200 and "attachment" in ex.headers["content-disposition"]
         assert ex.text.startswith("# 架构 讨论") and "### 你" in ex.text and "### Claude" in ex.text
+
+
+def test_static_assets_revalidate(tmp_path):
+    client, _ = make_client(tmp_path)
+    with client:
+        r = client.get("/assets/icons.svg")
+        assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache"
+        assert 'id="download"' in r.text

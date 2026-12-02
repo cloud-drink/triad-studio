@@ -1575,8 +1575,6 @@ class RoomRuntime:
                 "kind": "coding", "coding_mode": mode, "origin": sender,
                 "agents": info.get("agents") or agents, "rounds": info.get("rounds", rounds),
                 "task_id": info.get("id"), "reason": reason, "status": "queued"}})
-            if info.get("id"):
-                coding.bind_mode_card(info["id"], card["id"])
             self.publish(type="mode", mode=f"coding:{mode}", origin=sender, message_id=card["id"])
             return {"ok": True, "mode": "coding", "coding_mode": mode, "task_id": info.get("id"),
                     "agents": info.get("agents"),

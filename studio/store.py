@@ -280,6 +280,7 @@ class Store:
                      float(m.get("created") or created), status,
                      json.dumps(m.get("meta") or {}, ensure_ascii=False)))
                 id_map.append((int(m.get("id") or 0), cur.lastrowid))
+            self._settle_mode_cards(rid)
             for agent, st in (data.get("agent_state") or {}).items():
                 if agent not in AGENTS or not isinstance(st, dict):
                     continue
@@ -388,8 +389,38 @@ class Store:
                 "UPDATE coding_tasks SET status=?, error=COALESCE(error, ?), updated=? WHERE id=?",
                 ("awaiting_review" if has_ready else "cancelled",
                  None if has_ready else "工作室上次退出时任务中断", now, row["id"]))
+        self._settle_mode_cards()
         self.db.commit()
         return n
+
+    def _settle_mode_cards(self, room_id: int | None = None) -> None:
+        """收尾停在「即将开始 / 进行中」的模式切换卡片（崩溃、退出或从回收站恢复后）：
+        写代码卡片对齐任务的真实状态，讨论卡片标为已停止。调用方负责提交事务。"""
+        sql = ("SELECT id, meta FROM messages WHERE kind='mode' AND "
+               "json_extract(meta, '$.mode.status') IN ('queued','pending','running','merging')")
+        args: tuple = ()
+        if room_id is not None:
+            sql += " AND room_id=?"
+            args = (room_id,)
+        for row in self.db.execute(sql, args).fetchall():
+            meta = json.loads(row["meta"] or "{}")
+            mode = meta.get("mode") or {}
+            status = "stopped"
+            if mode.get("task_id"):
+                t = self.db.execute("SELECT status FROM coding_tasks WHERE id=?", (mode["task_id"],)).fetchone()
+                status = t["status"] if t else "cancelled"
+                if status in ("queued", "pending", "running", "merging"):
+                    continue
+            meta["mode"] = {**mode, "status": status}
+            self.db.execute("UPDATE messages SET meta=? WHERE id=?",
+                            (json.dumps(meta, ensure_ascii=False), row["id"]))
+
+    @_locked
+    def find_mode_card(self, room_id: int, task_id: str) -> int | None:
+        row = self.db.execute(
+            "SELECT id FROM messages WHERE room_id=? AND kind='mode' AND json_extract(meta, '$.mode.task_id')=? "
+            "ORDER BY id DESC LIMIT 1", (room_id, task_id)).fetchone()
+        return row["id"] if row else None
 
     @_locked
     def messages(self, room_id: int, after: int = 0, limit: int = 1000, before: int = 0) -> list[dict]:

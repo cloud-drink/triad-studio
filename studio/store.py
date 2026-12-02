@@ -174,6 +174,39 @@ class Store:
         return [self._room_dict(r) for r in rows]
 
     @_locked
+    def rename_room(self, room_id: int, name: str) -> dict | None:
+        self.db.execute("UPDATE rooms SET name=? WHERE id=?", (name, room_id))
+        self.db.commit()
+        return self.get_room(room_id)
+
+    @_locked
+    def all_messages(self, room_id: int) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM messages WHERE room_id=? ORDER BY id", (room_id,)).fetchall()
+        return [_msg(r) for r in rows]
+
+    @_locked
+    def search_messages(self, query: str, room_id: int | None = None, limit: int = 50) -> list[dict]:
+        """在对话、跨端消息与模式卡片里做大小写不敏感的子串搜索（新的在前）。"""
+        q = (query or "").strip()
+        if not q:
+            return []
+        pat = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql = ("SELECT m.*, r.name AS room_name FROM messages m JOIN rooms r ON r.id = m.room_id "
+               "WHERE m.kind IN ('chat','bus','mode') AND m.status='done' AND m.content LIKE ? ESCAPE '\\'")
+        args: list = [pat]
+        if room_id is not None:
+            sql += " AND m.room_id=?"
+            args.append(room_id)
+        sql += " ORDER BY m.id DESC LIMIT ?"
+        args.append(max(1, min(200, int(limit))))
+        out = []
+        for row in self.db.execute(sql, args).fetchall():
+            d = _msg(row)
+            d["room_name"] = row["room_name"]
+            out.append(d)
+        return out
+
+    @_locked
     def get_room_native_memory(self, room_id: int) -> dict:
         row = self.db.execute("SELECT native_memory_json FROM rooms WHERE id=?", (room_id,)).fetchone()
         if not row:

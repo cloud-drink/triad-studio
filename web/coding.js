@@ -1271,5 +1271,10 @@ const CodingUI = (() => {
     }
   }
 
-  return { openModal, renderView, refreshBadgeAndRoomCard, onTaskEvent, renderDiff };
+  function openTask(id) {
+    selectedTaskId = id;
+    showView("coding");
+  }
+
+  return { openModal, renderView, refreshBadgeAndRoomCard, onTaskEvent, renderDiff, openTask };
 })();

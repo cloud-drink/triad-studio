@@ -356,7 +356,23 @@ def _publish_task(studio, room_id: int, task_id: str) -> dict | None:
     task = studio.store.get_coding_task(task_id, include_diff=False)
     if task:
         studio.hub.publish(room_id, {"type": "coding_update", "task": task})
+        card = _mode_cards.get(task_id)
+        if card is not None:
+            rt = getattr(studio, "rooms", {}).get(room_id)
+            if rt is not None and card.get("status") != task.get("status"):
+                card["status"] = task.get("status")
+                rt._update_mode_card(card["msg_id"], status=task.get("status"))
+            if task.get("status") in ("completed", "cancelled", "error", "failed", "merged", "discarded"):
+                _mode_cards.pop(task_id, None)
     return task
+
+
+# 由 AI 自动发起的协作写代码任务 -> 讨论室里对应的模式切换卡片（用于同步卡片状态）
+_mode_cards: dict[str, dict] = {}
+
+
+def bind_mode_card(task_id: str, msg_id: int) -> None:
+    _mode_cards[task_id] = {"msg_id": msg_id, "status": None}
 
 
 def _synthesize_parallel_title(picked: list[str], agent_prompts: dict[str, str]) -> str:

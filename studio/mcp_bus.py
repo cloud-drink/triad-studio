@@ -24,6 +24,19 @@ DESKTOP_SOCK = Path.home() / ".ai-studio" / "desktop-bus.sock"
 STUDIO_SOCK = Path.home() / ".ai-studio" / "studio-bus.sock"
 
 
+SCOPE_INSTRUCTIONS = {
+    "studio": (
+        "AI 脑力工作室讨论室内部协作总线。send_message 给同伴发精简要点（大段内容用 refs 给路径）；"
+        "read_message / read_conclusion 按需回看；start_discussion / start_coding 由你自主把自由对话"
+        "切换为结构化讨论或多人协作写代码，切换后简短告知用户并结束本轮。"
+    ),
+    "desktop": (
+        "本机外部桌面/终端 AI 会话之间的协作总线（与工作室讨论室隔离）。"
+        "read_message 拉取未读，send_message 回复（带 reply_to 锁定原会话）。"
+    ),
+}
+
+
 def _tools_for(scope: str) -> list[dict[str, Any]]:
     if scope == "studio":
         return [
@@ -81,6 +94,60 @@ def _tools_for(scope: str) -> list[dict[str, Any]]:
                         "msg_id": {"type": "string", "description": "可选：消息 ID（数字或 bus-xxx）；省略则返回最近消息摘要。"},
                         "recent": {"type": "integer", "description": "可选：返回最近几条消息摘要（1-15，默认 5）。"},
                     },
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "start_discussion",
+                "description": (
+                    "把当前自由对话切换为「结构化讨论」：多位 AI 先独立提案、再多轮互评，最后整理结论存档。"
+                    "适合开放性、需要多方观点权衡的问题（方案选型、架构取舍、设计评审等）。"
+                    "调用后请用一两句话告诉用户已发起讨论并结束本轮；讨论会在你本轮结束后自动开始。"
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "讨论议题（提炼用户诉求，写清目标与约束）。"},
+                        "agents": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["claude", "codex", "antigravity"]},
+                            "description": "可选：参与的 AI（至少 2 位），默认三位全员。",
+                        },
+                        "rounds": {"type": "integer", "description": "可选：最多轮数 1-5，默认按设置。"},
+                        "reason": {"type": "string", "description": "可选：一句话说明为何切换到讨论（展示给用户）。"},
+                    },
+                    "required": ["question"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "start_coding",
+                "description": (
+                    "把当前自由对话切换为「协作写代码」：由工作室编排多位 AI 分工改代码并审阅合并。"
+                    "mode=serial 串行流水线（编写→评审→修改）；leader 领导模式（leader 统筹派活、成员执行、验收汇报）；"
+                    "parallel 并行（每位 AI 在独立 git worktree 各做一份，用户择优合并，需 Git 仓库）。"
+                    "仅在任务较大或明显受益于多人协作时调用；小改动请直接自己完成。调用后简短告知用户分工并结束本轮。"
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": {"type": "string", "description": "写代码总任务（写清目标、范围、验收标准）。"},
+                        "mode": {"type": "string", "enum": ["serial", "leader", "parallel"], "description": "协作模式，默认 serial。"},
+                        "agents": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["claude", "codex", "antigravity"]},
+                            "description": "可选：参与的 AI，默认全员；serial 模式第一位为主写。",
+                        },
+                        "leader": {"type": "string", "enum": ["claude", "codex", "antigravity"], "description": "可选：leader 模式的总负责人。"},
+                        "agent_tasks": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": "可选：parallel 模式下按 AI 分配的独立子任务，如 {\"codex\": \"写后端\"}。",
+                        },
+                        "rounds": {"type": "integer", "description": "可选：最多轮数 1-5。"},
+                        "reason": {"type": "string", "description": "可选：一句话说明分工理由（展示给用户）。"},
+                    },
+                    "required": ["task"],
                     "additionalProperties": False,
                 },
             },
@@ -300,6 +367,7 @@ def serve_stdio(
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
+                    "instructions": SCOPE_INSTRUCTIONS.get(scope, ""),
                 },
             }, framing)
         elif method == "ping":

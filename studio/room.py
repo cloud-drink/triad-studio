@@ -35,6 +35,25 @@ DELTA_CHAR_BUDGET = 12000  # 一次增量里聊天消息的字数上限，超出
 DELTA_MAX_ROWS = 300
 
 
+DEFAULT_ROOM_NAME = "新讨论室"
+
+
+def auto_title(text: str, limit: int = 18) -> str:
+    """新讨论室按第一条用户消息自动命名：跳过 / 命令与 @ 点名，取首行前若干字。"""
+    t = (text or "").strip()
+    if not t or t.startswith("/"):
+        return ""
+    t = re.sub(r"(?:^|\s)@(?:[A-Za-z]+|全部)(?=\s|$)", " ", t)
+    first = " ".join(t.splitlines()[0].split()) if t.strip() else ""
+    first = first.strip(" ，。,.!?！？")
+    if not first:
+        return ""
+    return first if len(first) <= limit else first[:limit].rstrip() + "…"
+
+
+MODE_LABELS = {"chat": "自由对话", "discussion": "结构化讨论", "coding": "协作写代码"}
+
+
 class _Stopped(Exception):
     """回合还没发出输入就被停止。"""
 
@@ -628,7 +647,42 @@ class RoomRuntime:
              meta: dict | None = None) -> dict:
         msg = self.s.store.add_message(self.id, author, kind, content, status=status, meta=meta)
         self.publish(type="message", message=msg)
+        if author == "user" and kind == "chat" and self.name == DEFAULT_ROOM_NAME:
+            title = auto_title(content)
+            if title:
+                self.rename(title)
         return msg
+
+    def rename(self, name: str) -> dict:
+        room = self.s.store.rename_room(self.id, name)
+        self.name = name
+        self.publish(type="room_renamed", room_id=self.id, name=name)
+        return room
+
+    def export_markdown(self) -> str:
+        """把整个讨论室导出为 Markdown（对话、跨端传话、模式切换与轮次分隔），流式中的空行不导出。"""
+        import datetime as _dt
+        lines = [f"# {self.name}", ""]
+        for m in self.s.store.all_messages(self.id):
+            if m["status"] != "done" or not (m["content"] or "").strip():
+                continue
+            ts = _dt.datetime.fromtimestamp(m["created"]).strftime("%Y-%m-%d %H:%M")
+            who = "你" if m["author"] == "user" else DISPLAY.get(m["author"], m["author"])
+            if m["kind"] == "chat":
+                lines += [f"### {who} · {ts}", "", m["content"].strip(), ""]
+            elif m["kind"] == "bus":
+                f = (m.get("meta") or {}).get("flight") or {}
+                to = DISPLAY.get(f.get("to_agent", ""), f.get("to_agent", "同伴"))
+                lines += [f"> ✈ {who} → {to}：{m['content'].strip()}", ""]
+            elif m["kind"] == "mode":
+                mm = (m.get("meta") or {}).get("mode") or {}
+                label = MODE_LABELS.get(mm.get("kind", ""), "协作")
+                lines += [f"> ⇢ {who} 切换到「{label}」：{m['content'].strip()}", ""]
+            elif m["kind"] == "round":
+                lines += [f"---", f"**{m['content'].strip('─ ').strip()}**", ""]
+            elif m["kind"] == "system":
+                lines += [f"> {m['content'].strip()}", ""]
+        return "\n".join(lines).rstrip() + "\n"
 
     def _finish_slot(self, slot_id: int, agent: str, clean: str, error: str | None,
                      stopped: bool, memory: list[dict] | None = None,
@@ -788,7 +842,8 @@ class RoomRuntime:
                 self.s.store.update_room_native_memory(self.id, sent=sent)
 
     def status(self) -> dict:
-        return {"discussion": self.discussion is not None,
+        return {"mode": self.current_mode(),
+                "discussion": self.discussion is not None,
                 "coding": self.coding is not None,
                 "busy": [a for a in AGENTS if a in self.active]}
 
@@ -976,9 +1031,10 @@ class RoomRuntime:
         parts = []
         if first or not st["session_id"]:
             cfg = self.settings()
+            lead = cfg.get("default_agent") if cfg.get("default_agent") in AGENTS else "claude"
             parts.append(prompts.preamble(agent, self.name, "",
                                           cfg["web_search"], cfg.get("permission_mode", "read-only"),
-                                          native_memory=native_text))
+                                          native_memory=native_text, lead=agent == lead))
             if native_sig:
                 sent_sig = native_sig
         else:
@@ -1386,15 +1442,7 @@ class RoomRuntime:
                 return
             # 等锁期间就算“讨论中”：这时发来的消息作为插话
             self.discussion = state = DiscussionState(question, rounds, start_id=msg["id"])
-            try:
-                async with self.lock:
-                    if self._gen() != gen:  # 排队时被停止
-                        return
-                    self.cancelled = False
-                    await run_discussion(self, question, rounds, state)
-            finally:
-                if self.discussion is state:
-                    self.discussion = None
+            await self._run_discussion_state(state, gen)
             return
         from . import coding, worktree
         parsed_code = coding.parse_coding_command(text)
@@ -1424,6 +1472,116 @@ class RoomRuntime:
             while queue and not self.cancelled:
                 agent = queue.pop(0)
                 await self.run_turn(agent)
+
+    def _update_mode_card(self, msg_id: int | None, **fields) -> None:
+        """更新由 AI 自动发起的模式切换卡片状态（queued → running → done / stopped）。"""
+        if not msg_id:
+            return
+        m = self.s.store.get_message(msg_id)
+        if not m or m.get("kind") != "mode":
+            return
+        meta = dict(m.get("meta") or {})
+        meta["mode"] = {**(meta.get("mode") or {}), **fields}
+        m = self.s.store.update_message(msg_id, meta=meta)
+        if m:
+            self.publish(type="message_update", message=m)
+
+    async def _run_discussion_state(self, state, gen) -> None:
+        from .discussion import run_discussion
+        card = state.start_id if state.origin != "user" else None
+        result = None
+        try:
+            async with self.lock:
+                if self._gen() != gen:  # 排队时被停止
+                    return
+                self.cancelled = False
+                self._update_mode_card(card, status="running")
+                result = await run_discussion(self, state.question, state.rounds, state)
+        finally:
+            if self.discussion is state:
+                self.discussion = None
+            self._update_mode_card(card, status="done" if result else "stopped",
+                                   conclusion=result.name if result else None)
+
+    def current_mode(self) -> str:
+        if self.discussion is not None:
+            return "discussion"
+        if self.coding is not None:
+            return f"coding:{getattr(self.coding, 'mode', '')}".rstrip(":")
+        return "chat"
+
+    async def request_mode(self, sender: str, kind: str, args: dict) -> dict:
+        """自由对话中由 AI（通常是主理 AI）通过 triad_bus 工具自主切换协作模式。
+        不自建意图识别：是否切换完全交给 CLI 自身的推理与工具调用；这里只做校验、落卡片与排队。
+        新模式在当前回合结束、讨论室锁释放后自动开始。"""
+        from . import coding, worktree
+        from .discussion import DiscussionState
+        if self.deleted or self.s.closed:
+            return {"ok": False, "error": "讨论室已删除或工作室已关闭"}
+        if self.discussion is not None or self.coding is not None:
+            return {"ok": False, "error": f"当前已在「{MODE_LABELS.get(self.current_mode().split(':')[0], '协作')}」中，不能再切换模式；请直接回复。"}
+        raw_agents = args.get("agents") or []
+        agents: list[str] = []
+        for x in raw_agents if isinstance(raw_agents, list) else []:
+            a = {"agy": "antigravity", "gemini": "antigravity"}.get(str(x).strip().lower(), str(x).strip().lower())
+            if a in AGENTS and a not in agents:
+                agents.append(a)
+        gen = self._gen()
+        reason = str(args.get("reason") or "").strip()[:300]
+        if kind == "discussion":
+            question = str(args.get("question") or "").strip()
+            if not question:
+                return {"ok": False, "error": "question 不能为空"}
+            members = agents or list(AGENTS)
+            if len(members) < 2:
+                return {"ok": False, "error": "结构化讨论至少需要 2 位 AI 参与"}
+            try:
+                rounds = int(args.get("rounds") or self.settings()["discussion_rounds"])
+            except (TypeError, ValueError):
+                rounds = int(self.settings()["discussion_rounds"])
+            rounds = max(1, min(5, rounds))
+            card = self.post(sender, "mode", question, meta={"mode": {
+                "kind": "discussion", "origin": sender, "agents": members, "rounds": rounds,
+                "reason": reason, "status": "queued"}})
+            state = DiscussionState(question, rounds, start_id=card["id"], agents=members, origin=sender)
+            self.discussion = state
+            self.publish(type="mode", mode="discussion", origin=sender, message_id=card["id"])
+            self.s.spawn(self._run_discussion_state(state, gen), room_id=self.id)
+            return {"ok": True, "mode": "discussion", "agents": members, "rounds": rounds,
+                    "note": "讨论将在你本轮回复结束后自动开始；请用一两句话告诉用户你发起了讨论，然后结束本轮。"}
+        if kind == "coding":
+            task = str(args.get("task") or "").strip()
+            mode = str(args.get("mode") or "serial").strip().lower()
+            mode = {"lead": "leader", "领导": "leader", "并行": "parallel", "串行": "serial"}.get(mode, mode)
+            if mode not in ("serial", "leader", "parallel"):
+                return {"ok": False, "error": "mode 只能是 serial / leader / parallel"}
+            sub = args.get("agent_tasks") if isinstance(args.get("agent_tasks"), dict) else {}
+            agent_prompts = {k: str(v) for k, v in sub.items() if k in AGENTS and str(v).strip()}
+            leader = str(args.get("leader") or "").strip().lower() or None
+            if mode == "leader" and leader in AGENTS:
+                agents = [leader] + [a for a in (agents or list(AGENTS)) if a != leader]
+            try:
+                rounds = int(args.get("rounds") or (3 if mode == "leader" else 2))
+            except (TypeError, ValueError):
+                rounds = 2
+            try:
+                info = await coding.start_coding_task(
+                    self, mode, task, agents or None, rounds,
+                    agent_prompts=agent_prompts or None,
+                    leader=leader if leader in AGENTS else None)
+            except (ValueError, worktree.GitError) as e:
+                return {"ok": False, "error": f"无法启动协作写代码：{e}"}
+            card = self.post(sender, "mode", info.get("prompt") or task, meta={"mode": {
+                "kind": "coding", "coding_mode": mode, "origin": sender,
+                "agents": info.get("agents") or agents, "rounds": info.get("rounds", rounds),
+                "task_id": info.get("id"), "reason": reason, "status": "queued"}})
+            if info.get("id"):
+                coding.bind_mode_card(info["id"], card["id"])
+            self.publish(type="mode", mode=f"coding:{mode}", origin=sender, message_id=card["id"])
+            return {"ok": True, "mode": "coding", "coding_mode": mode, "task_id": info.get("id"),
+                    "agents": info.get("agents"),
+                    "note": "协作写代码任务已排队，将在你本轮回复结束后自动开始；请简短告诉用户分工安排，然后结束本轮。"}
+        return {"ok": False, "error": f"不支持的模式：{kind}"}
 
     # 控制
     async def stop(self) -> None:

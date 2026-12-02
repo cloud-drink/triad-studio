@@ -1629,6 +1629,11 @@ function renderProjectsTree() {
             if (proj.path !== workspace) switchWorkspace(proj.path, r.id);
             else openRoom(r.id);
           };
+          open.ondblclick = (e) => {
+            if (proj.path !== workspace) return;
+            e.preventDefault();
+            startRename(open.querySelector(".project-room-title"), r.id, r.name);
+          };
 
           const del = el("button", "room-del icon-button");
           del.type = "button";
@@ -1910,6 +1915,7 @@ async function openRoom(id) {
   showView("chat");
   if (ws) { ws.onclose = null; ws.close(); }
   connectWs(id, tok);  // 先连 WebSocket 再拉最近一屏历史，按消息 id 去重
+  restoreDraft();
   CodingUI.refreshBadgeAndRoomCard();
   refreshRoomNativeMemory(tok);
   // 打开讨论室时按配置静默预热默认主理 AI（已存活则仅刷新活跃时间）
@@ -2307,6 +2313,8 @@ function buildMessage(m) {
   } else if (m.kind === "bus") {
     const f = meta.flight || { from_agent: m.author, summary: m.content, status: "delivered", scope: "studio" };
     d = typeof WorkbenchUI !== "undefined" ? WorkbenchUI.buildBusFlightCard(f) : el("div", "sys", m.content);
+  } else if (m.kind === "mode") {
+    d = buildModeCard(m);
   } else if (m.kind === "memory") {
     let r = null;
     try { r = JSON.parse(m.content); } catch { /* 非 JSON：按提示显示 */ }
@@ -2343,6 +2351,85 @@ function buildMessage(m) {
   d.dataset.id = m.id;
   applyActivity(d, meta.activity);
   return d;
+}
+
+// 主理 AI 在自由对话中自主切换协作模式（结构化讨论 / 协作写代码）时的过场卡片
+const MODE_STATUS = {
+  queued: ["即将开始", "warm"], pending: ["即将开始", "warm"], running: ["进行中", "active"],
+  merging: ["合并中", "active"], awaiting_review: ["待你审阅", "warm"], ready: ["待你审阅", "warm"],
+  done: ["已完成", "ok"], completed: ["已完成", "ok"], merged: ["已合并", "ok"],
+  stopped: ["已停止", "muted"], cancelled: ["已取消", "muted"], discarded: ["已放弃", "muted"],
+  error: ["出错", "danger"], failed: ["失败", "danger"],
+};
+const CODING_MODE_LABEL = { serial: "串行流水线", leader: "领导模式", parallel: "并行分支" };
+
+function buildModeCard(m) {
+  const info = m.meta?.mode || {};
+  const kind = info.kind === "coding" ? "coding" : "discussion";
+  const status = info.status || "queued";
+  const card = el("div", "mode-card");
+  card.dataset.kind = kind;
+  card.dataset.status = status;
+  if (info.task_id) card.dataset.taskId = info.task_id;
+  card.setAttribute("role", "status");
+
+  const head = el("div", "mode-card-head");
+  const origin = AGENT_IDS.includes(info.origin) ? info.origin : m.author;
+  if (AGENT_IDS.includes(origin)) head.appendChild(agentAvatar(origin));
+  const label = kind === "coding" ? `协作写代码 · ${CODING_MODE_LABEL[info.coding_mode] || "串行流水线"}` : "结构化讨论";
+  const line = el("span", "mode-card-line");
+  line.append(el("span", "mode-card-who", `${NAMES[origin] || origin} 切换到`), el("strong", "mode-card-kind", label));
+  head.appendChild(line);
+  const [stLabel, tone] = MODE_STATUS[status] || [status, "muted"];
+  const pill = el("span", "mode-card-pill", stLabel);
+  pill.dataset.tone = tone;
+  head.appendChild(pill);
+
+  const title = el("div", "mode-card-title", m.content);
+  card.append(head, title);
+  if (info.reason) card.appendChild(el("div", "mode-card-reason", info.reason));
+
+  const foot = el("div", "mode-card-foot");
+  const roster = el("div", "mode-card-roster");
+  (info.agents || []).forEach((a, i) => {
+    if (!AGENT_IDS.includes(a)) return;
+    const chip = el("span", "mode-card-member");
+    chip.style.setProperty("--i", String(i));
+    chip.dataset.agent = a;
+    chip.append(agentAvatar(a), el("span", "", NAMES[a] || a));
+    roster.appendChild(chip);
+  });
+  foot.appendChild(roster);
+  const metaTxt = kind === "coding" ? (info.rounds ? `最多 ${info.rounds} 轮` : "") : (info.rounds ? `最多 ${info.rounds} 轮互评` : "");
+  if (metaTxt) foot.appendChild(el("span", "mode-card-meta", metaTxt));
+  if (kind === "discussion" && info.conclusion) {
+    const btn = el("button", "mode-card-action", "查看结论");
+    btn.type = "button";
+    btn.onclick = () => showConclusion(info.conclusion).catch((e) => showToast(e.message, "error"));
+    foot.appendChild(btn);
+  } else if (kind === "coding" && info.task_id && typeof CodingUI?.openTask === "function") {
+    const btn = el("button", "mode-card-action", "打开协作面板");
+    btn.type = "button";
+    btn.onclick = () => CodingUI.openTask(info.task_id);
+    foot.appendChild(btn);
+  }
+  card.appendChild(foot);
+  card.appendChild(el("span", "mode-card-sheen"));
+  return card;
+}
+
+// 新的模式开始时，让被召集的 AI 在左侧参与者面板依次亮起
+function summonAgents(agents) {
+  (agents || []).forEach((a, i) => {
+    const row = $(`#agents-bar [data-agent="${a}"]`);
+    if (!row) return;
+    setTimeout(() => {
+      row.classList.remove("is-summoned");
+      void row.offsetWidth;
+      row.classList.add("is-summoned");
+      setTimeout(() => row.classList.remove("is-summoned"), 1700);
+    }, i * 140);
+  });
 }
 
 // 根据当前布局模式（stream 单列 / columns 三列并排）对连续多位不同 AI 回复分组或还原，保留原 DOM 与滚动状态
@@ -2435,7 +2522,7 @@ function renderMessage(m, live = false, { preserveScroll = false, deferLayout = 
   const old = msgEls.get(m.id);
   if (old) {
     // 跨端总线卡片状态变化（queued -> processing -> delivered / replied）允许原位刷新
-    if (m.kind === "bus") {
+    if (m.kind === "bus" || m.kind === "mode") {
       const d = buildMessage(m);
       old.replaceWith(d);
       msgEls.set(m.id, d);
@@ -2464,6 +2551,12 @@ function renderMessage(m, live = false, { preserveScroll = false, deferLayout = 
   } else {
     const d = buildMessage(m);
     if (live && m.kind === "chat") d.classList.add("arriving");
+    if (live && (m.kind === "bus" || m.kind === "mode")) d.classList.add("arriving");
+    if (live && m.kind === "bus" && typeof WorkbenchUI?.animateHandoff === "function") {
+      const f = m.meta?.flight || {};
+      WorkbenchUI.animateHandoff(f.from_agent || m.author, f.to_agent);
+    }
+    if (live && m.kind === "mode") summonAgents(m.meta?.mode?.agents);
     let next = null;
     if (m.id < lastId) for (const [id, e] of msgEls) if (id > m.id && (!next || id < +next.dataset.id)) next = e;
     const anchor = next && next.parentElement !== box ? next.parentElement : next;
@@ -2489,6 +2582,11 @@ function onEvent(ev) {
     catchUp(roomTok).catch(() => {});
   } else if (ev.type === "workspace_changed") {
     resetWorkspace(ev.workspace);
+  } else if (ev.type === "room_renamed") {
+    const r = roomList.find((x) => x.id === ev.room_id);
+    if (r) r.name = ev.name;
+    updateHeading();
+    loadProjectsTree({ autoOpen: false }).catch(() => {});
   } else if (ev.type === "room_deleted") {
     // 讨论室被删除（可能是别的标签页删的）：离开它并刷新列表
     if (ev.room_id === currentRoom) closeRoom();
@@ -2508,6 +2606,7 @@ function onEvent(ev) {
     if (ev.task && ev.task.room_id === currentRoom) {
       codingRunning = ev.task.status === "running";
       updateHint();
+      updateHeading();
     }
     CodingUI.onTaskEvent(ev.task);
     refreshInspectorSummary();
@@ -2554,15 +2653,15 @@ async function send() {
   const input = $("#input");
   const text = input.value.trim(); if (!text || !currentRoom) return;
   const tok = roomTok;
-  input.value = ""; autoSizeInput(); updateHint();
+  input.value = ""; autoSizeInput(); updateHint(); clearDraft();
   try { await api(`/api/rooms/${currentRoom}/messages`, { method: "POST", body: { text } }); }
   catch (err) {
-    if (tok === roomTok && !input.value) { input.value = text; autoSizeInput(); updateHint(); }
+    if (tok === roomTok && !input.value) { input.value = text; autoSizeInput(); updateHint(); saveDraft(); }
     showToast("发送失败：" + err.message, "error");
   }
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); send(); };
-const autocomplete = attachAutocomplete($("#input"), { onSubmit: send, onChange: () => { autoSizeInput(); updateHint(); } });
+const autocomplete = attachAutocomplete($("#input"), { onSubmit: send, onChange: () => { autoSizeInput(); updateHint(); saveDraft(); } });
 if ($("#composer-plus")) {
   $("#composer-plus").onclick = (event) => {
     const btn = event.currentTarget;
@@ -2733,9 +2832,175 @@ function updateHint() {
     return;
   }
   const lead = NAMES[settings.default_agent || "claude"] || "Claude";
-  hint.textContent = to ? `将发给：${to}` : `默认主理：${lead}（需协作时 AI 通过 MCP 自主传话）`;
+  hint.textContent = to ? `将发给：${to}` : `自由对话 · ${lead} 主理：自动判断直接回答、派给同伴、发起讨论或分工写代码`;
 }
-$("#input").addEventListener("input", () => { autoSizeInput(); updateHint(); });
+$("#input").addEventListener("input", () => { autoSizeInput(); updateHint(); saveDraft(); });
+
+// ---- 每个讨论室独立保存未发送的草稿（localStorage，按工作区 + 讨论室区分）----
+function draftKey(id = currentRoom) { return `studio-draft:${workspace || ""}:${id}`; }
+let draftTimer = 0;
+function saveDraft() {
+  if (!currentRoom) return;
+  clearTimeout(draftTimer);
+  const key = draftKey(), val = $("#input").value;
+  draftTimer = setTimeout(() => {
+    try { val.trim() ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch {}
+  }, 250);
+}
+function restoreDraft() {
+  let val = "";
+  try { val = localStorage.getItem(draftKey()) || ""; } catch {}
+  $("#input").value = val;
+  autoSizeInput();
+  updateHint();
+}
+function clearDraft() {
+  clearTimeout(draftTimer);
+  try { localStorage.removeItem(draftKey()); } catch {}
+}
+
+// ---- 讨论室重命名（双击左侧房间名或顶栏标题）----
+function startRename(target, id, current) {
+  if (!target || target.querySelector("input")) return;
+  const input = el("input", "rename-input");
+  input.value = current;
+  input.maxLength = 60;
+  input.setAttribute("aria-label", "讨论室名称");
+  const restore = target.textContent;
+  target.replaceChildren(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    target.textContent = restore;
+    if (!commit || !name || name === current) return;
+    try {
+      await api(`/api/rooms/${id}`, { method: "PATCH", body: { name } });
+      const r = roomList.find((x) => x.id === id);
+      if (r) r.name = name;
+      target.textContent = name;
+      updateHeading();
+      loadProjectsTree({ autoOpen: false }).catch(() => {});
+    } catch (err) { showToast("重命名失败：" + err.message, "error"); }
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    e.stopPropagation();
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.onblur = () => finish(true);
+}
+$("#page-title").ondblclick = () => {
+  const room = roomList.find((r) => r.id === currentRoom);
+  if ($("main").dataset.view === "chat" && room) startRename($("#page-title"), room.id, room.name);
+};
+$("#page-title").title = "双击重命名";
+
+// ---- 导出当前讨论室为 Markdown ----
+$("#export-room").onclick = async () => {
+  if (!currentRoom) { showToast("先打开一个讨论室", "info"); return; }
+  try {
+    const r = await fetch(`/api/rooms/${currentRoom}/export`, { headers: { "X-Studio": "1" } });
+    if (!r.ok) throw new Error(r.statusText);
+    const blob = await r.blob();
+    const room = roomList.find((x) => x.id === currentRoom);
+    const a = el("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(room?.name || "讨论室").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    showToast("已导出 Markdown", "success");
+  } catch (err) { showToast("导出失败：" + err.message, "error"); }
+};
+
+// ---- 全局消息搜索（⌘K / Ctrl+K）----
+let searchTimer = 0, searchSeq = 0, searchSel = -1;
+function openSearch() {
+  const dlg = $("#search-dialog");
+  if (dlg.open) return;
+  dlg.showModal();
+  $("#search-input").select();
+  runSearch();
+}
+function renderSearch(results, q) {
+  const list = $("#search-results");
+  list.replaceChildren();
+  searchSel = results.length ? 0 : -1;
+  if (!q.trim()) { list.appendChild(el("li", "search-empty", "输入关键词搜索全部讨论室")); return; }
+  if (!results.length) { list.appendChild(el("li", "search-empty", "没有找到相关消息")); return; }
+  results.forEach((r, i) => {
+    const li = el("li", "search-hit");
+    li.setAttribute("role", "option");
+    li.dataset.index = String(i);
+    if (i === 0) li.setAttribute("aria-selected", "true");
+    const head = el("div", "search-hit-head");
+    if (AGENT_IDS.includes(r.author)) head.appendChild(agentAvatar(r.author));
+    head.append(el("span", "search-hit-who", r.author === "user" ? "你" : NAMES[r.author] || r.author),
+      el("span", "search-hit-room", r.room_name),
+      el("time", "search-hit-time", new Date(r.created * 1000).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })));
+    const snip = el("div", "search-hit-snippet");
+    const idx = r.snippet.toLowerCase().indexOf(q.trim().toLowerCase());
+    if (idx >= 0) {
+      snip.append(r.snippet.slice(0, idx), el("mark", "", r.snippet.slice(idx, idx + q.trim().length)), r.snippet.slice(idx + q.trim().length));
+    } else snip.textContent = r.snippet;
+    li.append(head, snip);
+    li.onclick = () => jumpToMessage(r.room_id, r.id);
+    list.appendChild(li);
+  });
+}
+function runSearch() {
+  clearTimeout(searchTimer);
+  const q = $("#search-input").value;
+  searchTimer = setTimeout(async () => {
+    const seq = ++searchSeq;
+    try {
+      const d = q.trim() ? await api(`/api/search?q=${encodeURIComponent(q.trim())}&limit=40`) : { results: [] };
+      if (seq === searchSeq) renderSearch(d.results, q);
+    } catch (err) { if (seq === searchSeq) showToast("搜索失败：" + err.message, "error"); }
+  }, 160);
+}
+async function jumpToMessage(roomId, msgId) {
+  $("#search-dialog").close();
+  await openRoom(roomId);
+  let node = msgEls.get(msgId);
+  for (let i = 0; !node && hasMoreHistory && i < 20; i++) {
+    await loadOlderMessages(roomTok).catch(() => {});
+    node = msgEls.get(msgId);
+  }
+  if (!node) { showToast("没有定位到这条消息", "info"); return; }
+  // 刚打开的讨论室还会有补拉/布局把列表贴回底部：等几帧稳定后再定位，并补一次校正
+  const place = () => { if (node.isConnected) node.scrollIntoView({ block: "center", behavior: "auto" }); };
+  await new Promise((r) => setTimeout(r, 120));
+  place();
+  setTimeout(place, 350);
+  node.classList.remove("is-flash");
+  void node.offsetWidth;
+  node.classList.add("is-flash");
+  setTimeout(() => node.classList.remove("is-flash"), 2000);
+}
+$("#search-open").onclick = openSearch;
+$("#search-input").addEventListener("input", runSearch);
+$("#search-input").addEventListener("keydown", (e) => {
+  const hits = [...document.querySelectorAll("#search-results .search-hit")];
+  if (!hits.length) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    searchSel = (searchSel + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
+    hits.forEach((h, i) => h.setAttribute("aria-selected", String(i === searchSel)));
+    hits[searchSel].scrollIntoView({ block: "nearest" });
+  } else if (e.key === "Enter" && searchSel >= 0) {
+    e.preventDefault();
+    hits[searchSel].click();
+  }
+});
+$("#search-dialog").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); }
+});
 
 // 其他页面
 function updateHeading() {
@@ -2744,10 +3009,12 @@ function updateHeading() {
   const title = view === "chat" && room ? room.name : VIEW_NAMES[view];
   const heading = $("#page-title");
   if (heading.textContent !== title) { heading.textContent = title; heading.title = title; }
-  const mode = view === "chat" && room ? (discussing ? "结构化讨论中" : "群聊") : "";
+  const busyMode = discussing ? "结构化讨论中" : codingRunning ? "协作写代码中" : "";
+  const mode = view === "chat" && room ? (busyMode || "自由对话") : "";
   const badge = $("#room-mode");
   if (badge.textContent !== mode) badge.textContent = mode;
-  badge.classList.toggle("live", Boolean(mode && discussing));
+  badge.classList.toggle("live", Boolean(mode && busyMode));
+  badge.dataset.mode = discussing ? "discussion" : codingRunning ? "coding" : "chat";
 }
 
 function updateNavigation() {

@@ -60,7 +60,13 @@ def _strip_mentions(text: str) -> tuple[list[str], str]:
 
 
 def _help_markdown() -> str:
-    lines = ["**工作室 `/` 命令速查**（支持中英文别名）：", ""]
+    lines = [
+        "**自由对话**：无需 @ 或命令，直接说需求即可。主理 AI 会自行判断：直接回答、"
+        "通过 `triad_bus` 派给同伴、发起结构化讨论，或切换为协作写代码（串行 / 领导 / 并行）。"
+        "`@` 点名与下面的 `/` 命令仍可随时使用。",
+        "",
+        "**工作室 `/` 命令速查**（支持中英文别名）：", "",
+    ]
     for item in BUILTIN_COMMANDS:
         alias_txt = f" / {' / '.join(item['aliases'])}" if item["aliases"] else ""
         hint_txt = f" `{item['hint']}`" if item["hint"] else ""

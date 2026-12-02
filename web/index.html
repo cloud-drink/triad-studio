@@ -89,6 +89,14 @@
       </div>
       <div id="resize-left" class="rail-resizer rail-resizer-left" role="separator" aria-orientation="vertical" aria-label="调整左侧边栏宽度（双击恢复默认）" title="拖动调整宽度，双击恢复默认"></div>
     </nav>
+    <dialog id="search-dialog" class="search-dialog" aria-label="搜索消息">
+      <div class="search-box">
+        <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#search"></use></svg>
+        <input id="search-input" type="search" autocomplete="off" placeholder="搜索全部讨论室的对话、传话与模式切换…" aria-label="搜索关键词">
+        <kbd>Esc</kbd>
+      </div>
+      <ol id="search-results" class="search-results" role="listbox" aria-label="搜索结果"></ol>
+    </dialog>
     <main data-view="chat">
       <header id="topbar">
         <div class="page-heading">
@@ -111,6 +119,12 @@
           <button type="button" id="theme-toggle" class="icon-button theme-btn" title="切换主题配色" aria-label="切换主题配色">
             <svg class="icon icon-sun" aria-hidden="true"><use href="assets/icons.svg#sun"></use></svg>
             <svg class="icon icon-moon" aria-hidden="true"><use href="assets/icons.svg#moon"></use></svg>
+          </button>
+          <button type="button" id="search-open" class="icon-button" title="搜索全部讨论室消息（⌘K / Ctrl+K）" aria-label="搜索消息">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#search"></use></svg>
+          </button>
+          <button type="button" id="export-room" class="icon-button" title="导出当前讨论室为 Markdown" aria-label="导出讨论室">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"></use></svg>
           </button>
           <button type="button" id="toggle-right-rail" class="icon-button rail-toggle-btn" title="折叠或展开右侧信息栏" aria-label="折叠或展开右侧信息栏" aria-pressed="false">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#panel-right"></use></svg>
@@ -310,7 +324,7 @@
               <button type="button" id="composer-plus" class="icon-button composer-plus" title="插入 @ 提及、/ 命令或发起协作写代码" aria-label="快捷工具菜单" aria-expanded="false">
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#plus"></use></svg>
               </button>
-              <textarea id="input" rows="1" autocomplete="off" aria-label="消息" placeholder="输入消息，@ 提及 AI 或 / 命令…"></textarea>
+              <textarea id="input" rows="1" autocomplete="off" aria-label="消息" placeholder="直接说需求，AI 会自动分派；也可 @ 点名或 / 命令…"></textarea>
               <div class="composer-inline-actions">
                 <button type="button" id="stop" class="icon-button composer-stop" title="停止当前回复" aria-label="停止当前回复">
                   <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#stop"></use></svg>

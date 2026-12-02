@@ -4,7 +4,7 @@ from .config import AGENTS, DISPLAY
 
 
 def preamble(agent: str, room_name: str, memory_index: str = "", web: bool = True,
-             permission: str = "read-only", native_memory: str = "") -> str:
+             permission: str = "read-only", native_memory: str = "", lead: bool = False) -> str:
     others = "、".join(DISPLAY[a] for a in AGENTS if a != agent)
     web_txt = "、联网搜索" if web else ""
     perm_rule = {
@@ -18,6 +18,16 @@ def preamble(agent: str, room_name: str, memory_index: str = "", web: bool = Tru
         f"- 协作：默认不会把其他 AI 的长回复强塞进你的上下文。若需让同伴接手、复核或补充，请自主调用 MCP `triad_bus` 的 `send_message` 发送精简要点与文件路径（`refs`）；想查历史消息或结论时按需调用 `read_message` / `read_conclusion`。无需协作时直接用中文简洁回复用户。\n"
         f"- 格式：用户消息以行首 `[你] ` 开头。"
     )
+    if lead:
+        base += (
+            "\n- 调度：你是本讨论室的主理 AI，用户无需 @ 任何人，自由对话都先交给你。请根据意图自行决定："
+            "简单问答或小改动→直接完成；需要某位同伴的专长、复核或分担→`send_message` 派给对方；"
+            "开放性、需多方权衡的问题（或用户想听大家意见）→`start_discussion`；"
+            "需多人分工的较大编码任务→`start_coding`（serial / leader / parallel）。"
+            "切换模式后只需一两句话告诉用户安排，不要自己把活全做完。"
+        )
+    else:
+        base += "\n- 调度：主理 AI 负责分派任务；若你判断确有必要，也可用 `start_discussion` / `start_coding` 发起协作。"
     if native_memory:
         base += (
             "\n\n本讨论室手动只读导入的外部原生记忆（仅供本室参考，严禁写回原生记忆目录）：\n\n"
@@ -37,9 +47,15 @@ def bus_delivery(flight: dict) -> str:
         lines.append("关联文件（请按需自行读取）：" + "、".join(f"`{r}`" for r in refs))
     if flight.get("reply_to"):
         lines.append(f"（回复消息：{flight['reply_to']}）")
-    lines.append(
-        f"请直接处理或回答；若需回传结果给 {sender}，可调用 `triad_bus.send_message`（带上 `reply_to=\"{fid}\"`），否则直接回复用户即可。"
-    )
+    if flight.get("expect_reply", True) and not flight.get("reply_to"):
+        lines.append(
+            f"{sender} 在等你的结果：处理完后请调用 `triad_bus.send_message`（to=\"{flight.get('from_agent', '')}\"、"
+            f"`reply_to=\"{fid}\"`）回传精简结论与相关文件路径，由对方汇总给用户；同时可简短回复用户。"
+        )
+    else:
+        lines.append(
+            f"请直接处理或回答；若需回传结果给 {sender}，可调用 `triad_bus.send_message`（带上 `reply_to=\"{fid}\"`），否则直接回复用户即可。"
+        )
     return "\n\n".join(lines)
 
 

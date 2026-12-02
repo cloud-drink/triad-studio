@@ -274,9 +274,11 @@ const WorkbenchUI = (() => {
     const route = el("div", "bus-flight-route");
     if (AGENT_IDS.includes(f.from_agent)) route.appendChild(agentAvatar(f.from_agent));
     route.appendChild(el("span", "bus-flight-actor", f.from_label || NAMES[f.from_agent] || f.from_agent || "AI"));
-    const arrow = el("span", "bus-flight-arrow", "✈");
-    arrow.setAttribute("aria-hidden", "true");
-    route.appendChild(arrow);
+    // 纸飞机沿虚线航道飞行：排队时在起点待命，处理中往返穿梭，送达后落在终点
+    const track = el("span", "bus-flight-track");
+    track.setAttribute("aria-hidden", "true");
+    track.append(el("span", "bus-flight-trail"), el("span", "bus-flight-arrow", "✈"));
+    route.appendChild(track);
     if (AGENT_IDS.includes(f.to_agent)) route.appendChild(agentAvatar(f.to_agent));
     route.appendChild(el("span", "bus-flight-actor", f.to_label || NAMES[f.to_agent] || f.to_agent || "同伴"));
 
@@ -316,6 +318,50 @@ const WorkbenchUI = (() => {
       badges.appendChild(toggle);
     }
     return card;
+  }
+
+  // AI 之间交接时，从发送方参与者头像飞出一架纸飞机，沿弧线落到接收方头像上
+  function animateHandoff(from, to) {
+    if (!from || !to || from === to) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const src = document.querySelector(`#agents-bar [data-agent="${from}"] .agent-avatar`);
+    const dst = document.querySelector(`#agents-bar [data-agent="${to}"] .agent-avatar`);
+    if (!src || !dst) return;
+    const a = src.getBoundingClientRect(), b = dst.getBoundingClientRect();
+    if (!a.width || !b.width) return;
+    const plane = el("span", "handoff-plane", "✈");
+    plane.dataset.from = from;
+    plane.dataset.to = to;
+    document.body.appendChild(plane);
+    const x0 = a.left + a.width / 2, y0 = a.top + a.height / 2;
+    const x1 = b.left + b.width / 2, y1 = b.top + b.height / 2;
+    const bow = Math.max(36, Math.abs(y1 - y0) * 0.6);
+    const frames = [];
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12;
+      const x = x0 + (x1 - x0) * t + Math.sin(Math.PI * t) * bow;
+      const y = y0 + (y1 - y0) * t;
+      const dx = (x1 - x0) + Math.cos(Math.PI * t) * Math.PI * bow, dy = y1 - y0;
+      const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+      frames.push({
+        transform: `translate(${x}px, ${y}px) translate(-50%, -50%) rotate(${ang}deg) scale(${0.7 + Math.sin(Math.PI * t) * 0.5})`,
+        opacity: t < 0.08 ? t / 0.08 : t > 0.9 ? (1 - t) / 0.1 : 1,
+      });
+    }
+    const srcRow = src.closest(".agent-row"), dstRow = dst.closest(".agent-row");
+    srcRow?.classList.add("is-sending");
+    plane.animate(frames, { duration: 900, easing: "cubic-bezier(.45,.05,.35,1)", fill: "forwards" }).finished
+      .catch(() => {})
+      .finally(() => {
+        plane.remove();
+        srcRow?.classList.remove("is-sending");
+        if (dstRow) {
+          dstRow.classList.remove("is-receiving");
+          void dstRow.offsetWidth;
+          dstRow.classList.add("is-receiving");
+          setTimeout(() => dstRow.classList.remove("is-receiving"), 1200);
+        }
+      });
   }
 
   function renderDesktopPeers() {
@@ -521,6 +567,7 @@ const WorkbenchUI = (() => {
     refreshFiles,
     refreshQuotas,
     buildBusFlightCard,
+    animateHandoff,
     renderBusSettingsCard,
   };
 })();

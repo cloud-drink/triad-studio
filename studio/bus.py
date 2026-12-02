@@ -741,6 +741,12 @@ class MessageBus:
             ]
             return {"ok": True, "messages": items}
 
+        if action in ("start_discussion", "start_coding"):
+            kind = "discussion" if action == "start_discussion" else "coding"
+            args = {k: req.get(k) for k in (
+                "question", "task", "mode", "agents", "rounds", "leader", "agent_tasks", "reason")}
+            return await room.request_mode(sender, kind, args)
+
         if action == "read_conclusion":
             from .discussion import conclusion_info, read_conclusion as _read_concl
             name = str(req.get("name") or "").strip()

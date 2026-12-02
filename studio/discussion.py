@@ -21,6 +21,8 @@ class DiscussionState:
     notes: list[str] = field(default_factory=list)
     cancelled: bool = False
     start_id: int = 0  # “/讨论”这条消息的 id；之后的发言靠正文/插话传达，不再进群聊增量
+    agents: list[str] = field(default_factory=list)  # 参与讨论的 AI；空表示全员
+    origin: str = "user"  # user：用户 /讨论 发起；或发起切换的 AI id（主理 AI 自动调度）
 
 
 def parse_verdict(text: str) -> tuple[str | None, str]:
@@ -84,6 +86,7 @@ async def run_discussion(room, question: str, rounds: int,
                          state: DiscussionState | None = None) -> Path | None:
     state = state or DiscussionState(question, rounds, start_id=room.s.store.last_message_id(room.id))
     room.discussion = state
+    members = [a for a in AGENTS if a in (state.agents or AGENTS)] or list(AGENTS)
     latest: dict[str, str] = {}
     verdicts: dict[str, tuple] = {}
     absent: set[str] = set()
@@ -92,15 +95,15 @@ async def run_discussion(room, question: str, rounds: int,
         room.post("system", "round", "── 第 1 轮 · 独立提案 ──")
         upto = room.s.store.last_message_id(room.id)  # 同一轮共用快照，并行回复互不影响
         results = await asyncio.gather(
-            *(room.run_turn(a, prompts.discussion_first(question), upto) for a in AGENTS))
-        for a, r in zip(AGENTS, results):
+            *(room.run_turn(a, prompts.discussion_first(question), upto) for a in members))
+        for a, r in zip(members, results):
             if r:
                 latest[a] = r
             else:
                 absent.add(a)
 
         for n in range(2, rounds + 1):
-            active = [a for a in AGENTS if a in latest and a not in absent]
+            active = [a for a in members if a in latest and a not in absent]
             if state.cancelled or len(active) < 2:
                 break
             room.post("system", "round", f"── 第 {n} 轮 · 互评修改 ──")
@@ -130,10 +133,10 @@ async def run_discussion(room, question: str, rounds: int,
             return None
 
         summarizer = room.settings()["summarizer"]
-        if summarizer not in AGENTS:  # 设置里写了无效值时兜底
-            summarizer = AGENTS[0]
+        if summarizer not in members:  # 设置里写了无效值或整理者未参与讨论时兜底
+            summarizer = state.origin if state.origin in members else members[0]
         # 整理失败就换在场的其他 AI 接手
-        candidates = [summarizer] + [a for a in AGENTS if a != summarizer and a in latest and a not in absent]
+        candidates = [summarizer] + [a for a in members if a != summarizer and a in latest and a not in absent]
         notes, state.notes = state.notes, []  # 最后一轮或只有 1 轮时的插话
         prompt = prompts.summary_prompt(question, latest, verdicts, sorted(absent), notes)
         summary = None

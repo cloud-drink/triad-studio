@@ -266,7 +266,7 @@ def test_real_adapters_build_with_bus_config(tmp_path: Path):
     ag = AntigravityAdapter(None, tmp_path, permission="read-only", bus_config=bus_cfg)
     assert ag.build_cmd()[-1] == "acp"
     srv = agy_bus_server(sock_path=Path(bus_cfg["sock"]), room_id=7, agent="antigravity")
-    assert srv["name"] == "triad_bus" and "--room" in srv["args"]
+    assert srv["name"] == "triad_room" and "--room" in srv["args"]
 
 
 def test_desktop_file_mailbox_without_daemon(tmp_path: Path):

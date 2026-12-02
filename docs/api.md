@@ -21,11 +21,14 @@
 | GET / PUT | `/api/rooms/{id}/native-memory` | 读取或更新**当前讨论室**的原生记忆只读导入开关与勾选列表（PUT body `{enabled, item_ids, workspace?}`）；仅影响该讨论室上下文注入，绝不写回原生记忆目录 |
 | GET | `/api/rooms/{id}/delete-preview?name=&created=&workspace=&permanent=false` | 删除前的确认信息，不做任何改动，格式同下面的删除结果（`deleted:false`，`trash` 为回收站的大致路径，实际文件夹名按删除时的时间生成） |
 | DELETE | `/api/rooms/{id}?name=&created=&workspace=&permanent=false` | 删除讨论室，见下方「删除讨论室」 |
+| PATCH | `/api/rooms/{id}` | body `{name}` 重命名讨论室（空名 422）；名为「新讨论室」的房间会在第一条非命令用户消息后自动按内容命名，并推送 `room_renamed` |
+| GET | `/api/rooms/{id}/export` | 把讨论室完整导出为 Markdown 附件（对话、AI 间传话、模式切换、轮次与系统提示） |
+| GET | `/api/search?q=&room_id=&limit=50` | 在全部（或指定）讨论室的对话 / 传话 / 模式卡片中做大小写不敏感子串搜索，返回 `{query, results:[{id, room_id, room_name, author, kind, created, snippet}]}`，新的在前 |
 | GET | `/api/rooms/{id}/messages?after=0&before=0&limit=1000` | 消息列表；支持 `after` 增量补拉、`before`+`limit` 向上分页、`limit<1000` 首屏拉最新 N 条（按 id 升序返回），含进行中回复的执行活动快照 |
 | GET | `/api/workspace/image?workspace=…&path=…` | 同源页面内预览当前工作区的图片，支持相对路径及工作区内绝对路径 |
 | POST | `/api/rooms/{id}/messages` | body `{text}`，202 立即返回 `{accepted:true}`，过程走 WebSocket |
 | POST | `/api/rooms/{id}/stop` | 停止当前回复 / 讨论 |
-| GET | `/api/rooms/{id}/status` | `{discussion, busy:[agent]}`：是否正在结构化讨论（讨论中发送的消息作为插话并入下一轮）、正在回复的 AI |
+| GET | `/api/rooms/{id}/status` | `{mode, discussion, coding, busy:[agent]}`：`mode` 为 `chat` / `discussion` / `coding:<serial|leader|parallel>`；是否正在结构化讨论（讨论中发送的消息作为插话并入下一轮）、协作写代码、正在回复的 AI |
 | GET | `/api/rooms/{id}/agents` | `[{id,name,model,effort,running,busy,usage}]`（`model`/`effort` 为 null 表示默认；`usage` 为归一化上下文窗口与 token 用量 `{used,limit,pct,remaining,level,input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,total_tokens,turns,source,updated}`） |
 | POST | `/api/rooms/{id}/reset` | 可选 body `{agents?:[agent]}`；重置指定或全部 AI 的会话 ID 与上下文窗口计量（保留讨论室历史消息），返回 `{ok:true, agents:[...]}` |
 | GET | `/api/commands` | `{builtin:[...], skills:[...]}`：返回全部内置 `/` 命令（含中英文别名与分类）以及当前工作区和全局动态发现的 Skill 快捷命令 |
@@ -135,7 +138,7 @@
 
 消息对象：`{id, room_id, author, kind, content, created, status, meta}`
 - `author`：`user` / `claude` / `codex` / `antigravity` / `system`
-- `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`；`update` 另带 `old`（修改前的内容），用于撤销）
+- `kind`：`chat`（对话）、`system`（提示：随机抽签、错误、暂停等）、`round`（讨论轮次分隔）、`bus`（AI 间 `triad_bus` 飞递卡片，`meta.flight`）、`mode`（AI 在自由对话中自主切换协作模式的卡片，content 为议题/任务，`meta.mode = {kind: discussion|coding, coding_mode?, origin, agents, rounds, reason, status, task_id?, conclusion?}`，`status` 随讨论或写代码任务推进原位更新）、`memory`（content 为 JSON：`{action, agent, id, content}`，action 为 `add`/`update`/`delete`；`update` 另带 `old`（修改前的内容），用于撤销）
 - `status` 为 `streaming` 或 `done`。完成后可在 `meta` 读取 `error`、`memory` 和 `activity`。活动按顺序保存，每项含 `kind`、`text`。`kind` 包含回复阶段（`phase`）、CLI 状态（`status`）、工具（`tool`）、CLI 提供的摘要（`summary`）和公开进度说明（`commentary`）。工具可附带 `tool_id`、`action`、`state`、`detail` 和递增的 `revision`。历史消息与实时快照使用同一结构。
 
 记忆对象：`{id, agent, type, room, room_id?, created, updated, content}`（`room_id` 为产生它的讨论室，旧记忆没有），`type` 为 `user`/`feedback`/`project`/`reference`，时间为 Unix 秒。
@@ -151,10 +154,20 @@
 - `{type:"activity", agent, message_id, index, kind, text, …}`：执行活动单项快照。按回复 id 和活动序号合并。工具项有 `revision` 时优先保留较新版本，其余项的 `text` 包含截至当前的累计文本。
 - `{type:"resync"}`：服务端丢掉了积压事件。客户端从最近一条消息或最早的流式回复前补拉，按 id 合并正文和活动快照，并重新拉取 AI 状态（`/agents`、`/status`）。
 
+- `{type:"room_renamed", room_id, name}`：讨论室被重命名（手动或首条消息自动命名）。
 - `{type:"room_deleted", room_id}`：该讨论室已被删除，前端应离开它并刷新讨论室列表。
+- `{type:"mode", mode, origin, message_id}`：某位 AI 通过 `triad_bus.start_discussion` / `start_coding` 把自由对话切换为结构化讨论或协作写代码；新模式在当前回合结束后自动开始。
 - `{type:"coding_update", task}`：协作写代码任务状态或候选 worktree 分支发生变化，前端同步刷新侧栏徽章、右侧卡片与代码协作页。
 - `{type:"usage", agent, usage}`：该 AI 在本轮回复完成或会话重置后的最新上下文窗口与 Token 计量（前端实时更新侧栏光学条与输入栏液位瓶）。
 - `{type:"workspace_changed", workspace}`：工作区已切换，服务端随后以关闭码 1012 断开。
 
 断线时客户端应每秒重连一次，连上后做与 `resync` 相同的补拉。
 切换工作区后（`POST /api/workspace` 返回或收到 `workspace_changed`），讨论室、消息、记忆、结论、设置都属于新工作区：前端应整体重新加载（`/api/state`、`/api/rooms` 等），旧讨论室 id 不再有效，WebSocket 要重连到新工作区的讨论室。
+
+## `triad_bus` MCP（studio 域）
+
+工作室为讨论室内每位 AI 用 CLI 自身参数临时挂载（Claude `--mcp-config --strict-mcp-config`、Codex `-c mcp_servers.*` 并仅对该临时服务器免审批、Antigravity ACP `mcpServers` 且命名为 `triad_room` 以避开用户全局注册的桌面域 `triad_bus`），不改动用户的全局 CLI 配置。工具：
+- `list_peers` / `send_message` / `read_message` / `read_conclusion`：同伴状态、精简派活传话、按需回看消息与结论。
+- `start_discussion {question, agents?, rounds?, reason?}`：把自由对话切换为结构化讨论（可选参与者子集，至少 2 位）。
+- `start_coding {task, mode?: serial|leader|parallel, agents?, leader?, agent_tasks?, rounds?, reason?}`：切换为协作写代码。
+已在讨论或写代码中时切换会被拒绝。主理 AI（设置里的默认 AI）的开场说明会提示它在自由对话中自行判断何时委派或切换模式。

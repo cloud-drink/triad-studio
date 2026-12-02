@@ -6,7 +6,9 @@ from contextlib import aclosing
 from pathlib import Path
 
 from ..config import CLI_PATHS
-from ..mcp_install import MCP_SERVER_NAME, agy_bus_server
+from ..mcp_install import AGY_STUDIO_SERVER_NAME, MCP_SERVER_NAME, STUDIO_MCP_TOOLS, agy_bus_server
+
+STUDIO_TOOL_NAMES = tuple(t.rsplit("__", 1)[-1] for t in STUDIO_MCP_TOOLS)
 from ..types import AgentEvent, ModelInfo, ToolActivity
 from .base import AgentAdapter
 from .jsonrpc import JsonRpcConnection, JsonRpcError
@@ -151,7 +153,7 @@ class AntigravityAdapter(AgentAdapter):
             # 放行工作室内 triad_bus 消息传递与只读工具，不将其误判为越权写操作
             tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             title = str(tc.get("title") or tc.get("name") or "")
-            if MCP_SERVER_NAME in title or any(k in title for k in ("list_peers", "send_message", "read_message", "read_conclusion")):
+            if MCP_SERVER_NAME in title or AGY_STUDIO_SERVER_NAME in title or any(k in title for k in STUDIO_TOOL_NAMES):
                 return permission_answer(params.get("options") or [], permission="edit")
             if not self.writable:
                 if self._prompt_active and params.get("sessionId") == self.session_id and not self._permission_denied:
@@ -223,7 +225,17 @@ class AntigravityAdapter(AgentAdapter):
     def set_web(self, web: bool) -> None:
         self.web = web  # Antigravity 没有联网开关，记下即可，不必重启
 
+    def _studio_bus_text(self, text: str) -> str:
+        """挂载了讨论室总线时，把提示里的 `triad_bus` 指向本会话专用的 `triad_room`（避免与用户全局的桌面域同名总线混淆）。"""
+        if isinstance(self.bus_config, dict) and self.bus_config.get("sock") and MCP_SERVER_NAME in text:
+            return text.replace(MCP_SERVER_NAME, AGY_STUDIO_SERVER_NAME) + (
+                f"\n\n（注：本讨论室的协作总线在你这里名为 `{AGY_STUDIO_SERVER_NAME}`；"
+                f"若同时看到 `{MCP_SERVER_NAME}`，那是外部桌面域，请勿用它与讨论室同伴通信。）"
+            )
+        return text
+
     async def send(self, text: str):
+        text = self._studio_bus_text(text)
         await self.ensure_started()
         if self._model_dirty and self.model:
             await self._apply_model()

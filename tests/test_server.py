@@ -220,7 +220,7 @@ def test_room_status(tmp_path):
     client, st = make_client(tmp_path)
     with client:
         room = client.post("/api/rooms", json={"name": "r"}).json()
-        assert client.get(f"/api/rooms/{room['id']}/status").json() == {"discussion": False, "busy": []}
+        assert client.get(f"/api/rooms/{room['id']}/status").json() == {"mode": "chat", "discussion": False, "coding": False, "busy": []}
         assert client.get("/api/rooms/999/status").status_code == 404
 
 

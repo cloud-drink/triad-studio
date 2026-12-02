@@ -6,12 +6,13 @@ import sqlite3
 import sys
 import time
 import traceback
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (
@@ -189,6 +190,17 @@ def _opt_str(payload: dict, key: str) -> str | None:
     if v is not None and not isinstance(v, str):
         raise HTTPException(422, f"{key} 必须是字符串或 null")
     return v or None
+
+
+def _snippet(text: str, q: str, width: int = 60) -> str:
+    """命中位置前后各取一段，供搜索结果预览。"""
+    flat = " ".join((text or "").split())
+    i = flat.lower().find((q or "").lower().strip())
+    if i < 0:
+        return flat[: width * 2]
+    start = max(0, i - width)
+    end = min(len(flat), i + len(q) + width)
+    return ("…" if start else "") + flat[start:end] + ("…" if end < len(flat) else "")
 
 
 def create_app(workspace: Path, studio: Studio | None = None,
@@ -432,6 +444,29 @@ def create_app(workspace: Path, studio: Studio | None = None,
             raise HTTPException(404, "讨论室不存在") from None
         except RoomMismatch:
             raise HTTPException(409, "讨论室已变化（名字或创建时间对不上），请刷新后再删除") from None
+
+    @app.patch("/api/rooms/{room_id}")
+    async def rename_room(room_id: int, payload: dict = Body(...)):
+        room = room_or_404(room_id)
+        name = " ".join(str(payload.get("name") or "").split())[:60]
+        if not name:
+            raise HTTPException(422, "讨论室名称不能为空")
+        return room.rename(name)
+
+    @app.get("/api/rooms/{room_id}/export")
+    def export_room(room_id: int):
+        room = room_or_404(room_id)
+        md = room.export_markdown()
+        fname = quote(f"{room.name}.md")
+        return Response(md, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"})
+
+    @app.get("/api/search")
+    def search(q: str = "", room_id: int | None = None, limit: int = 50):
+        return {"query": q, "results": [
+            {"id": m["id"], "room_id": m["room_id"], "room_name": m["room_name"], "author": m["author"],
+             "kind": m["kind"], "created": m["created"], "snippet": _snippet(m["content"], q)}
+            for m in cur().store.search_messages(q, room_id=room_id, limit=limit)]}
 
     @app.get("/api/rooms/{room_id}/messages")
     async def messages(room_id: int, after: int = 0, before: int = 0, limit: int = 1000):

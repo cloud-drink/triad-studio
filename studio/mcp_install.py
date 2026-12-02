@@ -17,11 +17,16 @@ from .bus import DESKTOP_BUS_SOCK, STUDIO_BUS_SOCK
 from .config import AGENTS, CLI_PATHS, DISPLAY
 
 MCP_SERVER_NAME = "triad_bus"
+# Antigravity 的 ACP 无法屏蔽用户级 MCP：若用户已在全局注册桌面域 triad_bus，同名会盖掉工作室临时挂载的讨论室总线，
+# 因此给 Antigravity 的讨论室挂载换一个独立名字（提示词在适配器边界翻译）。
+AGY_STUDIO_SERVER_NAME = "triad_room"
 STUDIO_MCP_TOOLS = (
     f"mcp__{MCP_SERVER_NAME}__list_peers",
     f"mcp__{MCP_SERVER_NAME}__send_message",
     f"mcp__{MCP_SERVER_NAME}__read_message",
     f"mcp__{MCP_SERVER_NAME}__read_conclusion",
+    f"mcp__{MCP_SERVER_NAME}__start_discussion",
+    f"mcp__{MCP_SERVER_NAME}__start_coding",
 )
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -95,6 +100,8 @@ def codex_bus_flags(
         "-c", f"mcp_servers.{MCP_SERVER_NAME}.args={args_toml}",
         "-c", f"mcp_servers.{MCP_SERVER_NAME}.env={env_toml}",
         "-c", f"mcp_servers.{MCP_SERVER_NAME}.enabled=true",
+        # 仅对这个临时挂载的工作室内部总线免审批（codex 默认会对 MCP 工具调用发起审批，而 app-server 无人应答）
+        "-c", f'mcp_servers.{MCP_SERVER_NAME}.default_tools_approval_mode="approve"',
     ]
 
 
@@ -110,7 +117,7 @@ def agy_bus_server(
         scope="studio", sock_path=sock_path, room_id=room_id, agent=agent, workspace=workspace
     )
     return {
-        "name": MCP_SERVER_NAME,
+        "name": AGY_STUDIO_SERVER_NAME,
         "command": cmd,
         "args": args,
         "env": [{"name": k, "value": v} for k, v in env.items()],
